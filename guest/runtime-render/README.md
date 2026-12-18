@@ -308,6 +308,11 @@ IDFB 只收到一帧 1170×2532 的启动覆盖层。见
 BackBoard。输入配置按 `CreationOrder` 创建 `BKHIDDirectTouchEventProcessor`，并在
 `ProcessorChains.Digitizer` 中注册。只有默认处理器、空触摸链的配置不能向 UIKit 分发点击。
 
+查看器通过 AHardwareBuffer / SurfaceControl 直接显示 GPU host 的输出，需要
+`IOSRUNTIME_GPU_SOCKET` 指向带 `--display` 的 GPU host，并安装含 native 显示库及 relay
+的 APK。触摸、显示电源和刷新率仍走原面板 socket，定位和证书服务保持运行。
+`--show-panel` 不启动 IDFB 像素采集；像素验收使用独立的 `--capture-panel` 模式。
+
 K70 的标准 UIKit 应用已验证 `UIApplication.sendEvent:`、`UIWindow.sendEvent:` 和
 按钮 action 均收到同一次手机点击；原版高德的“同意并继续”可进入中文首页。
 

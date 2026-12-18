@@ -70,6 +70,7 @@ struct PanelClient {
   int fd;
   bool gone = false;  // its connection ended (under g_lock)
   bool host_shown = true;  // it takes the pictures the GPU's host shows itself too (under g_lock)
+  bool pictures = true;    // false for a display-link client using this socket only for controls
 };
 std::atomic<InputSink> g_sink{nullptr};
 std::atomic<bool> g_started{false};
@@ -161,6 +162,7 @@ void* touch_main(void* arg) {
     } else if (magic == kNoPicturesMagic) {
       pthread_mutex_lock(&g_lock);
       client->host_shown = w[0] == 0;
+      client->pictures = w[0] != 2;
       pthread_mutex_unlock(&g_lock);
       continue;
     } else {
@@ -308,7 +310,8 @@ void* serve_client(void* arg) {
     pthread_mutex_lock(&g_lock);
     // Nothing to read for a client that takes none of the host's pictures, where every change
     // since was one of those.
-    const bool skip = !client.host_shown && g_changes - seen == g_host_changes - seen_host;
+    const bool skip = !client.pictures ||
+                      (!client.host_shown && g_changes - seen == g_host_changes - seen_host);
     seen = g_changes;  // changes from here on are another picture
     seen_host = g_host_changes;
     pthread_mutex_unlock(&g_lock);

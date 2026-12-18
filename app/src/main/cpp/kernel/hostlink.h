@@ -40,7 +40,7 @@
 //     gravity, as the accelerometer's), u32 0;
 //   which pictures it takes: u32 'IDNP', u32 1, then zeros: none that the GPU's host shows
 //     itself (the display link, kernel/display_link.h), which the app that shows those has
-//     no use for. With u32 0, every picture again.
+//     no use for. With u32 2, no pictures (controls only). With u32 0, every picture again.
 // All little-endian. The process whose framebuffer or digitizer client comes first
 // (backboardd) serves the socket.
 //

@@ -86,6 +86,10 @@ if [[ $show_panel == 1 && $scene_host_mode != app ]]; then
     echo "--show-panel requires --external-scene." >&2
     exit 2
 fi
+if [[ $show_panel == 1 && -z ${IOSRUNTIME_GPU_SOCKET:-} ]]; then
+    echo "--show-panel requires a GPU host started with --display; use --capture-panel for IDFB pixels." >&2
+    exit 2
+fi
 
 device() { adb -s "$ANDROID_SERIAL" shell -T "$@"; }
 
@@ -425,6 +429,8 @@ panel_port=0
 if [[ $capture_panel == 1 ]]; then
     logging=$logging,frames
     panel_port=$(python3 -c 'import secrets; print(37000 + secrets.randbelow(2000))')
+fi
+if [[ $capture_panel == 1 && $show_panel == 0 ]]; then
     host_port=$(adb -s "$ANDROID_SERIAL" forward tcp:0 "tcp:$panel_port")
     printf 'device=%s host=%s\n' "$panel_port" "$host_port" > "$output/panel-ports"
     capture_args=(--first-frame "$output/native-panel-first.png")
@@ -458,7 +464,8 @@ if [[ $show_panel == 1 ]]; then
 fi
 gpu_args=
 if [[ -n ${IOSRUNTIME_GPU_SOCKET:-} ]]; then
-    gpu_args="--gpu '$IOSRUNTIME_GPU_SOCKET' --gpu-only '${app_executable:-UIKitProbe}'"
+    device "mkdir -p '$target/root/System/Library/PrivateFrameworks/HDRProcessing.framework'"
+    gpu_args="--gpu '$IOSRUNTIME_GPU_SOCKET' --gpu-only '${app_executable:-UIKitProbe}' --gpu-only backboardd --system-env CA_DISABLE_PRECOMPILED_PIPELINES=1 --system-env CA_DISABLE_COMPRESSED_CG_IMAGES=1 --system-env RB_DISABLE_GPU=1 --system-env CA_DISABLE_COMPUTE_BLUR=1 --system-env CA_DISABLE_BACKDROP_COMPUTE=1 --system-env CA_FORCE_FP16_FRAMEBUFFER=1"
 fi
 status=0
 device "cd '$target' && timeout -k 4 $test_seconds ./ikernel --pid 1 --root '$target/root' \
@@ -479,7 +486,7 @@ if [[ -z $app_ipa && ( $scene_host_mode == none || $scene_host_mode == app ) ]];
     cat "$output/UIKitProbe.log"
 fi
 panel_status=0
-if [[ $capture_panel == 1 ]]; then
+if [[ -n $validator_pid ]]; then
     wait "$validator_pid" || panel_status=$?
     validator_pid=
     cleanup_panel
@@ -494,7 +501,7 @@ if [[ -n $app_ipa ]]; then
     grep -a -q 'SwapEnd state:' "$output/guest.log"
     exit "$panel_status"
 fi
-if [[ $scene_host_mode == app ]]; then
+if [[ $scene_host_mode == app && $show_panel == 0 ]]; then
     python3 "$repo/tools/ikernel/verify-native-app.py" "$output" | tee "$output/native-app-evidence.json"
 fi
 if [[ $status != 0 ]]; then

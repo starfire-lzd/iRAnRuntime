@@ -1,0 +1,622 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
+// The app's end of the display link (kernel/display_link.h): the panel's pictures arrive as
+// AHardwareBuffers the GPU drew into, and each becomes the buffer of a layer over the panel's
+// view, which SurfaceFlinger composes or scans out as it is. Nothing
+// is copied: not into this process, not into a bitmap.
+//
+// Java (DisplayLink) supplies the SurfaceView and its panel rectangle; a thread serves the link.
+#include <android/hardware_buffer.h>
+#include <android/log.h>
+#include <android/native_window_jni.h>
+#include <android/surface_control.h>
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <jni.h>
+#include <poll.h>
+#include <pthread.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+#include "display_link.h"
+
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "RuntimeDisplay", __VA_ARGS__)
+
+enum { kBuffers = 16 };
+struct Buffer {
+  uint64_t id;
+  AHardwareBuffer* buffer;
+  uint32_t width, height;
+};
+
+// The layer is held by its surface and by each transaction awaiting completion.
+struct Layer {
+  ASurfaceControl* control;
+  int holds;  // guarded by g_lock
+};
+
+static void layer_drop(struct Layer* layer) {  // g_lock held
+  if (--layer->holds) return;
+  ASurfaceControl_release(layer->control);
+  free(layer);
+}
+
+static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+// Changing the connection takes g_lock and then g_client_lock. The per-buffer callback only
+// takes g_client_lock, since the compositor can also call it during a transaction.
+static pthread_mutex_t g_client_lock = PTHREAD_MUTEX_INITIALIZER;
+// Guarded by g_lock.
+static ANativeWindow* g_window;      // the SurfaceView's window
+static ASurfaceControl* g_parent;    // what the layer lies on
+static int g_parent_owned;           // g_parent is ours (a window host layer), not the view's
+static struct Layer* g_layer;
+static int g_left, g_top, g_width, g_height;  // the panel's rectangle on the surface
+static int g_shown;                           // geometry is supplied before the panel becomes visible
+static int g_client = -1;                     // the host's connection
+static uint32_t g_generation;                 // of g_client
+static int g_on_screen;                       // a frame of this client's is the layer's buffer
+static uint32_t g_on_screen_seq;
+static int g_on_screen_forward_fence;
+static uint32_t g_frame_width, g_frame_height;  // of the frame on the screen
+static int g_size_changed;                     // the frames' size is not the one last told
+static struct Buffer g_buffers[kBuffers];
+static int g_started;
+static float g_rate;      // the guest panel's refresh rate (0: not said)
+static float g_rate_set;  // what the layer was last told
+
+// Frame dimensions are reported to Java so display geometry and touch use the same bounds.
+static JavaVM* g_vm;
+static jclass g_display_link;
+static jmethodID g_on_frame_size;
+
+
+// The layer's frame rate goes with the next transaction where it changed (g_lock held).
+static void set_rate(ASurfaceTransaction* t) {
+  if (!g_layer || g_rate == g_rate_set) return;
+  ASurfaceTransaction_setFrameRateWithChangeStrategy(t, g_layer->control, g_rate,
+      ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT, ANATIVEWINDOW_CHANGE_FRAME_RATE_ALWAYS);
+  g_rate_set = g_rate;
+}
+
+// Returns an errno value on failure. Sending a fence must not block SurfaceFlinger's callback.
+static int send_released(int fd, uint32_t seq, int fence) {
+  struct DisplayPacket p = {kDisplayReleased, seq, fence >= 0 ? kDisplayReleaseFence : 0, 0, 0};
+  struct iovec iov = {&p, sizeof p};
+  struct msghdr msg = {.msg_iov = &iov, .msg_iovlen = 1};
+  _Alignas(struct cmsghdr) char control[CMSG_SPACE(sizeof(int))] = {0};
+  if (fence >= 0) {
+    msg.msg_control = control;
+    msg.msg_controllen = sizeof control;
+    struct cmsghdr* c = CMSG_FIRSTHDR(&msg);
+    c->cmsg_level = SOL_SOCKET;
+    c->cmsg_type = SCM_RIGHTS;
+    c->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(c), &fence, sizeof fence);
+  }
+  ssize_t sent;
+  do sent = sendmsg(fd, &msg, MSG_NOSIGNAL | MSG_DONTWAIT);
+  while (sent < 0 && errno == EINTR);
+  if (sent < 0) return errno;
+  return sent == (ssize_t)sizeof p ? 0 : EIO;
+}
+
+typedef void (*SetBufferWithRelease)(ASurfaceTransaction*, ASurfaceControl*, AHardwareBuffer*, int,
+                                     void*, ASurfaceTransaction_OnBufferRelease);
+
+static SetBufferWithRelease buffer_release_api(void) {  // g_lock held
+  static SetBufferWithRelease set;
+  static int looked;
+  if (!looked) {
+    looked = 1;
+    set = (SetBufferWithRelease)dlsym(RTLD_DEFAULT, "ASurfaceTransaction_setBufferWithRelease");
+  }
+  return set;
+}
+
+static void send_showing(void) {  // g_lock held
+  if (g_client < 0) return;
+  struct DisplayPacket p = {kDisplayShowing, g_layer != NULL, 1, kDisplayVersion, 0};
+  ssize_t sent;
+  do sent = send(g_client, &p, sizeof p, MSG_NOSIGNAL | MSG_DONTWAIT);
+  while (sent < 0 && errno == EINTR);
+  if (sent != (ssize_t)sizeof p) shutdown(g_client, SHUT_RDWR);
+}
+
+struct FrameRelease {
+  uint32_t generation, seq;
+  int forward_fence;
+  int fence;
+};
+
+// The generation check also covers a worker completing after the socket has been replaced.
+static int acknowledge(const struct FrameRelease* frame, int fence) {
+  int error = 0;
+  pthread_mutex_lock(&g_client_lock);
+  if (frame->generation == g_generation && g_client >= 0) {
+    error = send_released(g_client, frame->seq, fence);
+    if (error && error != EAGAIN && !(fence >= 0 && error == ETOOMANYREFS))
+      shutdown(g_client, SHUT_RDWR);
+  }
+  pthread_mutex_unlock(&g_client_lock);
+  return error;
+}
+
+static void abort_release(const struct FrameRelease* frame) {
+  pthread_mutex_lock(&g_client_lock);
+  if (frame->generation == g_generation && g_client >= 0) shutdown(g_client, SHUT_RDWR);
+  pthread_mutex_unlock(&g_client_lock);
+}
+
+static void free_release(struct FrameRelease* frame) {
+  if (frame->fence >= 0) close(frame->fence);
+  free(frame);
+}
+
+static void* release_after_fence(void* context) {
+  struct FrameRelease* frame = context;
+  int fd = -1;
+  pthread_mutex_lock(&g_client_lock);
+  if (frame->generation == g_generation && g_client >= 0) {
+    fd = fcntl(g_client, F_DUPFD_CLOEXEC, 0);
+    if (fd < 0) shutdown(g_client, SHUT_RDWR);
+  }
+  pthread_mutex_unlock(&g_client_lock);
+  if (fd >= 0) {
+    const short closed = POLLRDHUP | POLLHUP | POLLERR | POLLNVAL;
+    struct pollfd p[] = {{fd, POLLRDHUP, 0}, {frame->fence, POLLIN, 0}};
+    if (frame->fence < 0) p[0].events |= POLLOUT;
+    for (;;) {
+      int ready;
+      do ready = poll(p, 2, -1);
+      while (ready < 0 && errno == EINTR);
+      if (p[0].revents & closed) break;
+      if (ready < 0 || (p[1].revents & (POLLERR | POLLHUP | POLLNVAL))) {
+        abort_release(frame);
+        break;
+      }
+      if (!(p[1].revents & POLLIN) && !(p[0].revents & POLLOUT)) continue;
+      if (acknowledge(frame, -1) != EAGAIN) break;
+      p[1].fd = -1;
+      p[0].events |= POLLOUT;
+    }
+    close(fd);
+  }
+  free_release(frame);
+  return NULL;
+}
+
+static void on_buffer_release(void* context, int fence) {
+  struct FrameRelease* frame = context;
+  if (!frame) {
+    if (fence >= 0) close(fence);
+    return;
+  }
+  frame->fence = fence;
+  if (fence < 0 || frame->forward_fence) {
+    int error = acknowledge(frame, fence);
+    if (error != EAGAIN && !(fence >= 0 && error == ETOOMANYREFS)) {
+      free_release(frame);
+      return;
+    }
+  }
+  // At most the image reader's in-flight frames can be waiting on this path.
+  pthread_t worker;
+  if (pthread_create(&worker, NULL, release_after_fence, frame) == 0) {
+    pthread_detach(worker);
+    return;
+  }
+  abort_release(frame);
+  free_release(frame);
+}
+
+// Use the same release path for a fence collected from a transaction or a skipped frame.
+static void release_frame(uint32_t generation, uint32_t seq, int fence, int forward) {
+  struct FrameRelease* frame = malloc(sizeof *frame);
+  if (!frame) {
+    const struct FrameRelease failed = {.generation = generation};
+    abort_release(&failed);
+    if (fence >= 0) close(fence);
+    return;
+  }
+  *frame = (struct FrameRelease){.generation = generation, .seq = seq, .forward_fence = forward};
+  on_buffer_release(frame, fence);
+}
+
+// A transaction's end: the frame it replaced is off the screen once its release fence
+// signals. The context is the frame replaced.
+struct Shown {
+  uint32_t generation;
+  uint32_t replaced_seq;
+  int replaced;
+  struct Layer* layer;  // held
+  int forward_fence;
+};
+
+static void on_complete(void* context, ASurfaceTransactionStats* stats) {
+  struct Shown* shown = context;
+  if (shown->replaced) {
+    int fence = ASurfaceTransactionStats_getPreviousReleaseFenceFd(stats, shown->layer->control);
+    release_frame(shown->generation, shown->replaced_seq, fence, shown->forward_fence);
+  }
+  pthread_mutex_lock(&g_lock);
+  layer_drop(shown->layer);
+  pthread_mutex_unlock(&g_lock);
+  free(shown);
+}
+
+// Shows or hides the layer (g_lock held, g_layer there).
+static void set_shown(ASurfaceTransaction* t) {
+  int visible = g_shown && g_on_screen;
+  ASurfaceTransaction_setVisibility(t, g_layer->control,
+                                    visible ? ASURFACE_TRANSACTION_VISIBILITY_SHOW : ASURFACE_TRANSACTION_VISIBILITY_HIDE);
+  if (visible) ASurfaceTransaction_setBufferAlpha(t, g_layer->control, 1.0f);
+}
+
+// Places the layer and shows or hides it (g_lock held). With a buffer, a frame of it.
+static void apply(AHardwareBuffer* buffer, uint32_t width, uint32_t height, int fence, uint32_t seq,
+                  uint32_t flags) {
+  if (!g_layer) return;
+  ASurfaceTransaction* t = ASurfaceTransaction_create();
+  if (buffer) {
+    SetBufferWithRelease set = buffer_release_api();
+    if (set) {
+      struct FrameRelease* frame = malloc(sizeof *frame);
+      *frame = (struct FrameRelease){.generation = g_generation, .seq = seq,
+                                     .forward_fence = (flags & kDisplayReleaseFences) != 0};
+      set(t, g_layer->control, buffer, fence, frame, on_buffer_release);
+    } else {
+      ASurfaceTransaction_setBuffer(t, g_layer->control, buffer, fence);
+      struct Shown* shown = calloc(1, sizeof *shown);
+      shown->generation = g_generation;
+      shown->replaced = g_on_screen;
+      shown->replaced_seq = g_on_screen_seq;
+      shown->layer = g_layer;
+      shown->forward_fence = g_on_screen_forward_fence;
+      ++g_layer->holds;
+      ASurfaceTransaction_setOnComplete(t, shown, on_complete);
+    }
+    ASurfaceTransaction_setBufferTransparency(t, g_layer->control, ASURFACE_TRANSACTION_TRANSPARENCY_OPAQUE);
+    ARect source = {0, 0, (int32_t)width, (int32_t)height};
+    ARect dest = {g_left, g_top, g_left + g_width, g_top + g_height};
+    if (g_width > 0 && g_height > 0)
+      ASurfaceTransaction_setGeometry(t, g_layer->control, &source, &dest, ANATIVEWINDOW_TRANSFORM_IDENTITY);
+    g_on_screen = 1;
+    g_on_screen_seq = seq;
+    g_on_screen_forward_fence = (flags & kDisplayReleaseFences) != 0;
+    if (width != g_frame_width || height != g_frame_height) g_size_changed = 1;
+    g_frame_width = width, g_frame_height = height;
+  }
+  set_shown(t);
+  ASurfaceTransaction_setZOrder(t, g_layer->control, 1);
+  set_rate(t);
+  ASurfaceTransaction_apply(t);
+  ASurfaceTransaction_delete(t);
+}
+
+static void forget_buffers(void) {
+  for (int i = 0; i < kBuffers; ++i) {
+    if (g_buffers[i].buffer) AHardwareBuffer_release(g_buffers[i].buffer);
+    g_buffers[i].buffer = NULL;
+  }
+}
+
+// The app's end of a size change: DisplayLink.onFrameSize, on a thread of its own (this one
+// may not be the main one, and the panel's layout is the main one's business).
+static void tell_frame_size(void) {
+  JNIEnv* env = NULL;
+  if (!g_vm || !g_display_link || !g_on_frame_size) return;
+  if ((*g_vm)->GetEnv(g_vm, (void**)&env, JNI_VERSION_1_6) != JNI_OK) {
+    if ((*g_vm)->AttachCurrentThread(g_vm, &env, NULL) != JNI_OK) return;
+    (*env)->CallStaticVoidMethod(env, g_display_link, g_on_frame_size);
+    (*g_vm)->DetachCurrentThread(g_vm);
+    return;
+  }
+  (*env)->CallStaticVoidMethod(env, g_display_link, g_on_frame_size);
+}
+
+static void serve(int fd) {
+  pthread_mutex_lock(&g_lock);
+  pthread_mutex_lock(&g_client_lock);
+  g_client = fd;
+  ++g_generation;
+  pthread_mutex_unlock(&g_client_lock);
+  g_on_screen = 0;
+  send_showing();
+  pthread_mutex_unlock(&g_lock);
+  LOGI("display link: the host is here");
+  for (;;) {
+    struct DisplayPacket p;
+    _Alignas(struct cmsghdr) char control[CMSG_SPACE(sizeof(int) * 4)];
+    struct iovec iov = {&p, sizeof p};
+    struct msghdr msg = {0};
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control;
+    msg.msg_controllen = sizeof control;
+    ssize_t n = recvmsg(fd, &msg, MSG_CMSG_CLOEXEC);
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) break;
+    int fence = -1;
+    size_t descriptors = 0;
+    for (struct cmsghdr* c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
+      if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) continue;
+      int count = (int)((c->cmsg_len - CMSG_LEN(0)) / sizeof(int));
+      descriptors += count;
+      for (int i = 0; i < count; ++i) {
+        int got;
+        memcpy(&got, CMSG_DATA(c) + i * sizeof(int), sizeof got);
+        if (fence < 0) fence = got; else close(got);
+      }
+    }
+    if (n != (ssize_t)sizeof p || (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC))) {
+      if (fence >= 0) close(fence);
+      break;
+    }
+    uint64_t id = (uint64_t)p.b << 32 | p.a;
+    if (p.magic == kDisplayBuffer) {
+      if (fence >= 0) close(fence);
+      AHardwareBuffer* buffer = NULL;
+      if (AHardwareBuffer_recvHandleFromUnixSocket(fd, &buffer) != 0 || !buffer) break;
+      pthread_mutex_lock(&g_lock);
+      int slot = -1;
+      for (int i = 0; i < kBuffers; ++i)
+        if (g_buffers[i].buffer && g_buffers[i].id == id) slot = i;
+      for (int i = 0; slot < 0 && i < kBuffers; ++i)
+        if (!g_buffers[i].buffer) slot = i;
+      if (slot < 0) slot = (int)(id % kBuffers);
+      if (g_buffers[slot].buffer && g_buffers[slot].id == id) {
+        // The same buffer again (the host forgets what this end knows while the panel has no
+        // surface): the handle held stays. Both carry the buffer's id, which SurfaceFlinger
+        // caches the layer's buffers by; releasing the held one would uncache the id while the
+        // new handle is sent as cached, and each frame in it would be lost ("invalid buffer id").
+        AHardwareBuffer_release(buffer);
+        g_buffers[slot].width = p.c, g_buffers[slot].height = p.d;
+      } else {
+        if (g_buffers[slot].buffer) AHardwareBuffer_release(g_buffers[slot].buffer);
+        g_buffers[slot] = (struct Buffer){id, buffer, p.c, p.d};
+      }
+      pthread_mutex_unlock(&g_lock);
+    } else if (p.magic == kDisplayFrame) {
+      if (descriptors != ((p.d & kDisplayAcquireFence) != 0)) {
+        if (fence >= 0) close(fence);
+        break;
+      }
+      pthread_mutex_lock(&g_lock);
+      struct Buffer* b = NULL;
+      for (int i = 0; i < kBuffers; ++i)
+        if (g_buffers[i].buffer && g_buffers[i].id == id) b = &g_buffers[i];
+      int resized = 0;
+      if (b && g_layer) {
+        apply(b->buffer, b->width, b->height, fence, p.c, p.d);
+        resized = g_size_changed;
+        g_size_changed = 0;
+        pthread_mutex_unlock(&g_lock);
+      } else {
+        uint32_t generation = g_generation;
+        pthread_mutex_unlock(&g_lock);
+        release_frame(generation, p.c, fence, (p.d & kDisplayReleaseFences) != 0);
+      }
+      if (resized) tell_frame_size();
+    } else {
+      if (fence >= 0) close(fence);
+      break;
+    }
+  }
+  pthread_mutex_lock(&g_lock);
+  pthread_mutex_lock(&g_client_lock);
+  g_client = -1;
+  ++g_generation;
+  // Wake workers holding a duplicate of this socket before we close the connection.
+  shutdown(fd, SHUT_RDWR);
+  pthread_mutex_unlock(&g_client_lock);
+  if (g_layer && g_on_screen) {
+    SetBufferWithRelease set = buffer_release_api();
+    if (set) {
+      ASurfaceTransaction* t = ASurfaceTransaction_create();
+      set(t, g_layer->control, NULL, -1, NULL, on_buffer_release);
+      ASurfaceTransaction_apply(t);
+      ASurfaceTransaction_delete(t);
+    }
+  }
+  g_on_screen = 0;
+  // The size stays: it is the guest's panel, which a new host draws the same, and a panel laid
+  // out while no frame is coming (the app coming back to the front) reads it. The next frame is
+  // news either way.
+  g_size_changed = 1;
+  forget_buffers();
+  apply(NULL, 0, 0, -1, 0, 0);  // the layer hides: what is under it shows
+  pthread_mutex_unlock(&g_lock);
+  close(fd);
+  LOGI("display link: the host is gone");
+}
+
+static void* listen_main(void* arg) {
+  (void)arg;
+  struct sockaddr_un sa = {0};
+  sa.sun_family = AF_UNIX;
+  const size_t n = strlen(IDROID_DISPLAY_LINK_NAME);
+  memcpy(sa.sun_path + 1, IDROID_DISPLAY_LINK_NAME, n);
+  int ls = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+  if (ls < 0 || bind(ls, (struct sockaddr*)&sa, (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + n)) != 0 ||
+      listen(ls, 1) != 0) {
+    LOGI("display link: cannot listen: %s", strerror(errno));
+    if (ls >= 0) close(ls);
+    return NULL;
+  }
+  for (;;) {
+    int fd = accept4(ls, NULL, NULL, SOCK_CLOEXEC);
+    if (fd < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    serve(fd);
+  }
+  close(ls);
+  return NULL;
+}
+
+// The surface the layer lies on (null: none), from the panel's view.
+JNIEXPORT void JNICALL Java_dev_iosruntime_ikernel_DisplayLink_setSurface(JNIEnv* env, jclass cls, jobject surface) {
+  if (g_vm == NULL) (*env)->GetJavaVM(env, &g_vm);
+  if (g_display_link == NULL) g_display_link = (jclass)(*env)->NewGlobalRef(env, cls);
+  if (g_on_frame_size == NULL) {
+    g_on_frame_size = (*env)->GetStaticMethodID(env, cls, "onFrameSize", "()V");
+    if (g_on_frame_size == NULL) return;
+  }
+  pthread_mutex_lock(&g_lock);
+  ANativeWindow* new_window = surface ? ANativeWindow_fromSurface(env, surface) : NULL;
+  ASurfaceControl* new_parent = new_window
+      ? ASurfaceControl_createFromWindow(new_window, "AndroidRuntime panel host") : NULL;
+  int new_owned = new_parent != NULL;
+  if (!new_parent && new_window) {
+    ANativeWindow_release(new_window);
+    new_window = NULL;
+  }
+  if (g_layer && new_parent) {
+    // Move the live buffer-bearing layer onto the new output parent atomically so an
+    // active or idle frame keeps its buffer ownership and fences across display switches.
+    ASurfaceTransaction* t = ASurfaceTransaction_create();
+    if (new_owned) {
+      ASurfaceTransaction_setVisibility(t, new_parent, ASURFACE_TRANSACTION_VISIBILITY_SHOW);
+      ASurfaceTransaction_setZOrder(t, new_parent, 1);
+    }
+    ASurfaceTransaction_reparent(t, g_layer->control, new_parent);
+    if (g_parent && g_parent_owned) ASurfaceTransaction_reparent(t, g_parent, NULL);
+    g_rate_set = 0;  // a new display surface may target a different refresh rate
+    set_shown(t);
+    set_rate(t);
+    ASurfaceTransaction_apply(t);
+    ASurfaceTransaction_delete(t);
+    if (g_parent) ASurfaceControl_release(g_parent);
+    if (g_window) ANativeWindow_release(g_window);
+    g_parent = new_parent;
+    g_window = new_window;
+    g_parent_owned = new_owned;
+  } else {
+    if (g_layer) {
+      ASurfaceTransaction* t = ASurfaceTransaction_create();
+      SetBufferWithRelease set = buffer_release_api();
+      if (set && g_on_screen) set(t, g_layer->control, NULL, -1, NULL, on_buffer_release);
+      ASurfaceTransaction_reparent(t, g_layer->control, NULL);
+      if (g_parent && g_parent_owned) ASurfaceTransaction_reparent(t, g_parent, NULL);
+      if (!set && g_on_screen && g_client >= 0) {
+        // Removing the layer is the transaction that releases its last buffer.
+        struct Shown* shown = malloc(sizeof *shown);
+        *shown = (struct Shown){g_generation, g_on_screen_seq, 1, g_layer, g_on_screen_forward_fence};
+        ++g_layer->holds;
+        ASurfaceTransaction_setOnComplete(t, shown, on_complete);
+      }
+      ASurfaceTransaction_apply(t);
+      ASurfaceTransaction_delete(t);
+      layer_drop(g_layer);
+      g_layer = NULL;
+    } else if (g_parent && g_parent_owned) {
+      ASurfaceTransaction* t = ASurfaceTransaction_create();
+      ASurfaceTransaction_reparent(t, g_parent, NULL);
+      ASurfaceTransaction_apply(t);
+      ASurfaceTransaction_delete(t);
+    }
+    if (g_parent) {
+      ASurfaceControl_release(g_parent);
+      g_parent = NULL;
+    }
+    if (g_window) {
+      ANativeWindow_release(g_window);
+      g_window = NULL;
+    }
+    g_parent_owned = 0;
+    g_on_screen = 0;
+    if (new_parent) {
+      ASurfaceControl* control = ASurfaceControl_create(new_parent, "AndroidRuntime panel");
+      if (control) {
+        g_layer = calloc(1, sizeof *g_layer);
+        g_layer->control = control;
+        g_layer->holds = 1;
+        g_parent = new_parent;
+        g_window = new_window;
+        g_parent_owned = new_owned;
+        if (new_owned) {
+          ASurfaceTransaction* t = ASurfaceTransaction_create();
+          ASurfaceTransaction_setVisibility(t, g_parent, ASURFACE_TRANSACTION_VISIBILITY_SHOW);
+          ASurfaceTransaction_setZOrder(t, g_parent, 1);
+          ASurfaceTransaction_apply(t);
+          ASurfaceTransaction_delete(t);
+        }
+      } else {
+        ASurfaceControl_release(new_parent);
+        if (new_window) ANativeWindow_release(new_window);
+      }
+    } else if (new_window) {
+      ANativeWindow_release(new_window);
+    }
+    g_rate_set = 0;  // a new layer has no rate yet
+  }
+  send_showing();
+  if (!g_started) {
+    g_started = 1;
+    pthread_t t;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_create(&t, &attr, listen_main, NULL);
+    pthread_attr_destroy(&attr);
+  }
+  pthread_mutex_unlock(&g_lock);
+}
+
+// The guest display's refresh rate, used as a SurfaceFlinger frame-rate request.
+JNIEXPORT void JNICALL Java_dev_iosruntime_ikernel_DisplayLink_setFrameRate(JNIEnv* env, jclass cls, jfloat hz) {
+  (void)env;
+  (void)cls;
+  pthread_mutex_lock(&g_lock);
+  g_rate = hz;
+  if (g_layer && g_rate != g_rate_set) {
+    ASurfaceTransaction* t = ASurfaceTransaction_create();
+    set_rate(t);
+    ASurfaceTransaction_apply(t);
+    ASurfaceTransaction_delete(t);
+  }
+  pthread_mutex_unlock(&g_lock);
+}
+
+// The panel's rectangle on the surface, in its pixels, and whether the panel is on.
+JNIEXPORT void JNICALL Java_dev_iosruntime_ikernel_DisplayLink_setPanel(JNIEnv* env, jclass cls, jint left, jint top,
+                                                                   jint width, jint height, jboolean on) {
+  (void)env;
+  (void)cls;
+  pthread_mutex_lock(&g_lock);
+  g_left = left, g_top = top, g_width = width, g_height = height;
+  g_shown = on;
+  if (g_layer) {
+    ASurfaceTransaction* t = ASurfaceTransaction_create();
+    if (g_on_screen && g_width > 0 && g_height > 0) {
+      ARect source = {0, 0, (int32_t)g_frame_width, (int32_t)g_frame_height};
+      ARect dest = {g_left, g_top, g_left + g_width, g_top + g_height};
+      ASurfaceTransaction_setGeometry(t, g_layer->control, &source, &dest, ANATIVEWINDOW_TRANSFORM_IDENTITY);
+    }
+    set_shown(t);
+    ASurfaceTransaction_apply(t);
+    ASurfaceTransaction_delete(t);
+  }
+  pthread_mutex_unlock(&g_lock);
+}
+
+// The size of the picture the host's frames carry, as the last one said it, in one read: width
+// in the high half, height in the low, and 0 where none has come. Under hardware rendering no
+// pixel data reaches Java, so layout reads the panel's shape from this value.
+JNIEXPORT jlong JNICALL Java_dev_iosruntime_ikernel_DisplayLink_frameSizeNative(JNIEnv* env, jclass cls) {
+  (void)env;
+  (void)cls;
+  pthread_mutex_lock(&g_lock);
+  jlong size = (jlong)g_frame_width << 32 | (jlong)g_frame_height;
+  pthread_mutex_unlock(&g_lock);
+  return size;
+}

@@ -41,6 +41,8 @@ def buildIkernel = tasks.register('buildIkernel', Exec) {
     inputs.dir 'src/main/cpp'
     inputs.property 'ndk', android.ndkVersion
     outputs.file new File(kernelDir, 'ikernel')
+    outputs.file new File(kernelDir, 'libruntime_display.so')
+    outputs.file new File(kernelDir, 'libdisplayrelay.so')
     outputs.dir nativeFiles
     commandLine 'sh', script, android.sdkDirectory, android.ndkVersion, kernelDir
     doLast {
@@ -48,6 +50,10 @@ def buildIkernel = tasks.register('buildIkernel', Exec) {
             from new File(kernelDir, 'ikernel')
             into nativeFiles.get().dir('arm64-v8a')
             rename { 'libikernel.so' }
+        }
+        project.copy {
+            from new File(kernelDir, 'libruntime_display.so'), new File(kernelDir, 'libdisplayrelay.so')
+            into nativeFiles.get().dir('arm64-v8a')
         }
     }
 }

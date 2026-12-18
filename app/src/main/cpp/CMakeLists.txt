@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 cmake_minimum_required(VERSION 3.22)
-project(idroid LANGUAGES CXX ASM)
+project(idroid LANGUAGES C CXX ASM)
 
 # Android arm64 only: configure with the NDK toolchain (scripts/build.sh).
 set(CMAKE_CXX_STANDARD 20)
@@ -53,3 +53,12 @@ add_executable(ikernel
 )
 target_include_directories(ikernel PRIVATE kernel)
 target_link_options(ikernel PRIVATE -static)
+
+add_library(runtime_display SHARED display/display.c)
+target_include_directories(runtime_display PRIVATE kernel)
+target_link_libraries(runtime_display PRIVATE android log dl)
+
+# Package the relay as an executable in the APK's extracted native library directory.
+add_executable(displayrelay display/display-relay.c)
+set_target_properties(displayrelay PROPERTIES OUTPUT_NAME libdisplayrelay.so)
+target_include_directories(displayrelay PRIVATE kernel)

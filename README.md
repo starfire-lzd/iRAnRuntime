@@ -50,11 +50,11 @@ ANDROID_SERIAL=DEVICE scripts/run-amap.sh
 ANDROID_SERIAL=DEVICE scripts/run-amap.sh --root /path/to/prepared-root --ipa /path/to/amap.ipa
 ```
 
-脚本构建本仓内核和客体组件，复用本仓 `build/android/fwprep`（缺失时通过 Go 构建），首次将固件部署到独立 shell 目录，随后为每次运行分配新的 root 和 scratch，生成应用容器及启动器，启动独立 GPU socket，并连接 Android 原生面板。面板回传触摸，前台定位桥提供 Android 定位和罗盘，trustd 通过 Android 信任后端验证证书。首次定位需要授予权限。独立包使用信任端口 37978、定位端口 37979。
+脚本构建本仓内核和客体组件，复用本仓 `build/android/fwprep`（缺失时通过 Go 构建），首次将固件部署到独立 shell 目录，随后为每次运行分配新的 root 和 scratch，生成应用容器及启动器，启动独立 GPU socket，并连接 Android 原生面板。画面由 GPU host 通过 AHardwareBuffer 交给 SurfaceFlinger；面板 socket 传递触摸和控制消息。前台定位桥提供 Android 定位和罗盘，trustd 通过 Android 信任后端验证证书。首次定位需要授予权限。独立包使用信任端口 37978、定位端口 37979。
 
-默认运行 86400 秒，可通过 `IOSRUNTIME_TEST_SECONDS` 调整。输出保存在 `build/runtime-render/backboard.*`，包含客体日志、场景日志和面板截图。初次部署后复跑复用基础固件；更换固件时请另行部署新的基础目录。已有独立 GPU 部署可通过 `ANDROIDRUNTIME_GPU_REMOTE` 指定其设备目录。
+默认运行 86400 秒，可通过 `IOSRUNTIME_TEST_SECONDS` 调整。输出保存在 `build/runtime-render/backboard.*`，包含客体日志和场景日志；`--capture-panel` 模式另存 IDFB 像素验收及面板截图。初次部署后复跑复用基础固件；更换固件时请另行部署新的基础目录。已有独立 GPU 部署可通过 `ANDROIDRUNTIME_GPU_REMOTE` 指定其设备目录。
 
-该入口的成功退出表示原生场景已提交并捕获面板帧；地图内容、导航和触摸覆盖范围仍需按实际画面验收。运行结束会停止本次 GPU host 与客体组；设备运行目录保留应用 Data。不要同时运行多个该入口。
+该入口的成功退出表示原生场景已提交并记录 SwapEnd；`--capture-panel` 另检查像素接收。运行结束会停止本次 GPU host 与客体组；设备运行目录保留应用 Data。不要同时运行多个该入口。
 
 复用上次运行的客体容器和 Data（包括隐私授权状态）：
 
@@ -63,6 +63,12 @@ ANDROID_SERIAL=DEVICE scripts/resume-amap.sh build/runtime-render/backboard.RUN
 ```
 
 此命令使用该目录的 `device-root` 记录并建立新的 scratch，持续运行到应用退出或终端中断。`ANDROIDRUNTIME_GPU_REMOTE` 可指定已有的独立 GPU 目录，面板端口默认 39774。初次后台出帧可以使用 `scripts/run-amap.sh --capture-panel`；基础固件已部署、构建产物已就绪时可加 `--device-root --no-build`。后台模式不会开启 Android viewer，不能代替定位与信任服务及触摸验收。
+
+GPU 直显沿用苹果原生 QuartzCore / IOMobileFramebuffer 提交：`SwapEnd → ikernel → GPU host → AHardwareBuffer → SurfaceControl`。GPU host 使用 `--display` 启动 APK 内的 `libdisplayrelay.so`，通过 `run-as` 转发缓冲区句柄和同步 fence。APK 内的 `libruntime_display.so` 接收缓冲区并直接提交给 SurfaceFlinger，按实际客体画幅设置显示和触摸区域。此路径不经过 Java Bitmap，也不受 IDFB 的 30 FPS 限速；实际帧率由客体、GPU 和 Android 显示调度决定。启动前需安装包含上述两个 native 文件的 Debug APK。直显模式不同时运行 IDFB 像素采集，避免额外的整帧读回。
+
+### 直显验证限制
+
+AHardwareBuffer 接收端与启动入口已完成本地编译；设备直显、颜色、切换前后台、触摸和定位尚待复测。GPU 转译层现有的绘制功能缺口及首页透明区域重影仍需单独处理。
 
 首次本地部署要求完整准备后的固件根目录，包含 `registry.bin`、已补丁的 arm64e 共享缓存、系统服务、ICU、`usr/share/langid`、FontServices、CoreUI、HID 插件和匹配的 reims 图形 bundle。系统服务和 dyld 需保留执行权限。固件输入及 GPU 二进制均保存在 Git 忽略目录。
 

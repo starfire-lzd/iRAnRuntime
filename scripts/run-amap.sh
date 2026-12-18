@@ -71,7 +71,17 @@ if [[ -z ${ANDROIDRUNTIME_GPU_REMOTE:-} ]]; then
     adb -s "$ANDROID_SERIAL" push "$gpu_dir/." "$gpu_remote/" >/dev/null
 fi
 export IOSRUNTIME_GPU_SOCKET=@androidruntime-amap
-adb -s "$ANDROID_SERIAL" shell -T "cd '$gpu_remote'; LD_LIBRARY_PATH='$gpu_remote/lib' nohup bin/gpu-host --driver '$gpu_remote/driver' '$IOSRUNTIME_GPU_SOCKET' > '$baseline/gpu-host.log' 2>&1 </dev/null & echo \$!" > "$repo/build/amap-gpu.pid"
+display_args=
+if [[ $panel == --show-panel ]]; then
+    apk=$(adb -s "$ANDROID_SERIAL" shell -T 'pm path dev.androidruntime.ikernel' | tr -d '\r' | sed -n 's/^package://p' | head -1)
+    relay=${apk%/*}/lib/arm64/libdisplayrelay.so
+    adb -s "$ANDROID_SERIAL" shell -T "test -x '$relay'" || {
+        echo 'Install the APK containing libdisplayrelay.so before starting GPU display.' >&2
+        exit 1
+    }
+    display_args="--display 'run-as dev.androidruntime.ikernel $relay' --mode 1170x2532"
+fi
+adb -s "$ANDROID_SERIAL" shell -T "cd '$gpu_remote'; LD_LIBRARY_PATH='$gpu_remote/lib' nohup bin/gpu-host --driver '$gpu_remote/driver' $display_args '$IOSRUNTIME_GPU_SOCKET' > '$baseline/gpu-host.log' 2>&1 </dev/null & echo \$!" > "$repo/build/amap-gpu.pid"
 gpu_pid=$(tr -d '\r' < "$repo/build/amap-gpu.pid")
 trap 'adb -s "$ANDROID_SERIAL" shell -T "kill $gpu_pid" >/dev/null 2>&1 || true' EXIT
 for ((attempt=0; attempt<100; attempt++)); do
