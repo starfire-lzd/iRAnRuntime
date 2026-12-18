@@ -68,7 +68,7 @@ public final class AndroidLocationBridge implements AutoCloseable {
                 .put("compass", rotation != null && field != null);
     }
     private void listen() {
-        try (ServerSocket listener = new ServerSocket(37879, 16, InetAddress.getByName("127.0.0.1"))) {
+        try (ServerSocket listener = new ServerSocket(37979, 16, InetAddress.getByName("127.0.0.1"))) {
             server = listener;
             while (!closed) {
                 Socket socket = listener.accept();

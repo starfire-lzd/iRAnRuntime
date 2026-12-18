@@ -8,7 +8,7 @@ usage() {
 Usage: ANDROID_SERIAL=SERIAL deploy-root.sh shell (--root DIR | --ipsw FILE | --from-package PACKAGE)
        ANDROID_SERIAL=SERIAL deploy-root.sh app   (--root DIR | --ipsw FILE | --from-package PACKAGE)
 
-App mode uses the installed dev.iosruntime.ikernel debug package.
+App mode uses the installed dev.androidruntime.ikernel debug package.
 --root takes a prepared iDroid root with a patched cache and IOKit registry.
 --ipsw takes a local iPhone14,7 iOS 27.2.1 (24B156) restore file.
 --from-package copies dyld, the shared cache and ICU data from files/root
@@ -32,9 +32,13 @@ elif [[ $# != 3 ]]; then
 fi
 mode=$1
 case "$mode" in
-    shell) destination=/data/local/tmp/iosruntime-ikernel ;;
+    shell)
+        destination=${IOSRUNTIME_DEVICE_ROOT:-/data/local/tmp/iosruntime-ikernel}
+        [[ $destination =~ ^/data/local/tmp/iosruntime-[a-zA-Z0-9._-]+$ ]] ||
+            die "Expected a shell destination under /data/local/tmp/iosruntime-*" ;;
+
     app)
-        package=dev.iosruntime.ikernel
+        package=dev.androidruntime.ikernel
         destination=/data/user/0/$package/files/iosruntime-ikernel ;;
     *) die "Target must be shell or app" ;;
 esac
@@ -115,7 +119,7 @@ elif [[ $2 == --from-package ]]; then
         done
         copy_system files/root "$stage/root" \
             System/Library/Frameworks/{UIKit,QuartzCore,CoreText,CarPlay,WebKit}.framework \
-            System/Library/PrivateFrameworks/{UIKitCore,CoreEmoji,BackBoardServices,FrontBoardServices,FontServices,WebKitLegacy}.framework \
+            System/Library/PrivateFrameworks/{UIKitCore,CoreUI,CoreEmoji,BackBoardServices,FrontBoardServices,FontServices,WebKitLegacy}.framework \
             System/Library/CoreServices/SystemVersion.plist System/Library/Fonts \
             System/Library/BackBoard/EventProcessorConfiguration.plist \
             System/Library/HIDPlugins/ServicePlugins/IOHIDEventServicePlugin.plugin \

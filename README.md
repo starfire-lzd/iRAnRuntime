@@ -4,7 +4,7 @@ AndroidRuntime 将 Android 宿主、ikernel、客体服务和固件准备工具�
 
 | 目录 | 内容 |
 | --- | --- |
-| `app/` | Android 应用，包名 `dev.iosruntime.ikernel` |
+| `app/` | Android 应用，包名 `dev.androidruntime.ikernel` |
 | `app/src/main/cpp/` | ikernel 内核与构建配置 |
 | `guest/` | 自研客体组件，包括管理、显示、渲染、定位、DNS 和服务桥接 |
 | `tools/` | fwprep 固件准备工具及客体应用处理脚本 |
@@ -30,10 +30,44 @@ APK 位于 `app/build/outputs/apk/debug/app-debug.apk`，ikernel 位于 `app/bui
 
 ## 来源与归档
 
-代码选择性迁自原 `idroid` 提交 `6a6b761` 和 `iOSRuntime` 提交 `35b0f0f`。两个旧仓库在原位置保留归档，新项目独立维护单一 Git 历史。旧版独立高德应用、CarPlay、完整系统启动流程和 GPU 工程留在旧仓库。
+代码选择性迁自原 `idroid` 提交 `6a6b761` 和 `iOSRuntime` 提交 `35b0f0f`。两个旧仓库在原位置保留归档，新项目独立维护单一 Git 历史。旧版独立高德应用、CarPlay 和完整系统启动流程留在旧仓库。多进程高德所需 GPU host、兼容组件和上游补丁位于 `tools/gpu/`。
 
 本仓库保存自研源码及其原有许可声明，不保存苹果固件、官方库、共享缓存、密钥或解包产物。这些本地输入放在 `local/` 下，具体约定见 [local/README.md](local/README.md)。
 
 ## 已知限制
 
-APK 构建成功只说明编译与打包通过，不代表设备安装、客体应用运行或车辆功能已经验证。完整系统和 GPU 流程不属于本项目当前交付范围。
+APK 构建成功只说明编译与打包通过，不代表设备安装、客体应用运行或车辆功能已经验证。完整系统和旧版独立应用流程留在归档仓库。
+
+## 高德真机复跑
+
+准备 `local/firmware/root`（已补丁的共享缓存、registry.bin、原生系统服务和框架资源，包含与 GPU host 同版的 reims-graphics.bundle）、`local/apps/amap.ipa` 和 `local/gpu/{bin,lib,driver}`。GPU 源码和构建方式见 [tools/gpu/README.md](tools/gpu/README.md)。
+
+```sh
+./gradlew :app:assembleDebug
+adb -s "$ANDROID_SERIAL" install -r app/build/outputs/apk/debug/app-debug.apk
+ANDROID_SERIAL=DEVICE scripts/run-amap.sh
+# 也可显式指定本地输入
+ANDROID_SERIAL=DEVICE scripts/run-amap.sh --root /path/to/prepared-root --ipa /path/to/amap.ipa
+```
+
+脚本构建本仓内核和客体组件，复用本仓 `build/android/fwprep`（缺失时通过 Go 构建），首次将固件部署到独立 shell 目录，随后为每次运行分配新的 root 和 scratch，生成应用容器及启动器，启动独立 GPU socket，并连接 Android 原生面板。面板回传触摸，前台定位桥提供 Android 定位和罗盘，trustd 通过 Android 信任后端验证证书。首次定位需要授予权限。独立包使用信任端口 37978、定位端口 37979。
+
+默认运行 86400 秒，可通过 `IOSRUNTIME_TEST_SECONDS` 调整。输出保存在 `build/runtime-render/backboard.*`，包含客体日志、场景日志和面板截图。初次部署后复跑复用基础固件；更换固件时请另行部署新的基础目录。已有独立 GPU 部署可通过 `ANDROIDRUNTIME_GPU_REMOTE` 指定其设备目录。
+
+该入口的成功退出表示原生场景已提交并捕获面板帧；地图内容、导航和触摸覆盖范围仍需按实际画面验收。运行结束会停止本次 GPU host 与客体组；设备运行目录保留应用 Data。不要同时运行多个该入口。
+
+复用上次运行的客体容器和 Data（包括隐私授权状态）：
+
+```sh
+ANDROID_SERIAL=DEVICE scripts/resume-amap.sh build/runtime-render/backboard.RUN
+```
+
+此命令使用该目录的 `device-root` 记录并建立新的 scratch，持续运行到应用退出或终端中断。`ANDROIDRUNTIME_GPU_REMOTE` 可指定已有的独立 GPU 目录，面板端口默认 39774。初次后台出帧可以使用 `scripts/run-amap.sh --capture-panel`；基础固件已部署、构建产物已就绪时可加 `--device-root --no-build`。后台模式不会开启 Android viewer，不能代替定位与信任服务及触摸验收。
+
+首次本地部署要求完整准备后的固件根目录，包含 `registry.bin`、已补丁的 arm64e 共享缓存、系统服务、ICU、`usr/share/langid`、FontServices、CoreUI、HID 插件和匹配的 reims 图形 bundle。系统服务和 dyld 需保留执行权限。固件输入及 GPU 二进制均保存在 Git 忽略目录。
+
+## 已验证范围
+
+K70 独立包已完成隐私授权和使用期间定位授权，原生面板显示地图和中文首页，触摸可进入驾车路线输入页。定位探针收到 4 次真实定位和 2 次罗盘回调，未使用模拟位置。地图后台连续 60 秒捕获 88 帧并维持进程运行。首次授权状态保存在独立客体 Data 中。
+
+平移缩放和导航全流程尚未完成独立项目验收。截图与设备日志保留在本机 `build/`，不进入 Git。

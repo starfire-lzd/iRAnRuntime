@@ -1,0 +1,18 @@
+images.kr: 0
+images.count: 5
+images.format: 1
+images.range: 1
+images.populated: 1
+images.header: 1
+read.kr: 0
+read.size: 1
+read.populated: 1
+read.empty.kr: 0
+read.empty.size: 0
+read.invalid.kr: 1
+short.kr: 4
+legacy.kr: 0
+legacy.count: 4
+fork: exit 0
+exec: 0
+end: reached

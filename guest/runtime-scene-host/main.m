@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #import <Foundation/Foundation.h>
+#import <UIKit/UIGeometry.h>
 #import "../runtime-manager/running-board.h"
 #import <QuartzCore/QuartzCore.h>
 #import <dlfcn.h>
@@ -16,6 +17,8 @@ extern kern_return_t bootstrap_look_up(mach_port_t, const char *, mach_port_t *)
 static const char *const serviceName = "dev.iosruntime.scene-host";
 static const char *const shellService = "com.apple.frontboard.systemappservices";
 static BOOL gDismissBootUI = NO;
+static id gDisplayConfiguration;
+static id gDisplayContext;
 
 static void sceneLog(const char *format, ...) {
     int fd = open("/private/var/tmp/runtime-scene-host.log",
@@ -55,12 +58,16 @@ static int dismissInterstitialOverlayForExperiment(void) {
 + (instancetype)mainDisplay;
 @property(nonatomic, readonly) uint32_t displayId;
 @property(nonatomic, readonly) CGRect bounds;
-@property(nonatomic, readonly) CGFloat pointScale;
+@property(nonatomic, readonly) NSUInteger pointScale;
 @property(nonatomic, readonly) CGFloat maximumLogicalScale;
 @property(nonatomic, readonly) CGFloat minimumLogicalScale;
 @property(nonatomic, readonly) CGSize nativeSize;
 @property(nonatomic, readonly) CGSize logicalScale;
 @property(nonatomic, readonly) NSString *name;
+@end
+
+@protocol SceneDisplayConfiguration <NSObject>
+- (CGFloat)pointScale;
 @end
 
 @protocol SceneContext <NSObject>
@@ -105,6 +112,23 @@ static int dismissInterstitialOverlayForExperiment(void) {
 - (id)createSceneWithDefinition:(id)definition;
 @end
 
+@interface NSObject (SceneDisplayInsets)
+- (UIEdgeInsets)peripheryInsets;
+- (UIEdgeInsets)safeAreaInsetsPortrait;
+- (UIEdgeInsets)safeAreaInsetsLandscapeLeft;
+- (UIEdgeInsets)safeAreaInsetsLandscapeRight;
+- (UIEdgeInsets)safeAreaInsetsPortraitUpsideDown;
+- (CGFloat)homeAffordanceOverlayAllowance;
+- (CGFloat)systemMinimumMargin;
+- (void)setPeripheryInsets:(UIEdgeInsets)insets;
+- (void)setSafeAreaInsetsPortrait:(UIEdgeInsets)insets;
+- (void)setSafeAreaInsetsLandscapeLeft:(UIEdgeInsets)insets;
+- (void)setSafeAreaInsetsLandscapeRight:(UIEdgeInsets)insets;
+- (void)setSafeAreaInsetsPortraitUpsideDown:(UIEdgeInsets)insets;
+- (void)setHomeAffordanceOverlayAllowance:(CGFloat)value;
+- (void)setSystemMinimumMargin:(CGFloat)value;
+@end
+
 @interface NSObject (SceneWorkspaceRequests)
 + (id)definition;
 + (id)identityForIdentifier:(NSString *)identifier workspaceIdentifier:(NSString *)workspace;
@@ -142,7 +166,6 @@ static int dismissInterstitialOverlayForExperiment(void) {
 - (void)ui_setHitTestsAsOpaque:(BOOL)value;
 - (void)setProximityDetectionMode:(int)mode;
 - (id)requestUISensorMode:(id)mode;
-- (CGFloat)pointScale;
 - (void)activateWithTransitionContext:(id)context;
 - (NSString *)internalWorkspaceIdentifier;
 + (id)identityForInjectedEndpointToProcessIdentity:(id)identity;
@@ -558,7 +581,8 @@ static void attachForegroundLayer(RuntimeSceneHost *host, pid_t pid, uint32_t ge
             continue;
         Class<SceneScreen> screenClass = (Class<SceneScreen>)NSClassFromString(@"UIScreen");
         id<SceneScreen> screen = [screenClass mainScreen];
-        CGFloat scale = [screen scale];
+        CGFloat scale = gDisplayConfiguration ?
+            [(id<SceneDisplayConfiguration>)gDisplayConfiguration pointScale] : [screen scale];
         int result = [host submitContext:context display:0 commit:0 scale:scale peer:pid];
         sceneLog("RuntimeSceneHost native scene layer pid=%d context=%u result=%d\n", pid, context, result);
         if (!result)
@@ -593,8 +617,10 @@ static void activateForegroundScene(RuntimeSceneHost *host, pid_t pid, NSString 
         if (!scene)
             return;
         id<SceneDisplay> display = nativeDisplay();
-        id config = [[NSClassFromString(@"FBSDisplayConfiguration") alloc] initWithCADisplay:display];
+        id<SceneDisplayConfiguration> config = gDisplayConfiguration ?: [[NSClassFromString(@"FBSDisplayConfiguration") alloc] initWithCADisplay:display];
         CGFloat scale = [config pointScale];
+        sceneLog("RuntimeSceneHost scene display configuration pointScale=%.2f bounds=%.0fx%.0f\n",
+                 scale, display.bounds.size.width, display.bounds.size.height);
         if (scale <= 0) return;
         CGRect frame = CGRectApplyAffineTransform(display.bounds, CGAffineTransformMakeScale(1/scale, 1/scale));
         [scene configureParameters:^(id parameters) {
@@ -604,6 +630,13 @@ static void activateForegroundScene(RuntimeSceneHost *host, pid_t pid, NSString 
                 [settings setInterfaceOrientation:1];
                 [settings setForeground:YES];
                 [settings setOccluded:NO];
+                [settings setPeripheryInsets:[gDisplayContext peripheryInsets]];
+                [settings setSafeAreaInsetsPortrait:[gDisplayContext safeAreaInsetsPortrait]];
+                [settings setSafeAreaInsetsLandscapeLeft:[gDisplayContext safeAreaInsetsLandscapeLeft]];
+                [settings setSafeAreaInsetsLandscapeRight:[gDisplayContext safeAreaInsetsLandscapeRight]];
+                [settings setSafeAreaInsetsPortraitUpsideDown:[gDisplayContext safeAreaInsetsPortraitUpsideDown]];
+                [settings setHomeAffordanceOverlayAllowance:[gDisplayContext homeAffordanceOverlayAllowance]];
+                [settings setSystemMinimumMargin:[gDisplayContext systemMinimumMargin]];
 
             }];
         }];
@@ -695,40 +728,54 @@ static id startNativeWorkspace(void) {
     return domain;
 }
 
-@interface NSObject (RuntimeDisplayMode)
+@interface NSObject (RuntimeDisplayConfiguration)
 - (id)currentMode;
-- (void)setCurrentMode:(id)mode;
-- (void)_setPointScale:(unsigned)scale;
-- (void)_setPreferredUIScale:(unsigned)scale;
+- (id)_copyWithOverrideSize:(CGSize)size scale:(CGFloat)scale;
+- (id)copyWithOverrideMode:(id)mode;
+- (id)mainDisplayContext;
+- (id)deviceContext;
+- (id)persistedSceneIdentifiers;
+- (BOOL)supportAppSceneRequests;
+- (void)setDisplayConfiguration:(id)configuration;
+- (id)initWithDisplayConfiguration:(id)configuration;
+- (id)initWithDisplayConfiguration:(id)configuration displayEdgeInfo:(id)edges;
++ (id)defaultDisplayEdgeInfoForceInsets:(BOOL)force;
+- (id)initWithMainDisplayContext:(id)main launchDisplayContext:(id)launch
+                  deviceContext:(id)device persistedSceneIdentifiers:(id)identifiers
+        supportAppSceneRequests:(BOOL)support;
 @end
 
 static BOOL configureDisplayScale(void) {
-    void *gestalt = dlopen("/usr/lib/libMobileGestalt.dylib", RTLD_NOW | RTLD_LOCAL);
-    CFTypeRef (*copyAnswer)(CFStringRef) = gestalt ? dlsym(gestalt, "MGCopyAnswer") : NULL;
-    id answer = copyAnswer ? CFBridgingRelease(copyAnswer(CFSTR("main-screen-scale"))) : nil;
-    unsigned scale = [answer respondsToSelector:@selector(unsignedIntValue)] ? [answer unsignedIntValue] : 0;
+    void *iokit = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_NOW | RTLD_LOCAL);
+    mach_port_t (*entryFromPath)(mach_port_t, const char *) = dlsym(iokit, "IORegistryEntryFromPath");
+    CFTypeRef (*copyProperty)(mach_port_t, CFStringRef, CFAllocatorRef, unsigned) =
+        dlsym(iokit, "IORegistryEntryCreateCFProperty");
+    kern_return_t (*releaseEntry)(mach_port_t) = dlsym(iokit, "IOObjectRelease");
+    if (!entryFromPath || !copyProperty || !releaseEntry) return NO;
+    mach_port_t chosen = entryFromPath(MACH_PORT_NULL, "IODeviceTree:/chosen");
+    id value = CFBridgingRelease(copyProperty(chosen, CFSTR("display-scale"), NULL, 0));
+    if (chosen) releaseEntry(chosen);
+    uint32_t scale = 0;
+    if ([value isKindOfClass:NSData.class] && [value length] == sizeof scale)
+        [value getBytes:&scale length:sizeof scale];
     id<SceneDisplay> display = nativeDisplay();
-    id mode = [(id)display currentMode];
-    if (!scale || !mode) {
-        sceneLog("RuntimeSceneHost display scale unavailable answer=%s mode=%s\n",
-                 [answer description].UTF8String, [mode description].UTF8String);
-        return NO;
-    }
-    [mode _setPointScale:scale];
-    [mode _setPreferredUIScale:scale];
-    [(id)display setCurrentMode:mode];
-    sceneLog("RuntimeSceneHost configured display scale=%u current=%.2f mode=%s\n",
-             scale, (double)display.pointScale, [mode description].UTF8String);
-    return YES;
+    id configuration = [[NSClassFromString(@"FBSDisplayConfiguration") alloc] initWithCADisplay:display];
+    if (!scale || !configuration) return NO;
+    CGSize size = CGSizeMake(display.bounds.size.width / scale, display.bounds.size.height / scale);
+    id mode = [[configuration currentMode] _copyWithOverrideSize:size scale:scale];
+    gDisplayConfiguration = [configuration copyWithOverrideMode:mode];
+    sceneLog("RuntimeSceneHost configured display scale=%u logical=%.0fx%.0f configuration=%s\n",
+             scale, size.width, size.height, [gDisplayConfiguration description].UTF8String);
+    return gDisplayConfiguration != nil;
 }
 
 static id initializeNativeWorkspace(RuntimeSceneHost *host) {
-    if (host.usesDefaultShell && !configureDisplayScale())
-        return nil;
     if (!loadFrontBoardFrameworks())
         return nil;
-    if (host.usesDefaultShell)
+    if (host.usesDefaultShell) {
+        if (!configureDisplayScale()) return nil;
         setenv("XPC_SERVICE_NAME", serviceName, 1);
+    }
     // FrontBoard decodes the application's native UIKit scene specification by class name.
     const char *uikit = "/System/Library/Frameworks/UIKit.framework/UIKit";
     if (!dlopen(uikit, RTLD_NOW | RTLD_LOCAL) ||
@@ -763,7 +810,19 @@ static id initializeNativeWorkspace(RuntimeSceneHost *host) {
         return nil;
     if (host.usesDefaultShell) {
         id support = [NSClassFromString(@"UISApplicationSupportService") sharedInstance];
-        id appContext = [NSClassFromString(@"UISApplicationInitializationContext") defaultContext];
+        id baseContext = [NSClassFromString(@"UISApplicationInitializationContext") defaultContext];
+        id edges = [NSClassFromString(@"UISApplicationSupportDisplayEdgeInfo")
+            defaultDisplayEdgeInfoForceInsets:YES];
+        id displayContext = gDisplayContext = [[NSClassFromString(@"UISDisplayContext") alloc]
+            initWithDisplayConfiguration:gDisplayConfiguration displayEdgeInfo:edges];
+        sceneLog("RuntimeSceneHost application display edges=%s\n", [edges description].UTF8String);
+        id appContext = [[NSClassFromString(@"UISApplicationInitializationContext") alloc]
+            initWithMainDisplayContext:displayContext launchDisplayContext:displayContext
+            deviceContext:[baseContext deviceContext]
+            persistedSceneIdentifiers:[baseContext persistedSceneIdentifiers]
+            supportAppSceneRequests:[baseContext supportAppSceneRequests]];
+        sceneLog("RuntimeSceneHost application initialization display=%p context=%p\n",
+                 (__bridge void *)displayContext, (__bridge void *)appContext);
         [support setDefaultContext:appContext];
         [support start];
         sceneLog("RuntimeSceneHost native application support started before display initialization\n");

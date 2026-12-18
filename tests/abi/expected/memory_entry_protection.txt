@@ -1,0 +1,9 @@
+writable.entry: 0
+writable.protection: 1
+readonly.entry: 0
+readonly.protection: 1
+text.entry: 0
+text.protection: 1
+text.execution: 42
+text.child: exit 0
+end: reached

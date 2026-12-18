@@ -100,7 +100,7 @@ if [[ -n $firmware_root ]]; then
 else
     device "run-as '$source_package' test -f files/root/System/Library/xpc/launchd.plist"
 fi
-target=$(device 'mktemp -d /data/local/tmp/iosruntime-backboard.XXXXXX')
+target=$(device 'mktemp -d /data/local/tmp/iosruntime-androidruntime-backboard.XXXXXX')
 printf '%s\n' "$target" > "$output/device-root"
 echo "Device root: $target"
 echo "Logs: $output"
@@ -169,6 +169,7 @@ fi
 assets=(usr/libexec/backboardd
     System/Library/PrivateFrameworks/ProgressUI.framework
     System/Library/PrivateFrameworks/FontServices.framework
+    System/Library/PrivateFrameworks/CoreUI.framework
     System/Library/HIDPlugins/ServicePlugins/IOHIDEventServicePlugin.plugin)
 if [[ $notifyd == 1 ]]; then
     assets+=(usr/sbin/notifyd)
@@ -190,6 +191,10 @@ cp -R '$baseline/root/usr/lib' '$target/root/usr/'
 if [ '$copy_icu' = 1 ]; then
     mkdir -p '$target/root/usr/share'
     cp -pR '$baseline/root/usr/share/icu' '$target/root/usr/share/'
+fi
+if [ -d '$baseline/root/usr/share/langid' ]; then
+    mkdir -p '$target/root/usr/share'
+    cp -pR '$baseline/root/usr/share/langid' '$target/root/usr/share/'
 fi
 cp -R '$baseline/root/private/etc' '$target/root/private/'
 cp -p '$baseline/root/usr/sbin/cfprefsd' '$target/root/usr/sbin/'
@@ -404,6 +409,7 @@ adb -s "$ANDROID_SERIAL" push "${guest_binaries[@]}" "$target/root/usr/local/bin
 logging=trap,missing,load
 scope=runtime-trustd,idroid-dns,runtime-manager,backboardd,UIKitProbe,cfprefsd,containermanagerd,containermanagerd_system,usermanagerd,notifyd,MobileGestaltHelper
 if [[ -n $app_ipa ]]; then
+    logging=missing,load
     app_executable=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["app"].rsplit("/", 1)[-1])' "$output/launch.json")
     scope=$scope,$app_executable
 fi
@@ -447,7 +453,7 @@ elif [[ $scene_host_mode == app ]]; then
     fixture_env='--system-env IOSRUNTIME_EXTERNAL_SCENE_HOST=1'
 fi
 if [[ $show_panel == 1 ]]; then
-    device "am start -W -n dev.iosruntime.ikernel/.NativePanelActivity --ei panel_port '$panel_port'" \
+    device "am start -W -n dev.androidruntime.ikernel/dev.iosruntime.ikernel.NativePanelActivity --ei panel_port '$panel_port'" \
         > "$output/live-activity.log"
 fi
 gpu_args=

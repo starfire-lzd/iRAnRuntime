@@ -25,9 +25,9 @@ public final class AndroidTrustService extends Service {
     @Override public void onCreate() {
         super.onCreate();
         new Thread(() -> {
-            try (ServerSocket server = new ServerSocket(37878, 16, InetAddress.getByName("127.0.0.1"))) {
+            try (ServerSocket server = new ServerSocket(37978, 16, InetAddress.getByName("127.0.0.1"))) {
                 listener = server;
-                Log.i("AndroidTrust", "Listening on 127.0.0.1:37878");
+                Log.i("AndroidTrust", "Listening on 127.0.0.1:37978");
                 while (!server.isClosed()) {
                     Socket peer = server.accept();
                     requests.execute(() -> evaluate(peer));

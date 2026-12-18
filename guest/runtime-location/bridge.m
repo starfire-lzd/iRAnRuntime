@@ -48,7 +48,7 @@ static void *receive(void *unused) {
             int fd = socket(AF_INET, SOCK_STREAM, 0);
             int flag = 1; setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &flag, sizeof flag);
             struct sockaddr_in address = {.sin_len=sizeof(address), .sin_family=AF_INET,
-                .sin_port=htons(37879)};
+                .sin_port=htons(37979)};
             inet_pton(AF_INET, "127.0.0.1", &address.sin_addr);
             if (fd < 0 || connect(fd, (void *)&address, sizeof address)) {
                 if (fd >= 0) close(fd); sleep(1); continue;

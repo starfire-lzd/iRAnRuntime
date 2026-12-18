@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
+--- !tapi-tbd
+tbd-version:     4
+targets:         [ arm64e-ios ]
+install-name:    '/System/Library/PrivateFrameworks/IOGPU.framework/IOGPU'
+exports:
+  - targets:         [ arm64e-ios ]
+    objc-classes:    [ IOGPUMetalDevice ]
+...

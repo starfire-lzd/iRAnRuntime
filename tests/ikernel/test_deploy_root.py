@@ -35,13 +35,13 @@ class DeployRoot(unittest.TestCase):
     def test_package_import_includes_icu_in_shell_and_private_roots(self):
         roots = {
             "shell": "/data/local/tmp/iosruntime-ikernel",
-            "app": "/data/user/0/dev.iosruntime.ikernel/files/iosruntime-ikernel",
+            "app": "/data/user/0/dev.androidruntime.ikernel/files/iosruntime-ikernel",
         }
         for mode, root in roots.items():
             with self.subTest(mode=mode):
                 commands = self.package_commands(mode)
                 source = "run-as dev.example.firmware tar -cf - -C files/root usr/lib/dyld usr/share/icu"
-                extractor = "tar" if mode == "shell" else "run-as dev.iosruntime.ikernel tar"
+                extractor = "tar" if mode == "shell" else "run-as dev.androidruntime.ikernel tar"
                 destination = f"{extractor} -xof - -C {root}.staging/root"
                 self.assertIn(source, commands)
                 self.assertIn(destination, commands[commands.index(source):])

@@ -2,7 +2,7 @@
 
 `runtime-trustd` receives native Security XPC requests on `com.apple.trustd`.
 It sends the public certificate chain, hostname, explicit anchors and verification date
-through loopback TCP port 37878 to `AndroidTrustService` in `ikernel-host`.
+through loopback TCP port 37978 to `AndroidTrustService` in `:app`.
 The service calls the existing `dev.iosruntime.counter.ServerTrust` implementation;
 Gradle copies that source into the host build rather than maintaining a second policy.
 

@@ -15,7 +15,7 @@ android {
     ndkVersion '30.0.16248370'
 
     defaultConfig {
-        applicationId 'dev.iosruntime.ikernel'
+        applicationId 'dev.androidruntime.ikernel'
         minSdk 33
         targetSdk 35
         versionCode 1

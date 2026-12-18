@@ -81,7 +81,7 @@ static NSDictionary *evaluate(NSDictionary *request) {
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
     int noSignal = 1; setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSignal, sizeof(noSignal));
-    struct sockaddr_in address = {.sin_len=sizeof(address), .sin_family=AF_INET, .sin_port=htons(37878)};
+    struct sockaddr_in address = {.sin_len=sizeof(address), .sin_family=AF_INET, .sin_port=htons(37978)};
     inet_pton(AF_INET, "127.0.0.1", &address.sin_addr);
     uint32_t length = htonl((uint32_t)body.length);
     BOOL ok = connect(fd, (void *)&address, sizeof(address)) == 0 &&
