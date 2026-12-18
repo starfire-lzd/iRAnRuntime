@@ -333,7 +333,21 @@ K70 的标准 UIKit 应用已验证 `UIApplication.sendEvent:`、`UIWindow.sendE
 - RuntimeBoard 使用原生 `__RBSXPCError__` 字段传递 NSError。
 
 为 IPA 使用硬件渲染时，设置 `IOSRUNTIME_GPU_SOCKET` 为已启动 GPU host 的 socket，
-测试脚本仅让目标应用使用 GPU。Android 查看器启动证书服务。
+测试脚本让目标应用和 BackBoard 使用 GPU，采用 FP16 帧缓冲，跳过离线管线预编译并保留原生计算模糊路径。部署时保留 `HDRProcessing.framework` 目录，供 dyld 解析共享缓存中的框架。Android 查看器启动证书服务。
+
+系统资源包含同版本固件的 `System/Library/FeatureFlags`、`CoreMaterial.framework`、
+`CoreMaterial3D.framework` 和 `MaterialKit.framework`。UIKit 使用原生 FeatureFlags 选择导航栏样式；
+缺少这些配置时，新式系统导航栏退回 49 点高的旧式栏，与应用预留的浮动栏区域不一致。
+K70 补齐资源后创建原生 Liquid Glass 导航栏，系统栏高为 83 点。
+默认场景宿主通过应用的 `BSServiceDomains` 提供初始化上下文，主窗口安全区为顶部 47、底部 34 点。
+
+K70 已验证 BackBoard GPU 合成、AHardwareBuffer 零拷贝显示、原生计算模糊、
+图层面板开关、首页面板收起和单指地图平移。
+画面记录：`build/backboard-gpu-k70/compute-clean-connected.png`、
+`compute-clean-pan.png`、`compute-clean-layers.png`；GPU 日志为设备部署目录下的
+`live.material-native/gpu-compute-clean.log`。
+FP16 帧缓冲每像素占 8 字节。
+双平面帧缓冲和 HDR 显示路径尚未验证。
 
 验收记录位于 `build/native-panel/`；原生 SecTrust 正反例使用
 `tests/ikernel/test-trust-service.sh`。定位与导航不包含在本次地图显示验收中。

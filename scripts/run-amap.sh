@@ -39,6 +39,10 @@ if [[ $prepared_device == 0 ]]; then
 for asset in usr/share/langid/langid.inv usr/share/icu \
     System/Library/PrivateFrameworks/FontServices.framework/CorePrivate/PingFangUI.ttc \
     System/Library/PrivateFrameworks/CoreUI.framework \
+    System/Library/FeatureFlags/Domain/UIKit.plist \
+    System/Library/PrivateFrameworks/CoreMaterial.framework/platformContentLight.materialrecipe \
+    System/Library/PrivateFrameworks/CoreMaterial3D.framework/default.metallib \
+    System/Library/PrivateFrameworks/MaterialKit.framework/Assets.car \
     System/Library/HIDPlugins/ServicePlugins/IOHIDEventServicePlugin.plugin; do
     [[ -e $root/$asset ]] || { echo "Prepared root is missing $asset" >&2; exit 1; }
 done

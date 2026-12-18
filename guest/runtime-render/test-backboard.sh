@@ -171,9 +171,13 @@ else
         files/root/System/Library/xpc/launchd.plist > "$output/launchd.plist"
 fi
 assets=(usr/libexec/backboardd
+    System/Library/FeatureFlags
     System/Library/PrivateFrameworks/ProgressUI.framework
     System/Library/PrivateFrameworks/FontServices.framework
     System/Library/PrivateFrameworks/CoreUI.framework
+    System/Library/PrivateFrameworks/CoreMaterial.framework
+    System/Library/PrivateFrameworks/CoreMaterial3D.framework
+    System/Library/PrivateFrameworks/MaterialKit.framework
     System/Library/HIDPlugins/ServicePlugins/IOHIDEventServicePlugin.plugin)
 if [[ $notifyd == 1 ]]; then
     assets+=(usr/sbin/notifyd)
@@ -342,6 +346,15 @@ if use_cmm:
 if app:
     args += ["--home", app["env"]["HOME"], "--app-env",
              "DYLD_INSERT_LIBRARIES=/usr/local/lib/libRuntimeLocation.dylib"]
+if app and workspace_mode == "--default-shell":
+    domains = {"RuntimeSceneHost": {
+        "MachName": "com.apple.frontboard.systemappservices",
+        "Start": "Automatic", "Multiplexing": "Default",
+        "Services": {name: {} for name in (
+            "com.apple.frontboard.workspace-service",
+            "com.apple.frontboard.system-service",
+            "com.apple.uis.applicationSupportService")}}}
+    args += ["--app-env", "BSServiceDomains=" + json.dumps(domains, separators=(",", ":"))]
 stock_labels = ["com.apple.backboardd", "com.apple.cfprefsd.xpc.daemon", "com.apple.mobilegestalt.xpc"]
 if use_cmm:
     stock_labels += ["com.apple.containermanagerd.system", "com.apple.containermanagerd",
@@ -465,7 +478,7 @@ fi
 gpu_args=
 if [[ -n ${IOSRUNTIME_GPU_SOCKET:-} ]]; then
     device "mkdir -p '$target/root/System/Library/PrivateFrameworks/HDRProcessing.framework'"
-    gpu_args="--gpu '$IOSRUNTIME_GPU_SOCKET' --gpu-only '${app_executable:-UIKitProbe}' --gpu-only backboardd --system-env CA_DISABLE_PRECOMPILED_PIPELINES=1 --system-env CA_DISABLE_COMPRESSED_CG_IMAGES=1 --system-env RB_DISABLE_GPU=1 --system-env CA_DISABLE_COMPUTE_BLUR=1 --system-env CA_DISABLE_BACKDROP_COMPUTE=1 --system-env CA_FORCE_FP16_FRAMEBUFFER=1"
+    gpu_args="--gpu '$IOSRUNTIME_GPU_SOCKET' --gpu-only '${app_executable:-UIKitProbe}' --gpu-only backboardd --system-env CA_DISABLE_PRECOMPILED_PIPELINES=1 --system-env CA_DISABLE_COMPRESSED_CG_IMAGES=1 --system-env RB_DISABLE_GPU=1 --system-env CA_FORCE_FP16_FRAMEBUFFER=1"
 fi
 status=0
 device "cd '$target' && timeout -k 4 $test_seconds ./ikernel --pid 1 --root '$target/root' \

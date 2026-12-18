@@ -55,6 +55,9 @@ class DeployRoot(unittest.TestCase):
         self.assertIn("run-as dev.example.firmware tar -cf - -C files/root ", archive)
         self.assertIn("System/Library/BackBoard/EventProcessorConfiguration.plist", archive)
         self.assertIn("System/Library/HIDPlugins/ServicePlugins/IOHIDEventServicePlugin.plugin", archive)
+        self.assertIn("System/Library/FeatureFlags", archive)
+        for framework in ("CoreMaterial", "CoreMaterial3D", "MaterialKit"):
+            self.assertIn(f"System/Library/PrivateFrameworks/{framework}.framework", archive)
         self.assertNotIn("private/var", archive)
 
 

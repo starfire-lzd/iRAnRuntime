@@ -119,8 +119,9 @@ elif [[ $2 == --from-package ]]; then
         done
         copy_system files/root "$stage/root" \
             System/Library/Frameworks/{UIKit,QuartzCore,CoreText,CarPlay,WebKit}.framework \
-            System/Library/PrivateFrameworks/{UIKitCore,CoreUI,CoreEmoji,BackBoardServices,FrontBoardServices,FontServices,WebKitLegacy}.framework \
+            System/Library/PrivateFrameworks/{UIKitCore,CoreUI,CoreMaterial,CoreMaterial3D,MaterialKit,CoreEmoji,BackBoardServices,FrontBoardServices,FontServices,WebKitLegacy}.framework \
             System/Library/CoreServices/SystemVersion.plist System/Library/Fonts \
+            System/Library/FeatureFlags \
             System/Library/BackBoard/EventProcessorConfiguration.plist \
             System/Library/HIDPlugins/ServicePlugins/IOHIDEventServicePlugin.plugin \
             System/Library/Caches/idroid usr/share/langid usr/sbin/cfprefsd "${extension_paths[@]}"
