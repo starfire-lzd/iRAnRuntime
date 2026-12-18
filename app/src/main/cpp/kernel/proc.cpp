@@ -245,6 +245,9 @@ int guest_env(const char* gpath, const char** out) {
       replaced = (g_guest_env_all[j] || traced) && strncmp(g_guest_env[i], g_guest_env[j], len) == 0;
     if (!replaced) out[n++] = g_guest_env[i];
   }
+  static char panel_port[48];
+  snprintf(panel_port, sizeof panel_port, "IOSRUNTIME_PANEL_PORT=%d", hostlink::g_port);
+  out[n++] = panel_port;
   if (g_panel_env) out[n++] = g_panel_env;
   return n;
 }
@@ -754,7 +757,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     }
   }
   char** argv = copy_strings(a[3]);
-  const char* added[17];
+  const char* added[18];
   const int nadded = guest_env(gpath, added);
   char** envp = copy_strings(a[4], added, nadded);
   if (!spawn_container[0] && envp) {
@@ -1068,7 +1071,7 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   char path_copy[1024];
   snprintf(path_copy, sizeof path_copy, "%s", gpath);
   char** argv = copy_strings(a[1]);
-  const char* added[17];
+  const char* added[18];
   const int nadded = guest_env(gpath, added);
   char** envp = copy_strings(a[2], added, nadded);
   // Other threads of the old image end with it (exec keeps only the calling thread).

@@ -8,7 +8,7 @@ import unittest
 
 
 class GpuDisplayLaunch(unittest.TestCase):
-    def resume(self, capture=False, relay=True):
+    def resume(self, capture=False, relay=True, driver="turnip"):
         repo = Path(__file__).resolve().parents[2]
         with TemporaryDirectory() as fixture:
             directory = Path(fixture)
@@ -27,7 +27,7 @@ elif command.startswith("test -x ") and os.environ["ADB_TEST_RELAY"] == "0":
     sys.exit(1)
 elif command.startswith("mktemp -d "):
     print("/data/local/tmp/iosruntime-androidruntime-backboard.fixture/live.fixture")
-elif "nohup bin/gpu-host" in command:
+elif "nohup ./libamapgpu.so" in command:
     print("24680")
 elif command == "cat /proc/net/unix":
     print("@androidruntime-amap")
@@ -41,6 +41,7 @@ elif command == "cat /proc/net/unix":
                 **os.environ,
                 "ANDROID_SERIAL": "fixture",
                 "ANDROIDRUNTIME_PANEL_PORT": "39774",
+                "ANDROIDRUNTIME_GPU_DRIVER": driver,
                 "ADB_TEST_LOG": str(log),
                 "ADB_TEST_RELAY": "1" if relay else "0",
                 "PATH": f"{directory}{os.pathsep}{os.environ['PATH']}",
@@ -48,31 +49,25 @@ elif command == "cat /proc/net/unix":
             calls = [json.loads(line) for line in log.read_text().splitlines()]
             return result, calls
 
-    def test_viewer_starts_gpu_display_and_retains_guest_services(self):
+    def test_viewer_uses_apk_owned_runtime(self):
         result, calls = self.resume()
         self.assertEqual(result.returncode, 0, result.stderr)
-        host = next(call[-1] for call in calls if "nohup bin/gpu-host" in call[-1])
-        self.assertIn("--display 'run-as dev.androidruntime.ikernel /data/app/runtime/lib/arm64/libdisplayrelay.so'", host)
-        self.assertIn("--mode 1170x2532", host)
-        self.assertTrue(any("NativePanelActivity --ei panel_port '39774'" in call[-1] for call in calls))
-        guest = next(call[-1] for call in calls if "./ikernel --pid 1" in call[-1])
-        self.assertIn("--gpu-only AMapiPhone --gpu-only backboardd", guest)
-        self.assertIn("runtime-trustd", guest)
-        self.assertIn("--panel-port '39774'", guest)
+        self.assertTrue(any(call[-1].endswith("NativePanelActivity") for call in calls))
+        self.assertFalse(any("nohup ./libamapgpu.so" in call[-1] for call in calls))
+        self.assertFalse(any("./ikernel --pid 1" in call[-1] for call in calls))
 
     def test_capture_only_keeps_pixel_capture_without_viewer(self):
         result, calls = self.resume(capture=True)
         self.assertEqual(result.returncode, 0, result.stderr)
-        host = next(call[-1] for call in calls if "nohup bin/gpu-host" in call[-1])
+        host = next(call[-1] for call in calls if "nohup ./libamapgpu.so" in call[-1])
         self.assertNotIn("--display", host)
         self.assertFalse(any("NativePanelActivity" in call[-1] for call in calls))
 
-    def test_missing_packaged_relay_stops_before_launch(self):
-        result, calls = self.resume(relay=False)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("libdisplayrelay.so", result.stderr)
-        self.assertFalse(any("nohup bin/gpu-host" in call[-1] for call in calls))
-        self.assertFalse(any("push" in call for call in calls))
+    def test_capture_system_driver_does_not_override_vulkan(self):
+        result, calls = self.resume(capture=True, driver="system")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        host = next(call[-1] for call in calls if "nohup ./libamapgpu.so" in call[-1])
+        self.assertNotIn("--driver", host)
 
 
 if __name__ == "__main__":

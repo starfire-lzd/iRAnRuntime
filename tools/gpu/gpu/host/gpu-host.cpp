@@ -661,7 +661,7 @@ class Host {
           break;
         case gpulink::kPresent:
           rp.scalars_out = 1;
-          rp.result = present(static_cast<uint32_t>(rq.in[0]), &rp.out[0], rq.scalars_in > 1 ? rq.in[1] : 0,
+          rp.result = present(fd, static_cast<uint32_t>(rq.in[0]), &rp.out[0], rq.scalars_in > 1 ? rq.in[1] : 0,
                               rq.scalars_in > 2 ? rq.in[2] : 0);
           break;
         case gpulink::kSurfaceRam:
@@ -3081,8 +3081,10 @@ class Host {
   }
 
   // A swap's surface to the screen: the device draws its own picture of the IOSurface into
-  // the window (the image reader's), whose images go to the app. The device answers once it
-  // shows it, which nothing here waits for; a surface it refused (it holds no texture of it:
+  // the window (the image reader's), whose images go to the app. Its flip completion permits
+  // reusing the previous source; its copy notice also permits reusing this source early.
+  // Neither permission is granted merely because the window took longer than a deadline.
+  // A surface it refused (it holds no texture of it:
   // one the CPU drew) is not asked for again until another was shown, and goes the caller's way.
   // Surface 0 is none: the display lets go of the one it showed.
   //
@@ -3092,7 +3094,7 @@ class Host {
   // `since_ns`, where nonzero, is when the compositor gave the swap (CLOCK_MONOTONIC) and
   // `period_ns` the panel's refresh period: a present the window drew reports how long its frame
   // took from there to the window's picture to the frame hint (frame_hint.hpp).
-  int32_t present(uint32_t surface, uint64_t* copied, uint64_t since_ns, uint64_t period_ns) {
+  int32_t present(int fd, uint32_t surface, uint64_t* copied, uint64_t since_ns, uint64_t period_ns) {
     *copied = 0;
     if (!display_out_) return kIOReturnUnsupported;
     if (surface == 0 || !display_out_->showing()) {
@@ -3104,17 +3106,29 @@ class Host {
     const uint64_t seqno = post_present(surface);
     auto pending = copies_.emplace(seqno, CopyState::kPending).first;
     display_out_->note_presented();
-    copy_changed_.wait_for(hold, std::chrono::milliseconds(kPresentDrawnMs),
-                           [&] { return pending->second != CopyState::kPending; });
+    auto completed = [&] { return pending->second != CopyState::kPending; };
+    if (!copy_changed_.wait_for(hold, std::chrono::milliseconds(kPresentDrawnMs), completed)) {
+      if (++presents_not_drawn_ <= 10 || presents_not_drawn_ % 256 == 0)
+        say("the display: still waiting for surface %u's present after %d ms (%llu so far)", surface,
+            kPresentDrawnMs, (unsigned long long)presents_not_drawn_.load());
+      while (!completed()) {
+        copy_changed_.wait_for(hold, std::chrono::milliseconds(200), completed);
+        if (completed()) break;
+        hold.unlock();
+        const bool gone = peer_gone(fd);
+        hold.lock();
+        if (gone) {
+          copies_.erase(pending);
+          return kIOReturnAborted;
+        }
+      }
+    }
     const CopyState state = pending->second;
     copies_.erase(pending);
     if (state == CopyState::kRefused) return kIOReturnUnsupported;
     const bool drawn = state == CopyState::kDrawn;
     if (drawn)
       *copied = 1;
-    else if (++presents_not_drawn_ <= 10 || presents_not_drawn_ % 256 == 0)
-      say("the display: no copy of surface %u's present after %d ms (%llu so far)", surface, kPresentDrawnMs,
-          (unsigned long long)presents_not_drawn_.load());
     hold.unlock();
     if (drawn && since_ns && period_ns && g_frame_hint) {
       struct timespec ts;
@@ -3176,6 +3190,13 @@ class Host {
     if (it == presents_.end()) return false;
     if (status == RGFX_STATUS_OK) {
       refused_surface_ = 0;
+      // A completed flip releases the previous source. Only IDCP releases this flip's
+      // own source early: its window copy has then read it or is ordered before its next write.
+      if (auto pending = copies_.find(seqno); pending != copies_.end() &&
+          pending->second == CopyState::kPending) {
+        pending->second = CopyState::kShown;
+        copy_changed_.notify_all();
+      }
     } else {
       // A refused replacement leaves the previous surface on the display.
       if (seqno == shown_seqno_) shown_block_ = 0;
@@ -3301,10 +3322,10 @@ class Host {
 
   DisplayOut* display_out_ = nullptr;  // --display: where presented surfaces go
   static constexpr uint32_t kPresentCopied = 0x49444350;  // IDCP, CompleteAnswer::android_copy_notice
-  static constexpr int kPresentDrawnMs = 50;  // how long a present waits for its picture
+  static constexpr int kPresentDrawnMs = 50;  // log a slow present; never release a source on this deadline
   std::atomic<uint64_t> presents_not_drawn_{0};
   FrameHint frame_hint_{say};  // the host's part of each frame, for Android's performance hints
-  enum class CopyState : uint8_t { kPending, kDrawn, kRefused };
+  enum class CopyState : uint8_t { kPending, kShown, kDrawn, kRefused };
   std::mutex present_lock_;  // all below; held over a present's post, and under no other lock
   std::condition_variable copy_changed_;
   std::map<uint64_t, CopyState> copies_;  // one entry per caller waiting for its own draw

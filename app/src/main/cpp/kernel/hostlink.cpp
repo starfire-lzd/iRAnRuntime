@@ -30,6 +30,7 @@
 #endif
 #include <ctime>
 #include <vector>
+#include <deque>
 
 #include "battery.h"
 #include "log.h"
@@ -68,10 +69,26 @@ uint32_t g_sensor_us[kSensors + 1] = {};  // by Sensor: how often iOS wants its 
 // A client of the panel link: the app that shows the panel, a tool beside it (tools/panel.py).
 struct PanelClient {
   int fd;
+  bool text_guest = false;
+  bool text_viewer = false;
+  std::deque<std::vector<uint8_t>> messages;
   bool gone = false;  // its connection ended (under g_lock)
   bool host_shown = true;  // it takes the pictures the GPU's host shows itself too (under g_lock)
   bool pictures = true;    // false for a display-link client using this socket only for controls
 };
+std::vector<PanelClient*> g_clients;
+PanelClient* g_text_guest = nullptr;
+bool g_text_focused = false;
+constexpr uint32_t kTextMagic = 0x58544449;  // IDTX
+constexpr uint32_t kBackResultMagic = 0x52424449; // IDBR
+constexpr uint32_t kBackMagic = 0x4b424449; // IDBK
+constexpr uint32_t kFocusMagic = 0x46494449; // IDIF
+
+void queue_focus(PanelClient* client) {
+  uint32_t header[4] = {kFocusMagic, g_text_focused, 0, 0};
+  const auto* bytes = reinterpret_cast<const uint8_t*>(header);
+  client->messages.emplace_back(bytes, bytes + sizeof header);
+}
 std::atomic<InputSink> g_sink{nullptr};
 std::atomic<bool> g_started{false};
 
@@ -118,7 +135,54 @@ void* touch_main(void* arg) {
     memcpy(w, pkt + 4, 16);
     Input in{};
     in.source = fd;
-    if (magic == kTouchMagic) {
+    if (magic == kFocusMagic) {
+      ILOG(kFrames, "panel text focus %u", w[0]);
+      pthread_mutex_lock(&g_lock);
+      client->text_guest = true;
+      client->pictures = false;
+      if (w[0] || g_text_guest == client) {
+        g_text_guest = w[0] ? client : nullptr;
+        g_text_focused = w[0] != 0;
+        for (auto* peer : g_clients) if (peer->text_viewer) queue_focus(peer);
+      }
+      pthread_cond_broadcast(&g_cond);
+      pthread_mutex_unlock(&g_lock);
+      continue;
+    } else if (magic == kBackResultMagic) {
+      uint32_t header[4] = {kBackResultMagic, w[0], 0, 0};
+      const auto* bytes = reinterpret_cast<const uint8_t*>(header);
+      pthread_mutex_lock(&g_lock);
+      if (client->text_guest) {
+        for (auto* peer : g_clients)
+          if (peer->text_viewer) peer->messages.emplace_back(bytes, bytes + sizeof header);
+      }
+      pthread_cond_broadcast(&g_cond);
+      pthread_mutex_unlock(&g_lock);
+      continue;
+    } else if (magic == kBackMagic) {
+      ILOG(kFrames, "panel back");
+      uint32_t header[4] = {kBackMagic, 0, 0, 0};
+      const auto* bytes = reinterpret_cast<const uint8_t*>(header);
+      pthread_mutex_lock(&g_lock);
+      for (auto* peer : g_clients) {
+        if (peer->text_guest) peer->messages.emplace_back(bytes, bytes + sizeof header);
+      }
+      pthread_cond_broadcast(&g_cond);
+      pthread_mutex_unlock(&g_lock);
+      continue;
+    } else if (magic == kTextMagic) {
+      ILOG(kFrames, "panel text bytes %u", w[0]);
+      if (w[0] > 1024 * 1024) break;
+      std::vector<uint8_t> message(16 + w[0]);
+      uint32_t header[4] = {kTextMagic, w[0], 0, 0};
+      memcpy(message.data(), header, sizeof header);
+      if (!read_all(fd, message.data() + 16, w[0])) break;
+      pthread_mutex_lock(&g_lock);
+      if (!client->text_guest && g_text_guest) g_text_guest->messages.push_back(std::move(message));
+      pthread_cond_broadcast(&g_cond);
+      pthread_mutex_unlock(&g_lock);
+      continue;
+    } else if (magic == kTouchMagic) {
       in.kind = Input::kTouch;
       in.a = w[0];
       in.b = w[1];
@@ -163,6 +227,9 @@ void* touch_main(void* arg) {
       pthread_mutex_lock(&g_lock);
       client->host_shown = w[0] == 0;
       client->pictures = w[0] != 2;
+      client->text_viewer = w[1] == 1;
+      if (client->text_viewer) queue_focus(client);
+      pthread_cond_broadcast(&g_cond);
       pthread_mutex_unlock(&g_lock);
       continue;
     } else {
@@ -176,6 +243,11 @@ void* touch_main(void* arg) {
   if (InputSink sink = g_sink.load()) sink(ended);
   pthread_mutex_lock(&g_lock);
   client->gone = true;
+  if (g_text_guest == client) {
+    g_text_guest = nullptr;
+    g_text_focused = false;
+    for (auto* peer : g_clients) if (peer->text_viewer && !peer->gone) queue_focus(peer);
+  }
   pthread_cond_broadcast(&g_cond);
   pthread_mutex_unlock(&g_lock);
   return nullptr;
@@ -265,6 +337,7 @@ void* serve_client(void* arg) {
   int one = 1;
   setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
   pthread_mutex_lock(&g_lock);
+  g_clients.push_back(&client);
   uint32_t seen = g_changes - 1;  // the picture as it is counts as a change
   uint32_t seen_host = g_host_changes;
   pthread_mutex_unlock(&g_lock);
@@ -282,8 +355,15 @@ void* serve_client(void* arg) {
   while (true) {
     uint32_t hdr[4] = {};
     pthread_mutex_lock(&g_lock);
-    while (!client.gone && g_changes == seen && sent_power == g_power && !sensor_changed())
+    while (!client.gone && client.messages.empty() && g_changes == seen && sent_power == g_power && !sensor_changed())
       pthread_cond_wait(&g_cond, &g_lock);
+    if (!client.gone && !client.messages.empty()) {
+      auto message = std::move(client.messages.front());
+      client.messages.pop_front();
+      pthread_mutex_unlock(&g_lock);
+      if (!write_all(fd, message.data(), message.size())) break;
+      continue;
+    }
     bool gone = client.gone;
     bool power_changed = !gone && sent_power != g_power;
     const int sensor = gone || power_changed ? 0 : sensor_changed();
@@ -329,6 +409,10 @@ void* serve_client(void* arg) {
   }
   shutdown(fd, SHUT_RDWR);
   pthread_join(reader, nullptr);
+  pthread_mutex_lock(&g_lock);
+  for (auto it = g_clients.begin(); it != g_clients.end(); ++it)
+    if (*it == &client) { g_clients.erase(it); break; }
+  pthread_mutex_unlock(&g_lock);
   close(fd);
   return nullptr;
 }

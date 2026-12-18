@@ -30,6 +30,8 @@ public final class NativePanelActivity extends Activity {
     private volatile Socket connection;
     private boolean resumed;
     private PanelView panel;
+    private android.widget.TextView connectionStatus;
+    private AndroidTextInputBridge textInput;
     private AndroidLocationBridge locationBridge;
 
     @Override
@@ -37,7 +39,9 @@ public final class NativePanelActivity extends Activity {
         super.onCreate(state);
         startService(new Intent(this, AndroidTrustService.class));
         locationBridge = new AndroidLocationBridge(this);
-        int port = getIntent().getIntExtra("panel_port", 0);
+        boolean desktop = !getIntent().hasExtra("panel_port");
+        int port = getIntent().getIntExtra("panel_port", 39784);
+        if (desktop) startForegroundService(new Intent(this, AmapRuntimeService.class));
         if (port < 1024 || port > 65535) {
             finish();
             return;
@@ -46,10 +50,27 @@ public final class NativePanelActivity extends Activity {
         getWindow().setDecorFitsSystemWindows(false);
         getWindow().setBackgroundDrawableResource(android.R.color.black);
         panel = new PanelView();
+        textInput = new AndroidTextInputBridge(panel, this::text);
         DisplayLink.setSizeListener(() -> panel.post(() -> {
             if (!stopped) panel.updateGeometry();
         }));
-        setContentView(panel);
+        android.widget.FrameLayout content = new android.widget.FrameLayout(this);
+        content.addView(panel);
+        connectionStatus = new android.widget.TextView(this);
+        connectionStatus.setText("正在连接高德地图…");
+        connectionStatus.setTextColor(android.graphics.Color.WHITE);
+        connectionStatus.setGravity(android.view.Gravity.CENTER);
+        content.addView(connectionStatus, new android.widget.FrameLayout.LayoutParams(
+                android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
+                android.widget.FrameLayout.LayoutParams.MATCH_PARENT));
+        setContentView(content);
+        getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                android.window.OnBackInvokedDispatcher.PRIORITY_OVERLAY,
+                () -> {
+                    if (connection == null) moveTaskToBack(true);
+                    else sendPacket(ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN)
+                            .putInt(0x4b424449).putInt(0).putInt(0).putInt(0).putInt(0).array());
+                });
         WindowInsetsController controls = getWindow().getInsetsController();
         if (controls != null) controls.hide(WindowInsets.Type.systemBars());
         new Thread(() -> connect(port), "Native iOS panel controls").start();
@@ -58,9 +79,10 @@ public final class NativePanelActivity extends Activity {
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
-        int previous = getIntent().getIntExtra("panel_port", 0);
+        int previous = getIntent().getIntExtra("panel_port", 39784);
         setIntent(intent);
-        if (intent.getIntExtra("panel_port", 0) != previous) recreate();
+        if (!intent.hasExtra("panel_port")) startForegroundService(new Intent(this, AmapRuntimeService.class));
+        if (intent.getIntExtra("panel_port", 39784) != previous) recreate();
     }
 
     private void connect(int port) {
@@ -70,8 +92,14 @@ public final class NativePanelActivity extends Activity {
                 socket.connect(new InetSocketAddress("127.0.0.1", port), 1000);
                 socket.setTcpNoDelay(true);
                 socket.getOutputStream().write(ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN)
-                        .putInt(0x504e4449).putInt(2).putInt(0).putInt(0).putInt(0).array());
+                        .putInt(0x504e4449).putInt(2).putInt(1).putInt(0).putInt(0).array());
                 connection = socket;
+                runOnUiThread(() -> {
+                    if (!stopped) {
+                        connectionStatus.setVisibility(android.view.View.GONE);
+                        panel.updateGeometry();
+                    }
+                });
                 DataInputStream stream = new DataInputStream(socket.getInputStream());
                 byte[] header = new byte[16];
                 while (!stopped) {
@@ -86,6 +114,14 @@ public final class NativePanelActivity extends Activity {
                                 panel.updateGeometry();
                             }
                         });
+                        continue;
+                    }
+                    if (magic == 0x46494449) {
+                        runOnUiThread(() -> { if (!stopped) textInput.focus(width != 0); });
+                        continue;
+                    }
+                    if (magic == 0x52424449) {
+                        if (width == 0) runOnUiThread(() -> moveTaskToBack(true));
                         continue;
                     }
                     if (magic == 0x52534449) continue;
@@ -103,6 +139,14 @@ public final class NativePanelActivity extends Activity {
                 if (!stopped) Log.i("NativePanel", "Panel connection: " + error.getMessage());
             } finally {
                 connection = null;
+                runOnUiThread(() -> {
+                    if (!stopped) {
+                        textInput.focus(false);
+                        connectionStatus.setText("高德连接已断开，正在重新连接…");
+                        connectionStatus.setVisibility(android.view.View.VISIBLE);
+                        panel.updateGeometry();
+                    }
+                });
             }
             if (!stopped) {
                 try { Thread.sleep(500); }
@@ -111,21 +155,31 @@ public final class NativePanelActivity extends Activity {
         }
     }
 
-    private void touch(int finger, int phase, float x, float y) {
-        if (phase != 1) Log.d("NativePanel", "Touch finger=" + finger + " phase=" + phase + " at=" + x + "," + y);
-        byte[] packet = ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN)
-                .putInt(0x43544449).putInt(finger).putInt(phase).putFloat(x).putFloat(y).array();
+    private void text(String text) {
+        byte[] bytes = text.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        byte[] packet = ByteBuffer.allocate(20 + bytes.length).order(ByteOrder.LITTLE_ENDIAN)
+                .putInt(0x58544449).putInt(bytes.length).putInt(0).putInt(0).putInt(0).put(bytes).array();
+        sendPacket(packet);
+    }
+
+    private void sendPacket(byte[] packet) {
         Socket target = connection;
         input.execute(() -> {
             if (target == null || target != connection || target.isClosed()) return;
             try {
-                OutputStream output = target.getOutputStream();
-                output.write(packet);
-                output.flush();
+                target.getOutputStream().write(packet);
+                target.getOutputStream().flush();
             } catch (IOException error) {
-                Log.i("NativePanel", "Touch connection: " + error.getMessage());
+                Log.i("NativePanel", "Input connection: " + error.getMessage());
             }
         });
+    }
+
+    private void touch(int finger, int phase, float x, float y) {
+        if (phase != 1) Log.d("NativePanel", "Touch finger=" + finger + " phase=" + phase + " at=" + x + "," + y);
+        byte[] packet = ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN)
+                .putInt(0x43544449).putInt(finger).putInt(phase).putFloat(x).putFloat(y).array();
+        sendPacket(packet);
     }
 
     @Override protected void onResume() {
@@ -152,6 +206,7 @@ public final class NativePanelActivity extends Activity {
 
     @Override protected void onDestroy() {
         stopped = true;
+        if (textInput != null) textInput.close();
         locationBridge.close();
         if (panel != null) {
             DisplayLink.setSizeListener(null);
@@ -172,6 +227,14 @@ public final class NativePanelActivity extends Activity {
         PanelView() {
             super(NativePanelActivity.this);
             getHolder().addCallback(this);
+            setFocusableInTouchMode(true);
+        }
+
+        @Override public boolean onCheckIsTextEditor() { return true; }
+
+        @Override public android.view.inputmethod.InputConnection onCreateInputConnection(
+                android.view.inputmethod.EditorInfo info) {
+            return textInput.connection(info);
         }
 
         void updateGeometry() {
@@ -186,7 +249,7 @@ public final class NativePanelActivity extends Activity {
             int width = Math.round(frameWidth * scale), height = Math.round(frameHeight * scale);
             int left = (getWidth() - width) / 2, top = (getHeight() - height) / 2;
             bounds.set(left, top, left + width, top + height);
-            DisplayLink.setPanel(left, top, width, height, resumed && powered);
+            DisplayLink.setPanel(left, top, width, height, resumed && powered && connection != null);
         }
 
         @Override public void surfaceCreated(SurfaceHolder holder) {

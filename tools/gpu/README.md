@@ -49,6 +49,14 @@ readback. The panel TCP socket remains connected for touch and display controls,
 using IDNP mode 2 to disable pixel delivery. Pixel capture uses `--capture-panel`
 without the display link.
 
+`ANDROIDRUNTIME_GPU_DRIVER=system` makes the live entry points use the system Vulkan
+driver, as tested on Xiaomi 15 / Adreno 830. The default `turnip` retains the K70
+configuration. A flip completion releases the previous compositor source; IDCP's
+copy notice additionally releases the current source. The host waits for one of
+these confirmations, with disconnect handling, rather than treating a 50 ms wait
+as a completed flip. The host-side regression test is
+`python3 -m unittest discover -s tests/gpu -p 'test_present.py'`.
+
 ## Existing K70 package
 
 The working shell deployment is `/data/local/tmp/iosruntime-ikernel/render/gpu`

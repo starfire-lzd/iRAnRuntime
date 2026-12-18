@@ -51,8 +51,13 @@ fi
 
 cd "$repo"
 if [[ $build == 1 ]]; then
-    ./gradlew :app:assembleDebug
+    ./gradlew :app:assembleDebug -PruntimeFirmwareRoot="$root" -PruntimeAmapIpa="$ipa"
+    adb -s "$ANDROID_SERIAL" install -r "$repo/app/build/outputs/apk/debug/app-debug.apk"
     if [[ ! -x build/android/fwprep ]]; then scripts/build-fwprep.sh android; fi
+fi
+if [[ $panel == --show-panel ]]; then
+    adb -s "$ANDROID_SERIAL" shell -T "am start -W -n dev.androidruntime.ikernel/dev.iosruntime.ikernel.NativePanelActivity"
+    exit 0
 fi
 baseline=/data/local/tmp/iosruntime-androidruntime-amap
 export IOSRUNTIME_DEVICE_ROOT="$baseline"
@@ -64,28 +69,15 @@ adb -s "$ANDROID_SERIAL" shell -T 'pm path dev.androidruntime.ikernel' | grep -q
     echo 'Install app/build/outputs/apk/debug/app-debug.apk before starting the viewer.' >&2
     exit 1
 }
-gpu_remote=${ANDROIDRUNTIME_GPU_REMOTE:-$baseline/render/gpu}
-if [[ -z ${ANDROIDRUNTIME_GPU_REMOTE:-} ]]; then
-    gpu_dir=${ANDROIDRUNTIME_GPU_DIR:-$repo/local/gpu}
-    [[ -x $gpu_dir/bin/gpu-host && -d $gpu_dir/lib && -d $gpu_dir/driver ]] || {
-        echo 'Provide local/gpu/{bin,lib,driver}; see tools/gpu/README.md.' >&2
-        exit 1
-    }
-    adb -s "$ANDROID_SERIAL" shell -T "mkdir -p '$gpu_remote'"
-    adb -s "$ANDROID_SERIAL" push "$gpu_dir/." "$gpu_remote/" >/dev/null
-fi
+apk=$(adb -s "$ANDROID_SERIAL" shell -T 'pm path dev.androidruntime.ikernel' | tr -d '\r' | sed -n 's/^package://p' | head -1)
+gpu_remote=${apk%/*}/lib/arm64
 export IOSRUNTIME_GPU_SOCKET=@androidruntime-amap
-display_args=
-if [[ $panel == --show-panel ]]; then
-    apk=$(adb -s "$ANDROID_SERIAL" shell -T 'pm path dev.androidruntime.ikernel' | tr -d '\r' | sed -n 's/^package://p' | head -1)
-    relay=${apk%/*}/lib/arm64/libdisplayrelay.so
-    adb -s "$ANDROID_SERIAL" shell -T "test -x '$relay'" || {
-        echo 'Install the APK containing libdisplayrelay.so before starting GPU display.' >&2
-        exit 1
-    }
-    display_args="--display 'run-as dev.androidruntime.ikernel $relay' --mode 1170x2532"
-fi
-adb -s "$ANDROID_SERIAL" shell -T "cd '$gpu_remote'; LD_LIBRARY_PATH='$gpu_remote/lib' nohup bin/gpu-host --driver '$gpu_remote/driver' $display_args '$IOSRUNTIME_GPU_SOCKET' > '$baseline/gpu-host.log' 2>&1 </dev/null & echo \$!" > "$repo/build/amap-gpu.pid"
+case ${ANDROIDRUNTIME_GPU_DRIVER:-turnip} in
+    system) driver_args= ;;
+    turnip) driver_args="--driver '$gpu_remote'" ;;
+    *) echo 'ANDROIDRUNTIME_GPU_DRIVER must be system or turnip.' >&2; exit 2 ;;
+esac
+adb -s "$ANDROID_SERIAL" shell -T "cd '$gpu_remote'; LD_LIBRARY_PATH='$gpu_remote' nohup ./libamapgpu.so $driver_args '$IOSRUNTIME_GPU_SOCKET' > '$baseline/gpu-host.log' 2>&1 </dev/null & echo \$!" > "$repo/build/amap-gpu.pid"
 gpu_pid=$(tr -d '\r' < "$repo/build/amap-gpu.pid")
 trap 'adb -s "$ANDROID_SERIAL" shell -T "kill $gpu_pid" >/dev/null 2>&1 || true' EXIT
 for ((attempt=0; attempt<100; attempt++)); do

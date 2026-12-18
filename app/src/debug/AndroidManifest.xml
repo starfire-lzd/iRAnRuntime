@@ -1,12 +1,29 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <application>
+        <receiver android:name=".AmapUpdateReceiver" android:exported="false" android:process=":native_panel">
+            <intent-filter><action android:name="android.intent.action.MY_PACKAGE_REPLACED" /></intent-filter>
+        </receiver>
+        <service android:name=".AmapRuntimeService" android:exported="false"
+                 android:foregroundServiceType="specialUse" android:process=":native_panel">
+            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                      android:value="Runs the user-launched iOS AMap guest and its GPU host" />
+        </service>
         <activity android:name=".NativePanelActivity"
                   android:launchMode="singleTask"
                   android:exported="true"
                   android:screenOrientation="portrait"
-                  android:process=":native_panel" />
+                  android:process=":native_panel" android:enableOnBackInvokedCallback="true"
+                  android:windowSoftInputMode="adjustNothing" android:label="高德地图（iOS）"
+                  android:icon="@drawable/amap_launcher">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
         <activity android:name=".LiveSurfaceActivity"
                   android:exported="true"
                   android:excludeFromRecents="true"

@@ -46,13 +46,11 @@ def buildIkernel = tasks.register('buildIkernel', Exec) {
     outputs.dir nativeFiles
     commandLine 'sh', script, android.sdkDirectory, android.ndkVersion, kernelDir
     doLast {
-        project.copy {
-            from new File(kernelDir, 'ikernel')
-            into nativeFiles.get().dir('arm64-v8a')
-            rename { 'libikernel.so' }
-        }
-        project.copy {
-            from new File(kernelDir, 'libruntime_display.so'), new File(kernelDir, 'libdisplayrelay.so')
+        project.sync {
+            from(kernelDir) {
+                include 'ikernel', 'libruntime_display.so', 'libdisplayrelay.so'
+                rename { it == 'ikernel' ? 'libikernel.so' : it }
+            }
             into nativeFiles.get().dir('arm64-v8a')
         }
     }
@@ -101,3 +99,85 @@ def buildLocation = tasks.register('buildRuntimeLocation', Exec) {
 tasks.named('preBuild') {
     dependsOn buildIkernel, buildManager, buildDisplay, buildRender, buildTrust, buildLocation
 }
+
+def localSettings = new Properties()
+if (rootProject.file('local.properties').exists()) {
+    rootProject.file('local.properties').withInputStream { localSettings.load(it) }
+}
+def gpuSources = providers.environmentVariable('IDROID_GPU_SRC')
+        .orElse(localSettings.getProperty('gpu.src.dir', rootProject.file('tools/gpu/work/src').path)).get()
+def gpuNativeFiles = layout.buildDirectory.dir('generated/gpu/jni/arm64-v8a')
+android.sourceSets.main.jniLibs.srcDir(layout.buildDirectory.dir('generated/gpu/jni'))
+def buildAmapGpu = tasks.register('buildAmapGpu', Exec) {
+    inputs.file rootProject.file('scripts/build-apk-gpu.sh')
+    inputs.dir rootProject.file('tools/gpu/gpu/host')
+    inputs.dir rootProject.file('tools/gpu/kernel')
+    inputs.files fileTree(gpuSources) {
+        include 'reims-vgpu/crates/reims-vgpu-c/include/**'
+        include 'reims-vgpu/crates/reims-vgpu-graphics/include/**'
+        include 'reims-vgpu/guest/kext/src/*.hpp'
+    }
+    inputs.files fileTree(gpuSources) {
+        include 'reims-vgpu/**/*.rs', 'reims-vgpu/**/*.toml', 'reims-vgpu/Cargo.lock'
+        include 'reims-vgpu/**/*.metal', 'reims-vgpu/**/*.metallib', 'reims-vgpu/**/*.record'
+        include 'metal2vulkan/**/*.rs', 'metal2vulkan/**/*.toml', 'metal2vulkan/Cargo.lock'
+        exclude '**/target/**', '**/.git/**'
+    }
+    inputs.file rootProject.file('tools/gpu/scripts/build-gpu.sh')
+    inputs.file rootProject.file('tools/gpu/gpu/env.sh')
+    inputs.dir rootProject.file('local/gpu/driver')
+    outputs.dir gpuNativeFiles
+    commandLine 'bash', rootProject.file('scripts/build-apk-gpu.sh'), android.sdkDirectory,
+            android.ndkVersion, gpuSources, gpuNativeFiles.get().asFile
+}
+
+def sceneHost = tasks.register('buildSceneHost', Exec) {
+    inputs.dir rootProject.file('guest/runtime-scene-host')
+    inputs.file rootProject.file('guest/entitlements/runtime-displayable-context.plist')
+    outputs.file guestAssets.get().file('runtime-scene-host')
+    commandLine 'bash', rootProject.file('guest/runtime-scene-host/build.sh'),
+            guestAssets.get().file('runtime-scene-host').asFile
+}
+def board = tasks.register('buildRuntimeBoard', Exec) {
+    inputs.dir rootProject.file('guest/runtime-board')
+    outputs.file guestAssets.get().file('runtime-board-xpc')
+    commandLine 'bash', rootProject.file('guest/runtime-board/build.sh'),
+            guestAssets.get().file('runtime-board-xpc').asFile
+}
+def gestalt = tasks.register('buildMobileGestalt', Exec) {
+    inputs.dir rootProject.file('guest/mobilegestalt-helper')
+    outputs.file guestAssets.get().file('MobileGestaltHelper')
+    commandLine 'bash', rootProject.file('guest/mobilegestalt-helper/build.sh'),
+            guestAssets.get().file('MobileGestaltHelper').asFile
+}
+def dns = tasks.register('buildRuntimeDns', Exec) {
+    inputs.dir rootProject.file('guest/dns')
+    outputs.file guestAssets.get().file('idroid-dns')
+    commandLine 'bash', rootProject.file('scripts/build-runtime-dns.sh'),
+            guestAssets.get().file('idroid-dns').asFile
+}
+def gpuBundle = tasks.register('stageGpuBundle', Sync) {
+    from rootProject.file('local/firmware/root/System/Library/Extensions/reims-graphics.bundle')
+    into guestAssets.get().dir('reims-graphics.bundle')
+    doFirst {
+        if (!rootProject.file('local/firmware/root/System/Library/Extensions/reims-graphics.bundle/reims-graphics').isFile())
+            throw new GradleException('Prepare the matching reims-graphics.bundle in local/firmware/root before packaging.')
+    }
+}
+tasks.named('preBuild') { dependsOn buildAmapGpu, sceneHost, board, gestalt, dns, gpuBundle }
+
+
+def runtimeAssets = layout.buildDirectory.dir('generated/runtime/assets')
+android.sourceSets.main.assets.srcDir(runtimeAssets)
+android.androidResources.noCompress += ['rtd']
+def packageRuntimeAssets = tasks.register('packageRuntimeAssets', Exec) {
+    dependsOn buildManager, buildTrust, buildLocation, sceneHost, board, gestalt, dns, gpuBundle
+    outputs.dir runtimeAssets
+    // The packager compares file metadata and only recompresses changed inputs.
+    outputs.upToDateWhen { false }
+    commandLine 'python3', rootProject.file('scripts/package-runtime-assets.py'),
+            rootProject.file(providers.gradleProperty('runtimeFirmwareRoot').getOrElse('local/firmware/root')), guestAssets.get().asFile,
+            runtimeAssets.get().asFile, layout.buildDirectory.dir('runtime-staging').get().asFile,
+            rootProject.file(providers.gradleProperty('runtimeAmapIpa').getOrElse('local/apps/amap.ipa'))
+}
+tasks.named('preBuild') { dependsOn packageRuntimeAssets }

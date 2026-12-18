@@ -41,6 +41,14 @@
 //   which pictures it takes: u32 'IDNP', u32 1, then zeros: none that the GPU's host shows
 //     itself (the display link, kernel/display_link.h), which the app that shows those has
 //     no use for. With u32 2, no pictures (controls only). With u32 0, every picture again.
+// Text input also uses this socket. IDNP's second argument 1 subscribes a viewer
+// to 16-byte IDIF headers (focused, 0, 0). A guest sends a 20-byte IDIF record
+// (focused, 0, 0, 0) to register and report UIKit focus. Viewers send a 20-byte
+// IDTX header (UTF-8 byte length, 0, 0, 0), followed by text. The focused guest
+// receives a 16-byte IDTX header (length, 0, 0) and text. Length 0 is backspace.
+// Android Back: a viewer sends a 20-byte IDBK record (four zero arguments),
+// relayed as a 16-byte header to the registered guest. The guest replies with
+// a 20-byte IDBR (handled, 0, 0, 0), relayed as a 16-byte header to viewers.
 // All little-endian. The process whose framebuffer or digitizer client comes first
 // (backboardd) serves the socket.
 //

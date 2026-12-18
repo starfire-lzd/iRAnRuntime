@@ -123,7 +123,7 @@ static SetBufferWithRelease buffer_release_api(void) {  // g_lock held
 
 static void send_showing(void) {  // g_lock held
   if (g_client < 0) return;
-  struct DisplayPacket p = {kDisplayShowing, g_layer != NULL, 1, kDisplayVersion, 0};
+  struct DisplayPacket p = {kDisplayShowing, g_layer != NULL && g_parent != NULL, 1, kDisplayVersion, 0};
   ssize_t sent;
   do sent = send(g_client, &p, sizeof p, MSG_NOSIGNAL | MSG_DONTWAIT);
   while (sent < 0 && errno == EINTR);
@@ -479,6 +479,23 @@ JNIEXPORT void JNICALL Java_dev_iosruntime_ikernel_DisplayLink_setSurface(JNIEnv
   if (!new_parent && new_window) {
     ANativeWindow_release(new_window);
     new_window = NULL;
+  }
+  if (!surface && g_layer) {
+    // Keep the last buffer across a paused SurfaceView. An idle guest need not submit
+    // another frame just because Android recreated the output surface.
+    ASurfaceTransaction* t = ASurfaceTransaction_create();
+    ASurfaceTransaction_reparent(t, g_layer->control, NULL);
+    if (g_parent) ASurfaceTransaction_reparent(t, g_parent, NULL);
+    ASurfaceTransaction_apply(t);
+    ASurfaceTransaction_delete(t);
+    if (g_parent) ASurfaceControl_release(g_parent);
+    if (g_window) ANativeWindow_release(g_window);
+    g_parent = NULL;
+    g_window = NULL;
+    g_parent_owned = 0;
+    send_showing();
+    pthread_mutex_unlock(&g_lock);
+    return;
   }
   if (g_layer && new_parent) {
     // Move the live buffer-bearing layer onto the new output parent atomically so an
