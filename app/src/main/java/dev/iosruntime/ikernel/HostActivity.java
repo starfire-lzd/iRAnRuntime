@@ -50,6 +50,7 @@ public final class HostActivity extends Activity {
     private Button stop;
 
     private AndroidLocationBridge locationBridge;
+    private VideoDecoderLink video;
 
     @Override
     public void onCreate(Bundle savedInstanceState) {
@@ -139,12 +140,19 @@ public final class HostActivity extends Activity {
             File ikernel = new File(getApplicationInfo().nativeLibraryDir, "libikernel.so");
             groupFile = new File(scratch, "process-group");
             Files.deleteIfExists(groupFile.toPath());
+            List<String> decoders = new ArrayList<>(Arrays.asList("--avc-decoder", "--hevc-decoder"));
+            if (app != null) {
+                video = VideoDecoderLink.forBoot(root.getParentFile(), decoders, false);
+            }
             List<String> command = new ArrayList<>(Arrays.asList("/system/bin/setsid",
                     "/system/bin/sh", "-c",
                     "printf '%s\\n' \"$$\" > \"$1\" || exit 1; shift; exec \"$@\"",
                     "ikernel-host", groupFile.getPath(), ikernel.getPath(),
                     "--root", root.getPath(), "--scratch", scratch.getPath(),
                     "--panel-port", "0", "--log", "trap"));
+            if (video != null) {
+                command.addAll(decoders);
+            }
             if (app == null) {
                 command.addAll(Arrays.asList("--only", "RuntimeManager", MANAGER, "--self-test"));
             } else {
@@ -205,8 +213,16 @@ public final class HostActivity extends Activity {
         }
     }
 
+    private void closeVideo() {
+        if (video != null) {
+            video.close();
+            video = null;
+        }
+    }
+
     private void stopGuest() {
         handler.removeCallbacks(refresh);
+        closeVideo();
         if (child != null) {
             child.destroyForcibly();
             try {

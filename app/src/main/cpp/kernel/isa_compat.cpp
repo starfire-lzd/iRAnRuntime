@@ -16,8 +16,10 @@
 #include <cstring>
 #include <new>
 
+#include "loader.h"
 #include "lock.h"
 #include "log.h"
+#include "pacga.h"
 #include "plain_forms.h"
 #include "vm.h"
 
@@ -26,6 +28,7 @@ namespace {
 
 bool g_jscvt, g_address_pac, g_generic_pac, g_rcpc, g_sha3;
 std::atomic<bool> g_cntpct{false};
+bool g_pacga_stubs = true;
 std::array<uint64_t, 2> g_generic_key;
 
 fpsimd_context* fp_context(mcontext_t& m) {
@@ -85,36 +88,18 @@ bool jscvt(mcontext_t& m, uint32_t insn) {
   return true;
 }
 
-// Software PACGA yields a keyed 32-bit code in the upper half of the result.
-// Keep the key across guest forks so related processes compute the same code.
+// Software PACGA yields a keyed 32-bit code in the upper half of the result
+// (kernel/pacga.cpp). Keep the key across guest forks so related processes compute the
+// same code; the stubs that replace a trapping PACGA read this same key (patch_pacga).
 uint64_t generic_code(uint64_t pointer, uint64_t modifier) {
-  const auto [k0, k1] = g_generic_key;
-  uint64_t v0 = 0x736f6d6570736575ull ^ k0;
-  uint64_t v1 = 0x646f72616e646f6dull ^ k1;
-  uint64_t v2 = 0x6c7967656e657261ull ^ k0;
-  uint64_t v3 = 0x7465646279746573ull ^ k1;
-  // SipHash-2-4 over the two 64-bit operands.
-  const auto round = [&] {
-    v0 += v1;
-    v1 = std::rotl(v1, 13) ^ v0;
-    v0 = std::rotl(v0, 32);
-    v2 += v3;
-    v3 = std::rotl(v3, 16) ^ v2;
-    v0 += v3;
-    v3 = std::rotl(v3, 21) ^ v0;
-    v2 += v1;
-    v1 = std::rotl(v1, 17) ^ v2;
-    v2 = std::rotl(v2, 32);
-  };
-  for (const uint64_t word : {pointer, modifier, uint64_t{16} << 56}) {
-    v3 ^= word;
-    round();
-    round();
-    v0 ^= word;
-  }
-  v2 ^= 0xff;
-  for (unsigned i = 0; i < 4; ++i) round();
-  return (v0 ^ v1 ^ v2 ^ v3) & 0xffffffff00000000ull;
+  return pacga::code(g_generic_key.data(), pointer, modifier);
+}
+
+// PACGA Xd, Xn, Xm|SP.
+bool generic_pac(mcontext_t& m, unsigned rm, unsigned rn, unsigned rd) {
+  if (rd != 31) m.regs[rd] = generic_code(rn == 31 ? 0 : m.regs[rn], rm == 31 ? m.sp : m.regs[rm]);
+  m.pc += 4;
+  return true;
 }
 
 // ---- traps replaced by plain instructions ----
@@ -291,6 +276,12 @@ bool sha3(mcontext_t& m, uint32_t insn) {
 
 }  // namespace
 
+bool emulates_address_pac() { return g_address_pac; }
+bool emulates_generic_pac() { return g_generic_pac; }
+const uint64_t* generic_key() { return g_generic_key.data(); }
+void set_pacga_stubs(bool on) { g_pacga_stubs = on; }
+bool pacga_stubs() { return g_generic_pac && g_pacga_stubs; }
+
 void init() {
   const unsigned long hwcap = getauxval(AT_HWCAP);
   g_jscvt = !(hwcap & HWCAP_JSCVT);
@@ -298,7 +289,8 @@ void init() {
   g_generic_pac = !(hwcap & HWCAP_PACG);
   g_rcpc = !(hwcap & HWCAP_LRCPC);
   g_sha3 = !(hwcap & HWCAP_SHA3);
-  if (g_generic_pac && getrandom(g_generic_key.data(), sizeof g_generic_key, 0) != sizeof g_generic_key)
+  // (also where the processor has PACGA: the shared cache may ask for it all the same, see emulate())
+  if (getrandom(g_generic_key.data(), sizeof g_generic_key, 0) != sizeof g_generic_key)
     fatal("cannot initialize software PACGA key");
   if (g_jscvt || g_address_pac || g_generic_pac || g_rcpc || g_sha3)
     ILOG(kLoad, "software ARM64 instructions:%s%s%s%s%s", g_jscvt ? " JSCVT" : "",
@@ -363,23 +355,31 @@ bool emulate(ucontext_t* uc) {
     m.pc += 4;
     return true;
   }
+  // PACGA where fwprep found the host's cores to disagree on it: UDF #(1<<15 | m<<10 | n<<5 | d), in
+  // the shared cache alone (tools/fwprep/cache.go: Options.SoftPacga).
+  if ((insn & 0xffff8000u) == 0x8000u && m.pc >= vm::kSharedRegionBase && m.pc < vm::kAllocHint)
+    return generic_pac(m, (insn >> 10) & 31, (insn >> 5) & 31, insn & 31);
   if (!g_jscvt && !g_address_pac && !g_generic_pac && !g_rcpc && !g_sha3) return false;
   if (plain_forms::plain_form(insn, lacks()) && rewrite_page(m.pc)) return true;
   if (g_jscvt && (insn & 0xfffffc00u) == 0x1e7e0000u)
     return jscvt(m, insn);
   if (g_sha3 && (insn & 0xff000000u) == 0xce000000u)
     return sha3(m, insn);
-  if (g_generic_pac && (insn & 0xffe0fc00u) == 0x9ac03000u) {
+  if (g_generic_pac && pacga::is_pacga(insn)) {
     const unsigned rd = insn & 31;
     const unsigned rn = (insn >> 5) & 31;
     const unsigned rm = (insn >> 16) & 31;
     if (rd != 31) m.regs[rd] = generic_code(rn == 31 ? 0 : m.regs[rn], rm == 31 ? m.sp : m.regs[rm]);
+    // This one is done; the next run at this site takes a stub instead, where it can.
+    if (g_pacga_stubs) loader::patch_pacga(m.pc, insn);
     m.pc += 4;
     return true;
   }
   if (g_rcpc && (insn & 0x3ffffc00u) == 0x38bfc000u)
     return ldapr(m, insn);
   if (g_address_pac && address_pac(m, insn)) return true;
+  // Another thread may have rewritten a shared-cache PACGA to its stub after this thread trapped.
+  if (g_generic_pac && g_pacga_stubs && loader::is_pacga_branch(m.pc, insn)) return true;
   return rewritten_meanwhile(m.pc);
 }
 

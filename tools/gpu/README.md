@@ -4,8 +4,8 @@ The native iOS Metal path uses reims-vgpu's guest bundle, the ikernel GPU protoc
 and an Android `gpu-host` backed by metal2vulkan. This directory contains iDroid's
 host, protocol headers, SDK compatibility declarations, pinned upstream revisions,
 and patch series. Third-party checkouts and build products stay outside Git.
-The metal2vulkan series includes the disposable depth/stencil attachment fix used
-by the K70 AMap session (patch 0045).
+The metal2vulkan series includes the AndroidRuntime-local disposable depth/stencil
+attachment fix used by the K70 AMap session (`Runtime-combine-disposable-depth-and-stencil-attach-m.patch`).
 
 ## Build
 
@@ -42,8 +42,9 @@ same patched reims-vgpu source tree.
 The Android viewer uses the display link in `kernel/display_link.h`. Start the
 host with `--display 'run-as dev.androidruntime.ikernel APK_NATIVE_DIR/libdisplayrelay.so'
 --mode 1170x2532`, where `APK_NATIVE_DIR` is the installed APK's extracted arm64
-library directory. `scripts/run-amap.sh` and `scripts/resume-amap.sh` supply this
-command for the live viewer. The relay forwards AHardwareBuffer handles and fences
+library directory. The Android viewer (`AmapRuntimeService`) starts the
+host with this command; `scripts/run-amap.sh` and `scripts/resume-amap.sh` start
+capture-only hosts without the display link. The relay forwards AHardwareBuffer handles and fences
 to `libruntime_display.so`; SurfaceControl presents the buffers without CPU pixel
 readback. The panel TCP socket remains connected for touch and display controls,
 using IDNP mode 2 to disable pixel delivery. Pixel capture uses `--capture-panel`

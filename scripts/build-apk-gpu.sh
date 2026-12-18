@@ -7,8 +7,8 @@ sources=$3
 output=$4
 repo=$(cd "$(dirname "$0")/.." && pwd)
 gpu="$repo/local/gpu"
-if [[ ! -f $sources/reims-vgpu/crates/reims-vgpu-c/include/reims_vgpu.h ]]; then
-    IDROID_GPU_SRC="$sources" bash "$repo/tools/gpu/scripts/gpu-sources.sh" reims-vgpu
+if [[ ! -f $sources/reims-vgpu/crates/reims-vgpu-c/include/reims_vgpu.h || ! -d $sources/metal2vulkan/crates ]]; then
+    IDROID_GPU_SRC="$sources" bash "$repo/tools/gpu/scripts/gpu-sources.sh" reims-vgpu metal2vulkan
 fi
 RVG_COMMITTED_METALLIBS=1 ANDROID_NDK="$sdk/ndk/$ndk" IDROID_GPU_SRC="$sources" bash "$repo/tools/gpu/scripts/build-gpu.sh" lib
 runtime="$repo/tools/gpu/build/gpu/dist"
@@ -23,6 +23,7 @@ mkdir -p "$output"
     -Wl,-rpath,'$ORIGIN'
 cp "$runtime/lib/libreims_vgpu.so" "$output/"
 cp "$runtime/bin/reims-vgpu-compile" "$output/libreims_vgpu_compile.so"
-for file in libidroid_vulkan.so libmain_hook.so libhook_impl.so libfile_redirect_hook.so libgsl_alloc_hook.so libvulkan_freedreno.so; do
-    cp "$gpu/driver/$file" "$output/$file"
+shopt -s nullglob
+for file in "$gpu"/driver/*.so; do
+    cp "$file" "$output/"
 done

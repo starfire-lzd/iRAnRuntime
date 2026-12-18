@@ -76,6 +76,10 @@ def main():
         state_file.write_text(json.dumps(archive_state))
     shutil.copyfile(firmware / 'System/Library/xpc/launchd.plist', staging / 'launchd.plist')
     (staging / 'idroid-dns').touch()
+    # CoreAnimation's HDRProcessor looks for this framework directory during GPU
+    # startup; the firmware omits it, so backboardd aborts without it.
+    hdr = staging / 'System/Library/PrivateFrameworks/HDRProcessing.framework'
+    hdr.mkdir(parents=True, exist_ok=True)
     source_file = staging / 'launch.c'
     previous_source = source_file.read_text() if source_file.exists() else None
     subprocess.run([sys.executable, str(repo / 'scripts/generate-amap-launcher.py'), str(staging),
@@ -94,6 +98,7 @@ def main():
                 path = Path(base) / name
                 sources[(Path(prefix) / path.relative_to(root)).as_posix()] = path
     add_tree(firmware)
+    sources['System/Library/PrivateFrameworks/HDRProcessing.framework'] = hdr
     for name in ('etc', 'var', 'tmp'): sources[name] = staging / name
     for directory in ('private', 'usr'):
         if (staging / directory).exists(): add_tree(staging / directory, directory)

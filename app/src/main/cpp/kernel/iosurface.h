@@ -22,6 +22,8 @@ struct Plane {
   uint8_t element_width, element_height;
   uint64_t base = 0;  // IOSurfacePlaneBase: byte offset of plane backing start (<= offset when extended pixels exist)
   bool has_base = false;
+  bool has_offset = false;
+  uint32_t ext_left = 0, ext_right = 0, ext_top = 0, ext_bottom = 0;
 };
 
 // The creation properties that decide a surface's layout (0: derive it).
@@ -37,12 +39,24 @@ struct Props {
 // Derives missing stride/size fields and checks that explicit strides and sizes hold every row's elements.
 bool layout(Props& p);
 
+// A surface's bulk attachments (colour description, alpha, ...): every client reads them from the
+// surface's shared state page. Puts those of `changed` (IOSurface.framework's mask) from `from`,
+// which has the first `have` bytes of them, into the ones at `at`; with no `from` takes them away,
+// which leaves zeros.
+constexpr uint64_t kBulkAttachments = 0x84;
+void set_bulk_attachments(uint8_t* at, const uint8_t* from, uint64_t have, uint64_t changed);
+
 // Creates the shared table (first process, before any fork).
 void init();
 // Forgets this process's mappings (exec: the address space is gone).
 void reset();
+// Keep this process's local mapping table stable across the host fork.
+void before_fork();
+void after_fork(bool child);
 // In a fork's child: a lock a thread of the parent's held is not held here.
 void reset_after_fork();
+// Releases orphaned mappings captured across fork once VM and memobj locks are reset.
+void finish_fork_cleanup();
 void port_gone(uint32_t id);
 
 // A user-client method (io_connect_method on IOSurfaceRoot). props is set for selector 0.
@@ -64,8 +78,15 @@ void unhold(uint32_t id);
 // as whole pages. False for a surface that lies in none, or is not that. The surface's CPU
 // locks go to the GPU's host from here on.
 bool pages_for_gpu(uint32_t id, uint64_t base, uint64_t length, uint64_t* at, uint64_t* pages_length);
+// A locked pixel range already mapped by this process. Unlike pages_for_gpu
+// this is a CPU write, and must not mark the surface as GPU-backed.
+bool ram_pixels(uint32_t id, uint64_t base, uint64_t length, uint64_t* at);
 // Before this process reads the pixels of surface `id` without a lock of the client's (the
 // panel link's scan of the front buffer): they hold what the GPU drew.
 void cpu_reads(uint32_t id);
+// Before this process writes the pixels of surface `id` without a lock of the client's (the
+// scaler's copy into it): the GPU reads them at its next use, and the seed changes as at a
+// writer's unlock.
+void cpu_writes(uint32_t id);
 
 }  // namespace idroid::iosurface

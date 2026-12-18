@@ -15,19 +15,22 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <initializer_list>
 #include <ctime>
+#include <initializer_list>
 
 #include "commpage.h"
 #include "fileport.h"
 #include "proc.h"
 #include "path.h"
+#include "cpu_topo.h"
 #include "log.h"
 #include "signals.h"
 #include "quiescent.h"
 #include "vm.h"
 
 extern "C" __attribute__((visibility("hidden"))) uint64_t g_fast_time_boot_cnt = 0;
+extern "C" __attribute__((visibility("hidden"))) uint64_t g_fast_time_mul_int = 0;
+extern "C" __attribute__((visibility("hidden"))) uint64_t g_fast_time_mul_frac = 0;
 extern "C" __attribute__((visibility("hidden"))) uint32_t g_fast_time_mode = 0;
 
 namespace idroid::commpage {
@@ -38,19 +41,13 @@ void put(uint8_t* page, uint32_t off, T v) {
   memcpy(page + off, &v, sizeof v);
 }
 
-uint64_t cntfrq() {
-  uint64_t f;
-  asm volatile("mrs %0, cntfrq_el0" : "=r"(f));
-  return f;
-}
-
 uint64_t cntvct() {
   uint64_t v;
   asm volatile("isb; mrs %0, cntvct_el0" : "=r"(v));
   return v;
 }
 
-const uint64_t host_frequency = cntfrq();
+const uint64_t host_rate = host_frequency();
 const uint64_t boot_counter = cntvct();
 
 // _COMM_PAGE_CPU_QUIESCENT_COUNTER: how many times every CPU has been through the kernel.
@@ -172,21 +169,17 @@ uint64_t capabilities(int ncpu) {
 
 uint64_t frequency() { return kFrequency; }
 
+const Scale host_scale = make_scale(host_rate);
+
 uint64_t absolute_time() {
-  const uint64_t elapsed = cntvct() - boot_counter;
-  if (host_frequency == kFrequency) return kFrequency + elapsed;
-  if (host_frequency == 19200000) return kFrequency + elapsed + (elapsed >> 2);
-  return kFrequency + elapsed / host_frequency * kFrequency +
-         elapsed % host_frequency * kFrequency / host_frequency;
+  return kFrequency + scale_ticks(cntvct() - boot_counter, host_scale);
 }
 
 void update_fast_time(bool allow) {
   g_fast_time_boot_cnt = boot_counter;
-  uint32_t mode = 0;
-  if (allow) {
-    if (host_frequency == kFrequency) mode = 1;
-    else if (host_frequency == 19200000) mode = 2;
-  }
+  g_fast_time_mul_int = host_scale.mul_int;
+  g_fast_time_mul_frac = host_scale.mul_frac;
+  const uint32_t mode = (allow && host_rate > 0) ? 1u : 0u;
   __atomic_store_n(&g_fast_time_mode, mode, __ATOMIC_RELEASE);
 }
 
@@ -198,7 +191,7 @@ void quiescent_tick() {
   };
   auto& counter = *reinterpret_cast<std::atomic<uint64_t>*>(g_shared->page + kQuiescentCounter);
   quiescent::Claim step;
-  if (quiescent::claim(counter, g_shared->pace, now(), host_frequency, &step))
+  if (quiescent::claim(counter, g_shared->pace, now(), host_rate, &step))
     quiescent::publish(counter, g_shared->pace, step, cntvct);
 }
 
@@ -270,6 +263,7 @@ void install(const char* backing_dir) {
   struct sysinfo si;
   sysinfo(&si);
   uint64_t mem = static_cast<uint64_t>(si.totalram) * si.mem_unit;
+  const cpu_topo::Info& topo = cpu_topo::info();
 
   for (uint8_t* p : {rw, ro}) {
     memcpy(p + 0x000, "commpage 64-bit\0", 16);
@@ -280,7 +274,7 @@ void install(const char* backing_dir) {
     put<uint8_t>(p, 0x024, 14);                        // user page shift 32
     put<uint8_t>(p, 0x025, 14);                        // user page shift 64
     put<uint16_t>(p, 0x026, 64);                       // cache line
-    put<uint8_t>(p, 0x02F, 1);                         // clusters
+    put<uint8_t>(p, 0x02F, cpu_topo::cluster_count(topo));  // _COMM_PAGE_CPU_CLUSTERS
     put<uint8_t>(p, 0x034, static_cast<uint8_t>(ncpu));
     put<uint8_t>(p, 0x035, static_cast<uint8_t>(ncpu));
     put<uint8_t>(p, 0x036, static_cast<uint8_t>(ncpu));
@@ -288,10 +282,11 @@ void install(const char* backing_dir) {
     put<uint64_t>(p, 0x038, mem);
     put<uint32_t>(p, 0x080, 0xda33d83d);               // CPUFAMILY_ARM_BLIZZARD_AVALANCHE (A15)
     put<uint32_t>(p, 0x084, 0);                        // dev firmware: no
+    cpu_topo::fill_cpu_to_cluster(topo, p + 0x200, 256);  // _COMM_PAGE_CPU_TO_CLUSTER
   }
   // The A15 timebase is also used by Swift when it converts task deadlines to ticks.
   // Only let the guest read the hardware counter directly when its frequency matches.
-  const bool direct = host_frequency == kFrequency;
+  const bool direct = host_rate == kFrequency;
   put<uint64_t>(rw, 0x088, direct ? kFrequency - boot_counter : 0);
   put<uint8_t>(rw, 0x090, direct ? 1 : 0);  // USER_TIMEBASE_SPEC or USER_TIMEBASE_NONE
   put<uint8_t>(rw, 0x091, 0);                          // no continuous hw clock
@@ -304,9 +299,10 @@ void install(const char* backing_dir) {
   mprotect(ro, vm::kPage, PROT_READ);
   update_fast_time(!(log_on(Log::kTrap) || log_on(Log::kEnter) || log_on(Log::kCaller)) &&
                    !probes_configured());
-  ILOG(kLoad, "commpage caps %#llx ncpu %d mem %llu timebase %llu/%llu",
+  ILOG(kLoad, "commpage caps %#llx ncpu %d mem %llu timebase %llu/%llu, host counter %llu Hz (CNTFRQ_EL0 %llu)",
        (unsigned long long)caps, ncpu, (unsigned long long)mem,
-       (unsigned long long)kTimebaseNumer, (unsigned long long)kTimebaseDenom);
+       (unsigned long long)kTimebaseNumer, (unsigned long long)kTimebaseDenom,
+       (unsigned long long)host_rate, (unsigned long long)reported_frequency());
 }
 
 }  // namespace idroid::commpage

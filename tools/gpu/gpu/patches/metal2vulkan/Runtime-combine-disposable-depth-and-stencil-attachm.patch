@@ -1,0 +1,374 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lizhengda <12759942+starfire-lzd@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 19:59:37 +0800
+Subject: [PATCH] Runtime: combine disposable depth and stencil attachments
+
+---
+ crates/metal2vulkan-runtime/README.md         | 11 ++-
+ crates/metal2vulkan-runtime/src/error.rs      |  6 +-
+ crates/metal2vulkan-runtime/src/pass.rs       | 69 ++++++++++++++++++-
+ crates/metal2vulkan-runtime/src/render.rs     | 20 ++++--
+ .../src/render_encoder.rs                     |  2 +-
+ .../metal2vulkan-runtime/src/tests/labels.rs  |  1 +
+ .../metal2vulkan-runtime/src/tests/layouts.rs |  2 +-
+ .../src/tests/memoryless.rs                   |  4 +-
+ crates/metal2vulkan-runtime/src/tests/pass.rs | 54 ++++++++++++++-
+ .../src/tests/real_size_renders.rs            |  2 +-
+ .../metal2vulkan-runtime/src/tests/render.rs  |  2 +-
+ 11 files changed, 153 insertions(+), 20 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
+index 36547c5a7ca61128ab5e771b78d011ffcd5f2a8b..f8125c6a7dfb0b396b053a0dc91e6cf3b1294988 100644
+--- a/crates/metal2vulkan-runtime/README.md
++++ b/crates/metal2vulkan-runtime/README.md
+@@ -6465,7 +6465,11 @@ cache is answered compile-required on both.
+   own, grew the process by 316 MiB in 3.8 s on ANV (Mesa 26.2.6, the Iris Xe of RPL-P), 180 MiB in
+   2.5 s on NVIDIA's driver (620.70.06, an RTX 3090) and 58 MiB in 0.6 s on RADV (Mesa 26.2.6, a
+   Radeon 780M).
+-- Refused at creation by `Gap::RenderPipeline`, naming its `RenderPipelineKind`: depth and
++- Separate `Depth16Unorm` or `Depth32Float` and `Stencil8` pipeline formats use `D32_SFLOAT_S8_UINT`.
++  A pass combines matching memoryless targets that neither load nor store and have no resolve,
++  preserving both clear values without a copy. Depth16 depth gains float32 precision. Persistent
++  separate targets still require one combined texture.
++- Refused at creation by `Gap::RenderPipeline`, naming its `RenderPipelineKind`: other depth and
+   stencil attachment formats that differ, as of separate depth and stencil textures
+   (`DepthStencilFormats`: Vulkan's pipeline takes one format for both,
+   `VUID-VkGraphicsPipelineCreateInfo-renderPass-06589`), a `rasterSampleCount` that is not a
+@@ -7671,8 +7675,9 @@ cache is answered compile-required on both.
+   block, declares no access, and moves each texture of the heap not yet moved from undefined.
+ - Refused by `Gap::RenderPass`, naming its `RenderPassKind`: a depth and a stencil attachment
+   that are not one texture's same level and slice (`DepthStencilViews`: Vulkan's rendering takes
+-  one view for both), a `Clear` load of a depth attachment whose clear depth is outside `[0, 1]`
+-  or NaN (`ClearDepth`: Vulkan clears no such depth without `VK_EXT_depth_range_unrestricted`,
++  one view for both, except the disposable memoryless pair above), a `Clear` load of a depth
++  attachment whose clear depth is outside `[0, 1]` or NaN (`ClearDepth`: Vulkan clears no such
++  depth without `VK_EXT_depth_range_unrestricted`,
+   `VUID-VkClearDepthStencilValue-depth-00022`, which the floor does not require), attachments of
+   two sample counts (`SampleCounts`: Vulkan renders one count into every attachment of a pass,
+   `VUID-VkRenderingInfo-multisampledRenderToSingleSampled-06857`), a resolve the runtime does not
+diff --git a/crates/metal2vulkan-runtime/src/error.rs b/crates/metal2vulkan-runtime/src/error.rs
+index b2727535ff7c63c90cbfe487a9d1ed03fd010485..85a1ebb8f57b04310063e9733b2d60165bd7f6ed 100644
+--- a/crates/metal2vulkan-runtime/src/error.rs
++++ b/crates/metal2vulkan-runtime/src/error.rs
+@@ -2033,7 +2033,8 @@ pub enum RenderPipelineKind {
+     /// (`depthAttachmentPixelFormat` and `stencilAttachmentPixelFormat`, as of separate depth and
+     /// stencil textures): Vulkan's pipeline takes one format for both
+     /// (VUID-VkGraphicsPipelineCreateInfo-renderPass-06589), as its rendering takes one view for
+-    /// both ([`RenderPassKind::DepthStencilViews`]).
++    /// both ([`RenderPassKind::DepthStencilViews`]). Depth16Unorm or Depth32Float with
++    /// Stencil8 uses Depth32FloatStencil8 for matching disposable memoryless targets.
+     DepthStencilFormats,
+     /// A `rasterSampleCount` that is not a power of two from 1 to 64: Vulkan's rasterization
+     /// takes one of its sample count bits (`VkSampleCountFlagBits`).
+@@ -2334,7 +2335,8 @@ pub enum DrawKind {
+ pub enum RenderPassKind {
+     /// A depth attachment and a stencil attachment that are not one texture's same level and
+     /// slice: Vulkan's rendering takes one image view for both
+-    /// (VUID-VkRenderingInfo-pDepthAttachment-06085).
++    /// (VUID-VkRenderingInfo-pDepthAttachment-06085). Matching disposable memoryless
++    /// Depth16Unorm or Depth32Float and Stencil8 targets share a combined allocation.
+     DepthStencilViews,
+     /// A `Clear` load of a depth attachment whose `clearDepth` lies outside `[0, 1]`, or is NaN:
+     /// Vulkan clears no such depth without `VK_EXT_depth_range_unrestricted`
+diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
+index 567b2ddadd956d6cd0e1aab7e174b0331b91d34e..2b2f3be10c1a42d687425a5f0b04df0023861efe 100644
+--- a/crates/metal2vulkan-runtime/src/pass.rs
++++ b/crates/metal2vulkan-runtime/src/pass.rs
+@@ -301,7 +301,9 @@ pub struct RenderPassColorAttachmentDescriptor {
+ /// the Vulkan format the translator's format table chooses by the device's format query; draws
+ /// test and write it as their depth-stencil state says. With a stencil attachment beside it,
+ /// both are one texture's same level and slice, a format of depth and stencil, as Vulkan's
+-/// rendering takes them; two others are refused, [`Gap::RenderPass`] of
++/// rendering takes them. Separate matching memoryless Depth16Unorm or Depth32Float and Stencil8
++/// targets that neither load nor store use one Depth32FloatStencil8 allocation; Depth16Unorm
++/// gains float32 depth precision. Other separate views are refused, [`Gap::RenderPass`] of
+ /// [`RenderPassKind::DepthStencilViews`]. A `Clear` load's depth lies in `[0, 1]`; another is
+ /// refused, [`RenderPassKind::ClearDepth`].
+ ///
+@@ -1544,7 +1546,8 @@ impl Pass {
+     /// index a later texture took ([`YCbCrPlanesGap::Displaced`]). Also the errors of
+     /// `TextureObject::stand_in` and [`Error::Vulkan`] where an attachment's view or a stand-in
+     /// cannot be made.
+-    pub(crate) fn check(core: &Arc<Core>, d: &RenderPassDescriptor) -> Result<Pass, Error> {
++    pub(crate) fn check(device: &crate::Device, d: &RenderPassDescriptor) -> Result<Pass, Error> {
++        let core = device.core();
+         let gap = |kind| Error::Unsupported(Gap::RenderPass { kind });
+         // Metal's 0 and 1 both render the attachment's slice alone.
+         let layers = d.render_target_array_length.max(1);
+@@ -1560,6 +1563,8 @@ impl Pass {
+                 return Err(Error::Refused(Refusal::OtherDevice));
+             }
+         }
++        let combined = combined_memoryless_depth_stencil(device, d)?;
++        let d = combined.as_ref().unwrap_or(d);
+         let mut colors = Vec::new();
+         let mut any_resolve = false;
+         for (index, c) in d.color_attachments.iter().enumerate() {
+@@ -2385,6 +2390,66 @@ pub(crate) fn align_render_area(
+     }
+ }
+ 
++/// A texel format a pass can hold only as the depth and stencil aspects of one combined
++/// texture, and the combined format it is held in.
++fn combines_memoryless_depth_stencil(z: PixelFormat, s: PixelFormat) -> Option<PixelFormat> {
++    match (z, s) {
++        (PixelFormat::Depth16Unorm | PixelFormat::Depth32Float, PixelFormat::Stencil8) => {
++            Some(PixelFormat::Depth32FloatStencil8)
++        }
++        _ => None,
++    }
++}
++
++/// `d` with its separately made memoryless depth and stencil textures replaced by one combined
++/// texture of [`combines_memoryless_depth_stencil`], where both are disposable and otherwise
++/// the same texture: Metal makes no image for such attachments, and Vulkan's rendering takes one
++/// image view for both aspects.
++fn combined_memoryless_depth_stencil(
++    device: &crate::Device,
++    d: &RenderPassDescriptor,
++) -> Result<Option<RenderPassDescriptor>, Error> {
++    let (Some(depth), Some(stencil)) = (&d.depth_attachment.texture, &d.stencil_attachment.texture)
++    else {
++        return Ok(None);
++    };
++    let z = &d.depth_attachment;
++    let s = &d.stencil_attachment;
++    let z_desc = *depth.descriptor();
++    let s_desc = *stencil.descriptor();
++    let Some(combined) =
++        combines_memoryless_depth_stencil(z_desc.pixel_format, s_desc.pixel_format)
++    else {
++        return Ok(None);
++    };
++    let mut comparable = s_desc;
++    comparable.pixel_format = z_desc.pixel_format;
++    let disposable = |load: LoadAction, store: StoreAction, resolve: Option<&Texture>| {
++        load != LoadAction::Load && store == StoreAction::DontCare && resolve.is_none()
++    };
++    if z_desc.storage_mode != crate::StorageMode::Memoryless
++        || s_desc.storage_mode != crate::StorageMode::Memoryless
++        || comparable != z_desc
++        || z.level != s.level
++        || z.slice != s.slice
++        || !disposable(z.load_action, z.store_action, z.resolve_texture.as_ref())
++        || !disposable(s.load_action, s.store_action, s.resolve_texture.as_ref())
++    {
++        return Ok(None);
++    }
++    let core = device.core();
++    if !depth.is_of(core) || !stencil.is_of(core) {
++        return Err(Error::Refused(Refusal::OtherDevice));
++    }
++    let mut descriptor = z_desc;
++    descriptor.pixel_format = combined;
++    let texture = device.new_texture_for_views(&descriptor)?;
++    let mut combined_pass = d.clone();
++    combined_pass.depth_attachment.texture = Some(texture.clone());
++    combined_pass.stencil_attachment.texture = Some(texture);
++    Ok(Some(combined_pass))
++}
++
+ /// One attachment of `texture`, viewed as `attachment`, with its load and store actions, its
+ /// clear value and its resolve.
+ ///
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 161f3a5443778af5df35e6ae741e94bfe7245fe3..10efadb020da7ba30bab186399f4e5b4ab4c2608 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -2159,10 +2159,11 @@ fn unbuilt(
+         || (pipeline.stages.iter()).any(|stage| !stages.contains(&stage.stage));
+     let unenabled = !(requirements.features).is_subset(&enabled.features)
+         || !(requirements.extensions).is_subset(&enabled.extensions);
+-    let separate = matches!(
+-        (g.depth_format, g.stencil_format),
+-        (Some(depth), Some(stencil)) if depth != stencil
+-    );
++    let separate = g.depth_format != g.stencil_format
++        && !(matches!(
++            g.depth_format,
++            Some(metal2vulkan::vk::Format::D16_UNORM | metal2vulkan::vk::Format::D32_SFLOAT)
++        ) && g.stencil_format == Some(metal2vulkan::vk::Format::S8_UINT));
+     Some(if separate {
+         RenderPipelineKind::DepthStencilFormats
+     } else if tessellated {
+@@ -2282,6 +2283,13 @@ impl Fixed {
+                 vk::Format::from_raw(format.as_raw())
+             })
+         };
++        let (depth, stencil) = match (format(g.depth_format), format(g.stencil_format)) {
++            (vk::Format::D16_UNORM | vk::Format::D32_SFLOAT, vk::Format::S8_UINT) => (
++                vk::Format::D32_SFLOAT_S8_UINT,
++                vk::Format::D32_SFLOAT_S8_UINT,
++            ),
++            formats => formats,
++        };
+         Fixed {
+             bindings,
+             strides: per_bind_strides(pipeline),
+@@ -2297,8 +2305,8 @@ impl Fixed {
+             logic_op: (g.logic_op).map(|op| vk::LogicOp::from_raw(op.as_raw())),
+             colors,
+             planes: 0,
+-            depth: format(g.depth_format),
+-            stencil: format(g.stencil_format),
++            depth,
++            stencil,
+             fold: (pipeline.dependencies.iter())
+                 .any(|dependency| dependency.fact == RuntimeFact::DepthRangeFold),
+         }
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 4b78950d8c49965f4a37be56d55d7f9a2d3b01b8..ebf06715ad0e6b55449758ee91264d6e08d5b912 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -1279,7 +1279,7 @@ fn begin(
+     core: &Arc<Core>,
+     descriptor: &RenderPassDescriptor,
+ ) -> Result<Recording, Error> {
+-    let mut pass = Pass::check(core, descriptor)?;
++    let mut pass = Pass::check(&building.device, descriptor)?;
+     // Make the image of floats, pipelines and parameter blocks before recording commands.
+     // A pass may mix 4:4:4 and 4:2:0. Each load reads the planes through their index and
+     // each store reads the image through the second element (`crate::pass::YCbCrTarget`).
+diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
+index c087387bcd11a8e3a75ceb30568ee0bc20d0a8e2..f27ec2055e1fd6c014c221b069638edde916cd7a 100644
+--- a/crates/metal2vulkan-runtime/src/tests/labels.rs
++++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
+@@ -733,6 +733,7 @@ labels! {
+     Memoryless = "memoryless",
+     MemorylessBytes = "memoryless_bytes",
+     MemorylessDepthStencil = "memoryless_depth_stencil",
++    MemorylessDepthStencilCombined = "memoryless_depth_stencil_combined",
+     MemorylessEmptyErrorTimes = "memoryless_empty_error_times",
+     MemorylessErrorTimes = "memoryless_error_times",
+     MemorylessGpuRun = "memoryless_gpu_run",
+diff --git a/crates/metal2vulkan-runtime/src/tests/layouts.rs b/crates/metal2vulkan-runtime/src/tests/layouts.rs
+index b4ccfe5ecef940cb9b058a958501b40d9faa9b58..23d042681fe22ccc3bd3127bf2229b92a6035d8e 100644
+--- a/crates/metal2vulkan-runtime/src/tests/layouts.rs
++++ b/crates/metal2vulkan-runtime/src/tests/layouts.rs
+@@ -2543,7 +2543,7 @@ mod on_device {
+                 desc.stencil_attachment.load_action = LoadAction::Clear;
+                 desc.stencil_attachment.store_action = stencil_store;
+                 desc.render_area_hint = Some([36, 40, 20, 24]);
+-                let pass = crate::pass::Pass::check(device.core(), &desc)
++                let pass = crate::pass::Pass::check(&device, &desc)
+                     .unwrap_or_else(|error| panic!("{name}: {error}"));
+                 let r = pass.render_area;
+                 [
+diff --git a/crates/metal2vulkan-runtime/src/tests/memoryless.rs b/crates/metal2vulkan-runtime/src/tests/memoryless.rs
+index bc4b2aa01fc753d4dd748ff06e2a2e565c430dd5..fa1861b36214b9efcfb74c506937e176afb8a031 100644
+--- a/crates/metal2vulkan-runtime/src/tests/memoryless.rs
++++ b/crates/metal2vulkan-runtime/src/tests/memoryless.rs
+@@ -133,7 +133,7 @@ mod on_device {
+                 clipped.render_area_hint = Some([1, 2, 3, 4]);
+                 clipped.color_attachments[0].load_action = LoadAction::Load;
+                 let check = |desc: &RenderPassDescriptor| {
+-                    crate::pass::Pass::check(device.core(), desc).unwrap()
++                    crate::pass::Pass::check(&device, desc).unwrap()
+                 };
+                 let p = check(&clipped);
+                 let area = p.area_for_stores(p.discard);
+@@ -479,7 +479,7 @@ mod on_device {
+                 Some(device.new_texture_for_views(&scratch).unwrap());
+             pass.color_attachments[1].load_action = LoadAction::Clear;
+             pass.color_attachments[1].store_action = StoreAction::DontCare;
+-            let mixed = crate::pass::Pass::check(device.core(), &pass).unwrap();
++            let mixed = crate::pass::Pass::check(&device, &pass).unwrap();
+             assert_eq!(mixed.discard.colors, 1 << 1);
+             assert!(!mixed.discard.depth && !mixed.discard.stencil);
+             let encoder = command.render_command_encoder(&pass).unwrap();
+diff --git a/crates/metal2vulkan-runtime/src/tests/pass.rs b/crates/metal2vulkan-runtime/src/tests/pass.rs
+index feb169aa54f699032964eb1b2da425e7d8aca065..79f2c9d2c97cd732c22b7b227b430e1c52b5558d 100644
+--- a/crates/metal2vulkan-runtime/src/tests/pass.rs
++++ b/crates/metal2vulkan-runtime/src/tests/pass.rs
+@@ -321,7 +321,7 @@ mod on_device {
+                     attachment.texture = Some(texture.clone());
+                     attachment.load_action = LoadAction::Clear;
+                 }
+-                let mut pass = (Pass::check(device.core(), &d))
++                let mut pass = (Pass::check(&device, &d))
+                     .unwrap_or_else(|error| panic!("{name}: {count} attachments: {error}"));
+                 (pass.floats(&device))
+                     .unwrap_or_else(|error| panic!("{name}: {count} attachments: {error}"));
+@@ -1062,4 +1062,56 @@ mod on_device {
+             drop((colors, sampled, stencil, depth));
+         });
+     }
++
++    /// A pass with matching disposable memoryless `Depth16Unorm`/`Depth32Float` and `Stencil8`
++    /// textures combines them into one `Depth32FloatStencil8` texture with both clear values;
++    /// a stored target is still refused for separate views.
++    #[test]
++    fn every_device_combines_memoryless_depth_and_stencil() {
++        each_device(Label::MemorylessDepthStencilCombined, |name, _, device| {
++            for format in [PixelFormat::Depth16Unorm, PixelFormat::Depth32Float] {
++                let mut td = TextureDescriptor::new(TextureType::Type2D, format, 8, 8);
++                td.storage_mode = StorageMode::Memoryless;
++                td.usage = TextureUsage::RENDER_TARGET;
++                let depth = device.new_texture_for_views(&td).expect("depth");
++                td.pixel_format = PixelFormat::Stencil8;
++                let stencil = device.new_texture_for_views(&td).expect("stencil");
++                let mut d = RenderPassDescriptor::default();
++                d.depth_attachment.texture = Some(depth);
++                d.depth_attachment.load_action = LoadAction::Clear;
++                d.depth_attachment.clear_depth = 0.25;
++                d.stencil_attachment.texture = Some(stencil);
++                d.stencil_attachment.load_action = LoadAction::Clear;
++                d.stencil_attachment.clear_stencil = 7;
++                let pass = crate::pass::Pass::check(&device, &d).expect("combined pass");
++                let depth = pass.depth.as_ref().expect("depth target");
++                let stencil = pass.stencil.as_ref().expect("stencil target");
++                assert_eq!(depth.attachment.view, stencil.attachment.view, "{name}");
++                assert_eq!(
++                    depth.attachment.format.as_raw(),
++                    ash::vk::Format::D32_SFLOAT_S8_UINT.as_raw(),
++                    "{name}"
++                );
++                // These are depth/stencil clear values, as the two descriptors specify.
++                unsafe {
++                    assert_eq!(depth.clear.depth_stencil.depth, 0.25, "{name}");
++                    assert_eq!(stencil.clear.depth_stencil.stencil, 7, "{name}");
++                }
++                let queue = device.new_command_queue(4).expect("a queue");
++                let commands = queue.command_buffer().expect("a command buffer");
++                commands
++                    .render_command_encoder(&d)
++                    .unwrap_or_else(|error| panic!("{name}: {error}"))
++                    .end_encoding();
++                run(name, &commands);
++                d.depth_attachment.store_action = StoreAction::Store;
++                assert!(matches!(
++                    crate::pass::Pass::check(&device, &d),
++                    Err(Error::Unsupported(Gap::RenderPass {
++                        kind: RenderPassKind::DepthStencilViews
++                    }))
++                ));
++            }
++        });
++    }
+ }
+diff --git a/crates/metal2vulkan-runtime/src/tests/real_size_renders.rs b/crates/metal2vulkan-runtime/src/tests/real_size_renders.rs
+index abea237e0c2903777e3f44764f2f597319a78a08..db12c17db667bda809e56274882a517b4d8d637e 100644
+--- a/crates/metal2vulkan-runtime/src/tests/real_size_renders.rs
++++ b/crates/metal2vulkan-runtime/src/tests/real_size_renders.rs
+@@ -835,7 +835,7 @@ declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr a
+     /// The layout `pass` renders its attachment 0 in, that image's home between commands, and
+     /// the pass's areas, as the runtime checks the pass.
+     fn laid(device: &Device, pass: &RenderPassDescriptor) -> String {
+-        match Pass::check(device.core(), pass) {
++        match Pass::check(device, pass) {
+             Ok(checked) => {
+                 let target = checked.colors[0].as_ref().expect("attachment 0");
+                 format!(
+diff --git a/crates/metal2vulkan-runtime/src/tests/render.rs b/crates/metal2vulkan-runtime/src/tests/render.rs
+index 216a7cbc562e6f1952fdf20d0b40a18c0dd7baed..018aa8c23866c7deade31a23821bd154154fe4ca 100644
+--- a/crates/metal2vulkan-runtime/src/tests/render.rs
++++ b/crates/metal2vulkan-runtime/src/tests/render.rs
+@@ -331,7 +331,7 @@ mod on_device {
+         let mut samples = plain.clone();
+         samples.raster_sample_count = 3;
+         let mut separate = plain.clone();
+-        separate.depth_format = Some(PixelFormat::Depth32Float);
++        separate.depth_format = Some(PixelFormat::Depth24UnormStencil8);
+         separate.stencil_format = Some(PixelFormat::Stencil8);
+         let cases = [
+             ("three samples", samples, RenderPipelineKind::SampleCount),

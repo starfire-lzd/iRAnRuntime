@@ -2,6 +2,7 @@
 
 #include "path.h"
 
+#include <atomic>
 #include <cerrno>
 #include <cstdio>
 #include <fcntl.h>
@@ -54,6 +55,86 @@ bool to_host(const char* guest, char* host) {
   return true;
 }
 
+constexpr size_t kSysCacheSlots = 1024;
+struct alignas(64) SysCacheSlot {
+  std::atomic_flag busy{};
+  bool valid{false};
+  uint8_t kind{0};  // 1 = dir, 2 = symlink
+  uint16_t klen{0};
+  uint16_t tlen{0};
+  uint64_t hash{0};
+  char key[256];
+  char target[256];
+};
+SysCacheSlot g_sys_cache[kSysCacheSlots];
+
+uint64_t fnv1a(const char* s, size_t n) {
+  uint64_t h = 14695981039346656037ull;
+  for (size_t i = 0; i < n; ++i) {
+    h ^= static_cast<uint8_t>(s[i]);
+    h *= 1099511628211ull;
+  }
+  return h;
+}
+
+bool has_prefix(const char* s, size_t len, const char* p, size_t plen) {
+  return len >= plen && memcmp(s, p, plen) == 0 && (len == plen || s[plen] == '/');
+}
+
+bool is_cacheable_system_prefix(const char* guest, size_t len) {
+  if (len < 4 || len >= 256 || guest[0] != '/') return false;
+  if (has_prefix(guest, len, "/System", 7)) {
+    // is_macos_sealed_guest_path already excludes the writable mounts.
+    if (has_prefix(guest, len, "/System/Library/Caches", 22)) return false;
+    return true;
+  }
+  if (has_prefix(guest, len, "/usr", 4)) {
+    if (has_prefix(guest, len, "/usr/local", 10)) return false;
+    return true;
+  }
+  return has_prefix(guest, len, "/bin", 4) || has_prefix(guest, len, "/sbin", 5);
+}
+
+bool sys_cache_lookup(const char* key, size_t klen, uint64_t h, uint8_t* kind_out,
+                      char* target_out, size_t* tlen_out) {
+  SysCacheSlot& slot = g_sys_cache[h & (kSysCacheSlots - 1)];
+  if (slot.busy.test_and_set(std::memory_order_acquire)) return false;
+  bool hit = false;
+  if (slot.valid && slot.hash == h && slot.klen == klen && memcmp(slot.key, key, klen) == 0) {
+    if (slot.kind == 1) {
+      *kind_out = 1;
+      hit = true;
+    } else if (slot.kind == 2 && slot.tlen < 256) {
+      *kind_out = 2;
+      if (tlen_out) *tlen_out = slot.tlen;
+      memcpy(target_out, slot.target, slot.tlen + 1);
+      hit = true;
+    }
+  }
+  slot.busy.clear(std::memory_order_release);
+  return hit;
+}
+
+void sys_cache_insert(const char* key, size_t klen, uint64_t h, uint8_t kind,
+                      const char* target, size_t tlen) {
+  if (klen >= 256 || (kind == 2 && tlen >= 256)) return;
+  SysCacheSlot& slot = g_sys_cache[h & (kSysCacheSlots - 1)];
+  if (slot.busy.test_and_set(std::memory_order_acquire)) return;
+  slot.valid = false;
+  slot.hash = h;
+  slot.klen = static_cast<uint16_t>(klen);
+  slot.kind = kind;
+  memcpy(slot.key, key, klen + 1);
+  if (kind == 2) {
+    slot.tlen = static_cast<uint16_t>(tlen);
+    memcpy(slot.target, target, tlen + 1);
+  } else {
+    slot.tlen = 0;
+  }
+  slot.valid = true;
+  slot.busy.clear(std::memory_order_release);
+}
+
 }  // namespace
 
 void set_root(const char* r_in) {
@@ -65,6 +146,7 @@ void set_root(const char* r_in) {
   memcpy(g_root, r, g_root_len);
   g_root[g_root_len] = 0;
   if (!g_shm[0]) snprintf(g_shm, sizeof g_shm, "%s/../.ikernel-shm", g_root);
+  for (SysCacheSlot& slot : g_sys_cache) slot.valid = false;
 }
 
 const char* root() { return g_root; }
@@ -77,6 +159,7 @@ void set_shm_parent(const char* dir) {
 
 const char* shm_dir() { return g_shm; }
 const char* cwd() { return t_cwd.empty() ? g_cwd : t_cwd.c_str(); }
+const char* process_cwd() { return g_cwd; }
 
 int chdir(const char* guest, bool thread) {
   char host[kMax], resolved[kMax];
@@ -98,8 +181,11 @@ void fork_child() {
   t_cwd.clear();
 }
 
-int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out,
-            const char* base, bool no_link_anywhere) {
+static int resolve_impl(const char* guest, bool follow_last, char* host_out, char* guest_out,
+                        const char* base, bool no_link_anywhere,
+                        struct stat* st_out, bool* have_st) {
+  if (have_st) *have_st = false;
+  if (!guest) return darwin::EFAULT_;
   // pending: the rest of the path still to walk; out: the resolved guest prefix.
   char pending[kMax], out[kMax], link[kMax], tmp[kMax];
   size_t plen = strlen(guest);
@@ -152,17 +238,47 @@ int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out
     if (!append(out, &olen, pending + pos, n)) return darwin::ENAMETOOLONG_;
     pos = end;
     if (last && !follow_last) break;
+    // A lookup that may pass through no link is left to the walk below, which answers it.
+    const bool cacheable = !prefixed && !no_link_anywhere && darwin::is_macos_sealed_guest_path(out) &&
+                           is_cacheable_system_prefix(out, olen);
+    uint64_t ch = 0;
+    ssize_t ln = 0;
+    if (cacheable) {
+      ch = fnv1a(out, olen);
+      uint8_t ckind = 0;
+      size_t clen = 0;
+      if (sys_cache_lookup(out, olen, ch, &ckind, link, &clen)) {
+        if (ckind == 1 && !last) continue;
+        if (ckind == 2) {
+          ln = static_cast<ssize_t>(clen);
+          goto follow_link;
+        }
+      }
+    }
     if (!to_host(out, tmp)) return darwin::ENAMETOOLONG_;
     struct stat st;
-    if (lstat(tmp, &st) != 0 || !S_ISLNK(st.st_mode)) continue;
+    if (lstat(tmp, &st) != 0) continue;
+    if (!S_ISLNK(st.st_mode)) {
+      if (cacheable && !last && S_ISDIR(st.st_mode)) sys_cache_insert(out, olen, ch, 1, nullptr, 0);
+      if (last && follow_last && st_out && have_st) {
+        *st_out = st;
+        *have_st = true;
+      }
+      continue;
+    }
     // A lookup that may not pass through a link at all stops at the first one it meets in
     // the middle of the path, the way XNU's namei answers FSOPT_NOFOLLOW_ANY. A path
     // under "/.nofollow/" (that prefix taken off above) passes through none: that is
     // XNU's own rule (vfs_lookup.c), and the one main's resolver keeps as well.
     if (prefixed || no_link_anywhere || ++links > 32) return darwin::ELOOP_;
-    ssize_t ln = readlink(tmp, link, sizeof link - 1);
+    ln = readlink(tmp, link, sizeof link - 1);
     if (ln <= 0) continue;
     link[ln] = 0;
+    if (cacheable) sys_cache_insert(out, olen, ch, 2, link, static_cast<size_t>(ln));
+    goto do_rewrite;
+  follow_link:
+    if (prefixed || no_link_anywhere || ++links > 32) return darwin::ELOOP_;
+  do_rewrite:
     // New pending = link target + rest of the old pending.
     size_t rest = strlen(pending + pos);
     if (static_cast<size_t>(ln) + rest + 1 >= kMax) return darwin::ENAMETOOLONG_;
@@ -175,12 +291,39 @@ int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out
   if (guest_out) memcpy(guest_out, out, olen + 1);
   // Device nodes are the host's (null, zero, random, urandom, tty, ...).
   if (strncmp(out, "/dev/", 5) == 0 && olen < kMax) {
+    if (have_st) *have_st = false;
+    // Darwin names a PTY slave /dev/ttysNNN; the host's is /dev/pts/N.
+    // (The master, /dev/ptmx, and a slave named /dev/pts/N already pass
+    // through unchanged.) The guest name stays /dev/ttysNNN.
+    if (strncmp(out, "/dev/ttys", 9) == 0 && out[9]) {
+      unsigned ptn = 0;
+      bool digits = true;
+      for (const char* p = out + 9; *p; ++p) {
+        if (*p < '0' || *p > '9' || ptn > 1000000u) { digits = false; break; }
+        ptn = ptn * 10 + static_cast<unsigned>(*p - '0');
+      }
+      if (digits) {
+        snprintf(host_out, kMax, "/dev/pts/%u", ptn);
+        return 0;
+      }
+    }
     memcpy(host_out, out, olen + 1);
     return 0;
   }
   if (!to_host(out, host_out)) return darwin::ENAMETOOLONG_;
   ILOG(kPath, "path %s -> %s", guest, host_out);
   return 0;
+}
+
+int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out,
+            const char* base, bool no_link_anywhere) {
+  return resolve_impl(guest, follow_last, host_out, guest_out, base, no_link_anywhere,
+                      nullptr, nullptr);
+}
+
+int resolve_stat(const char* guest, bool follow_last, char* host_out, struct stat* st_out,
+                 bool* have_st, const char* base) {
+  return resolve_impl(guest, follow_last, host_out, nullptr, base, false, st_out, have_st);
 }
 
 namespace {
@@ -235,16 +378,108 @@ int publish_blob(int fd, const char* src, const char* dst) {
 
 }  // namespace
 
+bool jb_rootless_path(const char* p) {
+  if (!g_root_len || strncmp(p, g_root, g_root_len) || p[g_root_len] != '/') return false;
+  const char* rel = p + g_root_len;
+  return strncmp(rel, "/private/var/jb", 15) == 0 && (rel[15] == 0 || rel[15] == '/');
+}
+
+// Android SELinux denies file:link on app_data_file (EACCES), which breaks dpkg's status-old and
+// .dpkg-tmp backup hard links under /private/var/jb. Materialize an atomic sibling copy with
+// preserved guest owner/mode and publish via RENAME_NOREPLACE so EEXIST semantics stay intact.
+int copy_jb_link(const char* src, const char* dst) {
+  struct stat dst_st;
+  if (lstat(dst, &dst_st) == 0) return EEXIST;
+  struct stat st;
+  if (lstat(src, &st) != 0) return errno;
+  if (!S_ISREG(st.st_mode) && !S_ISLNK(st.st_mode)) return EPERM;
+
+  static std::atomic<uint64_t> seq{0};
+  const char* slash = strrchr(dst, '/');
+  std::string dir = slash ? std::string(dst, static_cast<size_t>(slash - dst + 1)) : std::string();
+  char suffix[64];
+  snprintf(suffix, sizeof suffix, ".idroid-link-%d-%llu",
+           static_cast<int>(syscall(SYS_gettid)),
+           static_cast<unsigned long long>(seq.fetch_add(1, std::memory_order_relaxed)));
+  std::string tmp = dir + suffix;
+
+  if (S_ISLNK(st.st_mode)) {
+    char target[kMax];
+    ssize_t len = readlink(src, target, sizeof target - 1);
+    if (len < 0) return errno;
+    target[len] = '\0';
+    if (symlink(target, tmp.c_str()) != 0) return errno;
+    if (syscall(SYS_renameat2, AT_FDCWD, tmp.c_str(), AT_FDCWD, dst, 1u /*RENAME_NOREPLACE*/) != 0) {
+      int e = errno;
+      unlink(tmp.c_str());
+      return e;
+    }
+    return 0;
+  }
+
+  darwin::apply_guest_mode(st, src, -1, false);
+  int in = open(src, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+  if (in < 0) return errno;
+  int out = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+  if (out < 0) {
+    int e = errno;
+    close(in);
+    return e;
+  }
+  char buf[65536];
+  int copy_err = 0;
+  for (;;) {
+    ssize_t n = read(in, buf, sizeof buf);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      copy_err = errno;
+      break;
+    }
+    if (n == 0) break;
+    for (ssize_t w = 0; w < n;) {
+      ssize_t k = write(out, buf + w, static_cast<size_t>(n - w));
+      if (k < 0) {
+        if (errno == EINTR) continue;
+        copy_err = errno;
+        break;
+      }
+      w += k;
+    }
+    if (copy_err) break;
+  }
+  close(in);
+  if (!copy_err) {
+    (void)darwin::set_owner(tmp.c_str(), out, st.st_uid, st.st_gid, false, true);
+    (void)darwin::set_guest_mode(tmp.c_str(), out, st.st_mode & 07777, false);
+  }
+  if (close(out) != 0 && !copy_err) copy_err = errno;
+  if (copy_err) {
+    unlink(tmp.c_str());
+    return copy_err;
+  }
+  if (syscall(SYS_renameat2, AT_FDCWD, tmp.c_str(), AT_FDCWD, dst, 1u /*RENAME_NOREPLACE*/) != 0) {
+    int e = errno;
+    unlink(tmp.c_str());
+    return e;
+  }
+  return 0;
+}
+
 int link_fallback(const char* src, const char* dst, int error) {
   if (error != EACCES && error != EPERM) return error;
-  if (strncmp(src, g_root, g_root_len) || src[g_root_len] != '/' || !network_cache_link(src, dst))
+  if (strncmp(src, g_root, g_root_len) || src[g_root_len] != '/') return error;
+  if (network_cache_link(src, dst)) {
+    struct stat st;
+    if (!lstat(dst, &st)) return EEXIST;
+    int fd = open(src, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return errno;
+    error = flock(fd, LOCK_EX) ? errno : publish_blob(fd, src, dst);
+    close(fd);
     return error;
-  struct stat st;
-  if (!lstat(dst, &st)) return EEXIST;
-  int fd = open(src, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
-  if (fd < 0) return errno;
-  error = flock(fd, LOCK_EX) ? errno : publish_blob(fd, src, dst);
-  close(fd);
+  }
+  if (jb_rootless_path(src) && jb_rootless_path(dst)) {
+    return copy_jb_link(src, dst);
+  }
   return error;
 }
 
