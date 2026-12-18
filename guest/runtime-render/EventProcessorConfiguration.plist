@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Runtime input chain using native BackBoard class names and HID event types. -->
+<plist version="1.0">
+<dict>
+	<key>CreationOrder</key>
+	<array>
+		<string>BKHIDDefaultEventProcessor</string>
+		<string>BKHIDDirectTouchEventProcessor</string>
+	</array>
+	<key>DefaultProcessor</key>
+	<string>BKHIDDefaultEventProcessor</string>
+	<key>ProcessorChains</key>
+	<dict>
+		<key>Digitizer</key>
+		<array>
+			<string>BKHIDDirectTouchEventProcessor</string>
+		</array>
+	</dict>
+</dict>
+</plist>

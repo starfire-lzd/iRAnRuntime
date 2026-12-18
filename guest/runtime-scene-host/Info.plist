@@ -1,0 +1,8 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+    <key>CFBundleIdentifier</key><string>dev.iosruntime.scene-host</string>
+    <key>CFBundleExecutable</key><string>runtime-scene-host</string>
+    <key>CFBundleName</key><string>RuntimeSceneHost</string>
+    <key>CFBundleVersion</key><string>1</string>
+</dict></plist>

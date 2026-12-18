@@ -1,0 +1,923 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#import <Foundation/Foundation.h>
+#import "../runtime-manager/running-board.h"
+#import <QuartzCore/QuartzCore.h>
+#import <dlfcn.h>
+#import <errno.h>
+#import <fcntl.h>
+#import <stdarg.h>
+#import <unistd.h>
+#import <mach/mach.h>
+#import <objc/runtime.h>
+#import <xpc/xpc.h>
+
+extern kern_return_t bootstrap_look_up(mach_port_t, const char *, mach_port_t *);
+
+static const char *const serviceName = "dev.iosruntime.scene-host";
+static const char *const shellService = "com.apple.frontboard.systemappservices";
+static BOOL gDismissBootUI = NO;
+
+static void sceneLog(const char *format, ...) {
+    int fd = open("/private/var/tmp/runtime-scene-host.log",
+                  O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0600);
+    if (fd < 0)
+        return;
+    va_list arguments;
+    va_start(arguments, format);
+    vdprintf(fd, format, arguments);
+    va_end(arguments);
+    close(fd);
+}
+
+static int dismissInterstitialOverlayForExperiment(void) {
+    void *framework = dlopen("/System/Library/PrivateFrameworks/BackBoardServices.framework/BackBoardServices", RTLD_NOW);
+    if (!framework) {
+        sceneLog("RuntimeSceneHost boot-ui dismiss dlopen failed: %s\n", dlerror());
+        return -1;
+    }
+    void (*dismissFn)(id) = (void (*)(id))dlsym(framework, "BKSDisplayServicesDismissInterstitialRenderOverlay");
+    if (!dismissFn) {
+        sceneLog("RuntimeSceneHost boot-ui dismiss symbol missing: %s\n", dlerror());
+        return -1;
+    }
+    sceneLog("RuntimeSceneHost boot-ui dismiss calling BKSDisplayServicesDismissInterstitialRenderOverlay(nil)\n");
+    dismissFn(nil);
+    sceneLog("RuntimeSceneHost boot-ui dismiss returned\n");
+    return 0;
+}
+
+@protocol SceneScreen <NSObject>
++ (instancetype)mainScreen;
+- (CGFloat)scale;
+@end
+
+@protocol SceneDisplay <NSObject>
++ (instancetype)mainDisplay;
+@property(nonatomic, readonly) uint32_t displayId;
+@property(nonatomic, readonly) CGRect bounds;
+@property(nonatomic, readonly) CGFloat pointScale;
+@property(nonatomic, readonly) CGFloat maximumLogicalScale;
+@property(nonatomic, readonly) CGFloat minimumLogicalScale;
+@property(nonatomic, readonly) CGSize nativeSize;
+@property(nonatomic, readonly) CGSize logicalScale;
+@property(nonatomic, readonly) NSString *name;
+@end
+
+@protocol SceneContext <NSObject>
++ (instancetype)remoteContextWithOptions:(NSDictionary *)options;
+@property(nonatomic, strong) CALayer *layer;
+@property(nonatomic, readonly) uint32_t contextId;
+@property(nonatomic, readonly) uint32_t displayId;
+@property(nonatomic, readonly) uint32_t commitId;
+@property(nonatomic) float level;
+- (BOOL)valid;
+- (BOOL)waitForCommitId:(uint32_t)commit timeout:(double)seconds;
+- (BOOL)waitForRenderingWithTimeout:(double)seconds;
+- (void)invalidate;
+@end
+
+@protocol SceneWorkspaceDomain <NSObject>
++ (id)startWorkspaceDomainListener;
+@end
+
+@protocol SceneWorkspaceOptions <NSObject>
++ (instancetype)optionsWithDelegate:(id)delegate;
+@property(nonatomic, getter=isDefaultShellEndpointEnabled) BOOL defaultShellEndpointEnabled;
+@property(nonatomic, getter=isEndpointMonitoringEnabled) BOOL endpointMonitoringEnabled;
+@end
+
+@protocol SceneWorkspaceEndpoint <NSObject>
+@property(nonatomic, readonly) BOOL isNullEndpoint;
+- (void)encodeWithXPCDictionary:(xpc_object_t)dictionary;
+@end
+
+@protocol SceneProcessManager <NSObject>
+- (id)processForPID:(pid_t)pid;
++ (instancetype)sharedInstance;
+@property(nonatomic, readonly) id<SceneWorkspaceEndpoint> incomingWorkspaceEndpoint;
+- (void)addObserver:(id)observer;
+@end
+
+@protocol SceneNamedWorkspace <NSObject>
++ (instancetype)workspaceWithIdentifier:(NSString *)identifier;
+@property(nonatomic, readonly) NSString *workspaceIdentifier;
+@property(nonatomic, weak) id delegate;
+- (id)createSceneWithDefinition:(id)definition;
+@end
+
+@interface NSObject (SceneWorkspaceRequests)
++ (id)definition;
++ (id)identityForIdentifier:(NSString *)identifier workspaceIdentifier:(NSString *)workspace;
+- (void)setIdentity:(id)identity;
+- (void)setSpecification:(id)specification;
+- (void)setClientIdentity:(id)identity;
+- (id)specification;
+- (id)settings;
+- (id)clientSettings;
+- (void)addObserver:(id)observer;
+- (id)layerManager;
+- (NSArray *)layers;
+- (uint32_t)contextID;
+- (BOOL)isKeyboardLayer;
+- (BOOL)isKeyboardProxyLayer;
++ (id)sharedInstance;
+- (void)start;
++ (id)defaultContext;
+- (id)defaultContext;
+- (void)setDefaultContext:(id)context;
++ (id)specification;
+- (id)initWithCADisplay:(id)display;
+- (void)configureParameters:(void (^)(id))block;
+- (void)setDisplay:(id)display;
+- (void)updateSettingsWithBlock:(void (^)(id))block;
+- (void)setInterfaceOrientation:(NSInteger)orientation;
+- (void)setForeground:(BOOL)foreground;
+- (void)setOccluded:(BOOL)occluded;
++ (id)buildModeForReason:(NSString *)reason builder:(void (^)(id))builder;
+- (void)setDigitizerEnabled:(BOOL)enabled;
+- (void)setInitializeReadyForInteraction:(BOOL)value;
+- (void)setInitializeDisplayManager:(BOOL)value;
+- (void)setShouldWaitForMigrator:(BOOL)value;
+- (void)setResetDarkBootState:(BOOL)value;
+- (void)ui_setHitTestsAsOpaque:(BOOL)value;
+- (void)setProximityDetectionMode:(int)mode;
+- (id)requestUISensorMode:(id)mode;
+- (CGFloat)pointScale;
+- (void)activateWithTransitionContext:(id)context;
+- (NSString *)internalWorkspaceIdentifier;
++ (id)identityForInjectedEndpointToProcessIdentity:(id)identity;
+@end
+
+@protocol SceneClientProcess <NSObject>
+- (id)identity;
+- (pid_t)pid;
+@end
+
+@interface CALayer (RuntimeSceneHostLayer)
+@property(nonatomic) uint32_t contextId;
+@property(nonatomic) BOOL hitTestsAsOpaque;
+@end
+
+@protocol FBProcessManagerObserver <NSObject>
+- (void)processManager:(id)manager didAddProcess:(id<SceneClientProcess>)process;
+- (void)processManager:(id)manager didRemoveProcess:(id<SceneClientProcess>)process;
+@end
+
+@interface RuntimeSceneHost : NSObject <FBProcessManagerObserver>
+@property(nonatomic, strong) id<SceneContext> context;
+@property(nonatomic, strong) CALayer *root;
+@property(nonatomic, strong) CALayer *hostLayer;
+@property(nonatomic, strong) id systemShellService;
+@property(nonatomic, strong) id sensorMode;
+@property(nonatomic) pid_t owner;
+@property(nonatomic) RBRecord foregroundApp;
+@property(nonatomic, copy) NSString *bundleIdentifier;
+@property(nonatomic, strong) id<SceneWorkspaceEndpoint> workspaceEndpoint;
+@property(nonatomic, strong) id<SceneNamedWorkspace> sceneWorkspace;
+@property(nonatomic) uint32_t lastCommit;
+@property(nonatomic, strong) id foregroundScene;
+@property(nonatomic) BOOL usesDefaultShell;
+@end
+
+static void activateForegroundScene(RuntimeSceneHost *host, pid_t pid, NSString *identifier);
+
+static NSString *contextOption(const char *symbol) {
+    NSString *const __unsafe_unretained *value =
+        (NSString *const __unsafe_unretained *)dlsym(RTLD_DEFAULT, symbol);
+    return value ? *value : nil;
+}
+
+static id<SceneDisplay> nativeDisplay(void) {
+    Class<SceneDisplay> cls = (Class<SceneDisplay>)NSClassFromString(@"CADisplay");
+    return [cls respondsToSelector:@selector(mainDisplay)] ? [cls mainDisplay] : nil;
+}
+
+@implementation RuntimeSceneHost
+- (void)processManager:(id)manager didAddProcess:(id<SceneClientProcess>)process {
+    pid_t pid = process.pid;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (self.usesDefaultShell && pid == self.owner) {
+            sceneLog("RuntimeSceneHost native foreground process registered pid=%d\n", pid);
+            activateForegroundScene(self, pid, self.bundleIdentifier);
+        }
+    });
+}
+
+- (void)processManager:(id)manager didRemoveProcess:(id<SceneClientProcess>)process {
+    pid_t pid = process.pid;
+    dispatch_async(dispatch_get_main_queue(), ^{ [self releaseWindowForPID:pid]; });
+}
+
+- (void)workspace:(id<SceneNamedWorkspace>)workspace didReceiveSceneRequestWithOptions:(id)options
+       fromProcess:(id<SceneClientProcess>)process completion:(void (^)(id, NSError *))completion {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        pid_t caller = [process respondsToSelector:@selector(pid)] ? [process pid] : 0;
+        sceneLog("RuntimeSceneHost native workspace delegate pid=%d workspace=%s main=%d\n",
+                 caller, workspace.workspaceIdentifier.UTF8String, NSThread.isMainThread);
+        int error = ENOTSUP;
+        id scene = nil;
+        if (!NSThread.isMainThread || workspace != self.sceneWorkspace) {
+            error = EINVAL;
+        } else if (caller <= 0 || caller != self.owner) {
+            error = EPERM;
+        } else {
+            id client = [process respondsToSelector:@selector(identity)] ? [process identity] : nil;
+            id specification = [options respondsToSelector:@selector(specification)]
+                ? [options specification] : nil;
+            Class identityClass = NSClassFromString(@"FBSSceneIdentity");
+            Class definitionClass = NSClassFromString(@"FBSSceneDefinition");
+            if (client && specification &&
+                [identityClass respondsToSelector:@selector(identityForIdentifier:workspaceIdentifier:)] &&
+                [definitionClass respondsToSelector:@selector(definition)]) {
+                id identity = [identityClass identityForIdentifier:[self.bundleIdentifier stringByAppendingString:@".main"]
+                                                workspaceIdentifier:workspace.workspaceIdentifier];
+                id definition = [definitionClass definition];
+                if (identity && [definition respondsToSelector:@selector(setIdentity:)] &&
+                    [definition respondsToSelector:@selector(setSpecification:)] &&
+                    [definition respondsToSelector:@selector(setClientIdentity:)]) {
+                    [definition setIdentity:identity];
+                    [definition setSpecification:specification];
+                    [definition setClientIdentity:client];
+                    scene = [workspace createSceneWithDefinition:definition];
+                    error = scene ? 0 : EIO;
+                }
+            }
+        }
+        sceneLog("RuntimeSceneHost native workspace scene result=%d class=%s\n",
+                 error, scene ? object_getClassName(scene) : "(nil)");
+        if (completion)
+            completion(scene, error ? [NSError errorWithDomain:NSPOSIXErrorDomain code:error userInfo:nil] : nil);
+    });
+}
+
+- (void)requestForegroundForBundle:(NSString *)bundle peer:(pid_t)peer reply:(xpc_object_t)reply {
+    int error = EINVAL;
+    BOOL foreground = NO;
+    id<SceneDisplay> display = nil;
+    CGRect bounds = CGRectZero;
+    uint32_t displayID = 0;
+    if (peer > 0 && bundle.length) {
+        if ((self.sceneWorkspace && ![self.sceneWorkspace.workspaceIdentifier isEqualToString:bundle]) ||
+            (self.owner && (self.owner != peer || ![self.bundleIdentifier isEqualToString:bundle]))) {
+            error = EBUSY;
+        } else {
+            RBRecord app = {.role = RB_APP};
+            error = rb_call(RB_QUERY, &app, MACH_PORT_NULL);
+            if (!error && app.pid != peer)
+                error = EPERM;
+            if (error) {
+                sceneLog("RuntimeSceneHost foreground query pid=%d error=%d\n", peer, error);
+                xpc_dictionary_set_int64(reply, "error", error);
+                return;
+            }
+            display = nativeDisplay();
+            if ([display respondsToSelector:@selector(bounds)])
+                bounds = display.bounds;
+            if (![display respondsToSelector:@selector(displayId)] ||
+                CGRectIsEmpty(bounds) || CGRectIsInfinite(bounds)) {
+                error = ENODEV;
+            } else {
+                error = rb_call(RB_ACQUIRE, &app, MACH_PORT_NULL);
+                if (error) {
+                    xpc_dictionary_set_int64(reply, "error", error);
+                    return;
+                }
+                self.foregroundApp = app;
+                xpc_dictionary_set_uint64(reply, "app-generation", app.generation);
+                sceneLog("RuntimeSceneHost RuntimeBoard foreground pid=%d generation=%u state=%d\n",
+                         app.pid, app.generation, app.state);
+                self.owner = peer;
+                self.bundleIdentifier = bundle;
+                foreground = YES;
+                error = ENOTSUP;
+                NSString *sceneIdentifier = [bundle stringByAppendingString:@".main"];
+                displayID = display.displayId;
+                xpc_dictionary_set_string(reply, "scene-id", sceneIdentifier.UTF8String);
+                xpc_dictionary_set_uint64(reply, "display-id", displayID);
+                xpc_dictionary_set_double(reply, "width", bounds.size.width);
+                xpc_dictionary_set_double(reply, "height", bounds.size.height);
+                if ([self.workspaceEndpoint respondsToSelector:@selector(encodeWithXPCDictionary:)] &&
+                    !self.workspaceEndpoint.isNullEndpoint) {
+                    xpc_object_t endpoint = xpc_dictionary_create(NULL, NULL, 0);
+                    [self.workspaceEndpoint encodeWithXPCDictionary:endpoint];
+                    if (xpc_dictionary_get_count(endpoint)) {
+                        xpc_dictionary_set_value(reply, "workspace-endpoint", endpoint);
+                        sceneLog("RuntimeSceneHost issued native workspace endpoint pid=%d\n", peer);
+                    }
+                }
+            }
+        }
+    }
+    xpc_dictionary_set_bool(reply, "foreground", foreground);
+    xpc_dictionary_set_bool(reply, "accepted", false);
+    xpc_dictionary_set_int64(reply, "error", error);
+    sceneLog("RuntimeSceneHost foreground request pid=%d bundle=%s foreground=%d display=%u bounds=%.0fx%.0f native-activation=%d\n",
+             peer, bundle.UTF8String ?: "(invalid)", foreground, displayID,
+             bounds.size.width, bounds.size.height, error);
+}
+
+- (int)connectDisplayWithMarker:(BOOL)showMarker {
+    mach_port_t server = MACH_PORT_NULL;
+    kern_return_t result = bootstrap_look_up(bootstrap_port, "com.apple.CARenderServer", &server);
+    sceneLog("RuntimeSceneHost native CA service lookup=%#x port=%#x\n", result, server);
+    if (result != KERN_SUCCESS || !MACH_PORT_VALID(server))
+        return ENOTCONN;
+
+    Class<SceneContext> contextClass = (Class<SceneContext>)NSClassFromString(@"CAContext");
+    id<SceneDisplay> display = nativeDisplay();
+    NSString *portKey = contextOption("kCAContextPortNumber");
+    NSString *displayKey = contextOption("kCAContextDisplayId");
+    NSString *visibleKey = contextOption("kCAContextDisplayable");
+    if (![display respondsToSelector:@selector(displayId)] ||
+        ![display respondsToSelector:@selector(bounds)] ||
+        ![contextClass respondsToSelector:@selector(remoteContextWithOptions:)] ||
+        !portKey || !displayKey || !visibleKey) {
+        sceneLog("RuntimeSceneHost native main display or context interface unavailable\n");
+        mach_port_deallocate(mach_task_self(), server);
+        return ENOTSUP;
+    }
+
+    CGRect bounds = display.bounds;
+    CGFloat pointScale = 1.0;
+    if ([display respondsToSelector:@selector(pointScale)]) {
+        CGFloat reported = display.pointScale;
+        if (reported > 0)
+            pointScale = reported;
+    }
+    sceneLog("RuntimeSceneHost native display name=%s id=%u bounds=%.0fx%.0f pointScale=%.2f\n",
+            [display.name UTF8String] ?: "(unknown)", display.displayId,
+            bounds.size.width, bounds.size.height, pointScale);
+    if ([display respondsToSelector:@selector(maximumLogicalScale)]) {
+        sceneLog("RuntimeSceneHost display maximumLogicalScale=%.2f minimumLogicalScale=%.2f\n",
+                display.maximumLogicalScale, display.minimumLogicalScale);
+    }
+    if ([display respondsToSelector:@selector(nativeSize)]) {
+        CGSize nativeSize = display.nativeSize;
+        sceneLog("RuntimeSceneHost display nativeSize=%.0fx%.0f\n", nativeSize.width, nativeSize.height);
+    }
+    if ([display respondsToSelector:@selector(logicalScale)]) {
+        CGSize logicalScale = display.logicalScale;
+        sceneLog("RuntimeSceneHost display logicalScale=%.2fx%.2f\n", logicalScale.width, logicalScale.height);
+    }
+    if (CGRectIsEmpty(bounds) || CGRectIsInfinite(bounds)) {
+        mach_port_deallocate(mach_task_self(), server);
+        return ENODEV;
+    }
+
+    NSString *nameKey = contextOption("kCAContextDisplayName");
+    NSString *boundsKey = contextOption("kCAContextDefinesDisplayBounds");
+    id<SceneContext> context = nil;
+    BOOL bound = NO;
+    for (int attempt = 0; attempt < 24; attempt++) {
+        NSMutableDictionary *options = [NSMutableDictionary dictionaryWithDictionary:@{
+            portKey: @(server), displayKey: @(display.displayId), visibleKey: @YES
+        }];
+        if (nameKey)
+            options[nameKey] = @"RuntimeSceneHost";
+        if (boundsKey)
+            options[boundsKey] = @YES;
+        context = [contextClass remoteContextWithOptions:options];
+        sceneLog("RuntimeSceneHost native parent context=%u requested-display=%u returned-display=%u "
+                 "valid=%d attempt=%d\n",
+                 context.contextId, display.displayId, context.displayId,
+                 [context valid], attempt);
+        if (!context.contextId || ![context valid] || context.displayId != display.displayId) {
+            [context invalidate];
+            context = nil;
+            NSDate *retry = [NSDate dateWithTimeIntervalSinceNow:0.25];
+            [[NSRunLoop currentRunLoop] runUntilDate:retry];
+            continue;
+        }
+        bound = YES;
+        break;
+    }
+    mach_port_deallocate(mach_task_self(), server);
+    self.context = context;
+    if (!self.context)
+        return EIO;
+    self.root = [CALayer layer];
+    self.root.contentsScale = pointScale;
+    self.root.frame = (CGRect){CGPointZero,
+        {bounds.size.width / pointScale, bounds.size.height / pointScale}};
+    if (!bound)
+        return EXDEV;
+    self.context.level = 4000.0f;
+    sceneLog("RuntimeSceneHost parent context level=%.1f valid=%d display=%u\n",
+             self.context.level, [self.context valid], self.context.displayId);
+    if (showMarker) {
+        static const unsigned char frames[8][3] = {
+            {220, 50, 47}, {37, 171, 80}, {40, 109, 224}, {220, 50, 47},
+            {37, 171, 80}, {40, 109, 224}, {220, 50, 47}, {37, 171, 80}
+        };
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        self.context.layer = self.root;
+        [CATransaction commit];
+        [CATransaction flush];
+        BOOL anyAcknowledged = NO;
+        uint32_t previous = 0;
+        for (int frame = 0; frame < 8; frame++) {
+            CGColorRef color = CGColorCreateSRGB(frames[frame][0] / 255.0,
+                                                 frames[frame][1] / 255.0,
+                                                 frames[frame][2] / 255.0, 1);
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            self.root.backgroundColor = color;
+            [CATransaction commit];
+            [CATransaction flush];
+            CGColorRelease(color);
+            uint32_t commit = self.context.commitId;
+            BOOL acknowledged = commit != previous &&
+                [self.context waitForCommitId:commit timeout:0.5];
+            BOOL rendering = [self.context waitForRenderingWithTimeout:0.5];
+            sceneLog("RuntimeSceneHost display marker frame=%d rgb=%u,%u,%u context=%u "
+                     "requested-display=%u returned-display=%u commit=%u->%u acknowledged=%d rendered=%d\n",
+                     frame, frames[frame][0], frames[frame][1], frames[frame][2],
+                     self.context.contextId, display.displayId, self.context.displayId,
+                     previous, commit, acknowledged, rendering);
+            previous = commit;
+            anyAcknowledged = anyAcknowledged || acknowledged;
+            if (frame == 1 && gDismissBootUI)
+                dismissInterstitialOverlayForExperiment();
+            NSDate *delay = [NSDate dateWithTimeIntervalSinceNow:0.5];
+            [[NSRunLoop currentRunLoop] runUntilDate:delay];
+        }
+        sceneLog("RuntimeSceneHost display marker done context=%u requested-display=%u returned-display=%u "
+                 "commit=%u acknowledged=%d\n",
+                 self.context.contextId, display.displayId, self.context.displayId,
+                 self.context.commitId, anyAcknowledged);
+        if (self.context.displayId != display.displayId)
+            return EXDEV;
+        return anyAcknowledged ? 0 : ETIMEDOUT;
+    }
+    return self.context.displayId == display.displayId ? 0 : EXDEV;
+}
+
+- (int)connectDisplay {
+    return [self connectDisplayWithMarker:NO];
+}
+
+- (int)submitContext:(uint32_t)child display:(uint32_t)display
+              commit:(uint32_t)commit scale:(CGFloat)scale peer:(pid_t)peer {
+    if (!self.owner || peer != self.owner)
+        return EPERM;
+    if (!self.context) {
+        int error = [self connectDisplay];
+        if (error) {
+            [self.context invalidate];
+            self.context = nil;
+            return error;
+        }
+    }
+    if (peer <= 0 || child == self.context.contextId ||
+        (display != 0 && display != self.context.displayId))
+        return EINVAL;
+    if (self.hostLayer && self.hostLayer.contextId != child)
+        return EBUSY;
+    if (self.lastCommit && commit < self.lastCommit)
+        return EINVAL;
+
+    Class hostClass = NSClassFromString(@"CALayerHost");
+    if (![hostClass isSubclassOfClass:CALayer.class] ||
+        ![hostClass instancesRespondToSelector:@selector(setContextId:)]) {
+        sceneLog("RuntimeSceneHost native CALayerHost unavailable\n");
+        return ENOTSUP;
+    }
+
+    if (!self.hostLayer) {
+        self.hostLayer = [hostClass layer];
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        self.hostLayer.frame = self.root.bounds;
+        if (scale > 0 && self.root && scale != self.root.contentsScale) {
+            CGRect displayBounds = nativeDisplay().bounds;
+            CGFloat displayScale = self.root.contentsScale > 0 ? self.root.contentsScale : 1;
+            CGFloat factor = scale / displayScale;
+            self.hostLayer.bounds = (CGRect){CGPointZero,
+                {displayBounds.size.width / scale, displayBounds.size.height / scale}};
+            self.hostLayer.anchorPoint = CGPointZero;
+            self.hostLayer.position = CGPointZero;
+            self.hostLayer.transform = CATransform3DMakeScale(factor, factor, 1);
+            sceneLog("RuntimeSceneHost host layer scale=%.2f factor=%.2f bounds=%.0fx%.0f root=%.0fx%.0f\n",
+                     scale, factor, self.hostLayer.bounds.size.width,
+                     self.hostLayer.bounds.size.height, self.root.bounds.size.width,
+                     self.root.bounds.size.height);
+        }
+        self.hostLayer.contextId = child;
+        self.hostLayer.hitTestsAsOpaque = NO;
+        [self.root addSublayer:self.hostLayer];
+        self.context.layer = self.root;
+        [CATransaction commit];
+        [CATransaction flush];
+    }
+    if (self.usesDefaultShell && !self.sensorMode) {
+        id mode = [NSClassFromString(@"BKSHIDUISensorMode") buildModeForReason:@"RuntimeSceneHost foreground display" builder:^(id value) {
+            [value setDigitizerEnabled:YES];
+            [value setProximityDetectionMode:0];
+        }];
+        self.sensorMode = [[NSClassFromString(@"BKSHIDUISensorService") sharedInstance] requestUISensorMode:mode];
+        sceneLog("RuntimeSceneHost requested sensor %s assertion=%s\n", [[mode description] UTF8String], [[self.sensorMode description] UTF8String]);
+    }
+    [self.foregroundScene ui_setHitTestsAsOpaque:YES];
+    self.lastCommit = commit;
+    uint32_t parentCommit = self.context.commitId;
+    BOOL acknowledged = parentCommit &&
+        [self.context waitForCommitId:parentCommit timeout:0.25];
+    BOOL rendering = [self.context waitForRenderingWithTimeout:0.25];
+    sceneLog(
+            "RuntimeSceneHost native attach pid=%d child=%u child-commit=%u parent=%u parent-commit=%u acknowledged=%d rendered=%d\n",
+            peer, child, commit, self.context.contextId, parentCommit, acknowledged, rendering);
+    return acknowledged ? 0 : ETIMEDOUT;
+}
+
+- (void)releaseWindowForPID:(pid_t)peer {
+    if (self.owner != peer)
+        return;
+    [self.context invalidate];
+    self.context = nil;
+    self.root = nil;
+    self.hostLayer = nil;
+    RBRecord app = self.foregroundApp;
+    int result = rb_call(RB_RELEASE, &app, MACH_PORT_NULL);
+    sceneLog("RuntimeSceneHost RuntimeBoard release pid=%d result=%d\n", peer, result);
+    self.foregroundApp = (RBRecord){0};
+    self.owner = 0;
+    self.bundleIdentifier = nil;
+    self.lastCommit = 0;
+    self.foregroundScene = nil;
+}
+
+@end
+
+static void attachForegroundLayer(RuntimeSceneHost *host, pid_t pid, uint32_t generation, int attempt) {
+    if (host.owner != pid || host.foregroundApp.generation != generation)
+        return;
+    for (id layer in [[host.foregroundScene layerManager] layers]) {
+        uint32_t context = [layer contextID];
+        if (!context || [layer isKeyboardLayer] || [layer isKeyboardProxyLayer])
+            continue;
+        Class<SceneScreen> screenClass = (Class<SceneScreen>)NSClassFromString(@"UIScreen");
+        id<SceneScreen> screen = [screenClass mainScreen];
+        CGFloat scale = [screen scale];
+        int result = [host submitContext:context display:0 commit:0 scale:scale peer:pid];
+        sceneLog("RuntimeSceneHost native scene layer pid=%d context=%u result=%d\n", pid, context, result);
+        if (!result)
+            return;
+        break;
+    }
+    if (attempt < 30)
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            attachForegroundLayer(host, pid, generation, attempt + 1);
+        });
+}
+
+static void activateForegroundScene(RuntimeSceneHost *host, pid_t pid, NSString *identifier) {
+    uint32_t generation = host.foregroundApp.generation;
+    dispatch_block_t activate = ^{
+        Class<SceneProcessManager> cls = (Class)NSClassFromString(@"FBProcessManager");
+        id<SceneClientProcess> process = [[cls sharedInstance] processForPID:pid];
+        if (!process || host.owner != pid || host.foregroundApp.generation != generation || host.foregroundScene) {
+            sceneLog("RuntimeSceneHost activation skipped pid=%d native-process=%d\n", pid, process != nil);
+            return;
+        }
+        id client = [NSClassFromString(@"FBSSceneClientIdentity") identityForInjectedEndpointToProcessIdentity:process.identity];
+        NSString *sceneIdentifier = [identifier stringByAppendingString:@".main"];
+        id identity = [NSClassFromString(@"FBSSceneIdentity") identityForIdentifier:sceneIdentifier workspaceIdentifier:identifier];
+        id definition = [NSClassFromString(@"FBSSceneDefinition") definition];
+        [definition setIdentity:identity];
+        [definition setClientIdentity:client];
+        [definition setSpecification:[NSClassFromString(@"UIApplicationSceneSpecification") specification]];
+        sceneLog("RuntimeSceneHost creating scene %s\n", [definition description].UTF8String);
+        id scene = [host.sceneWorkspace createSceneWithDefinition:definition];
+        sceneLog("RuntimeSceneHost created scene %s internal=%s\n", [scene description].UTF8String, [identity internalWorkspaceIdentifier].UTF8String);
+        if (!scene)
+            return;
+        id<SceneDisplay> display = nativeDisplay();
+        id config = [[NSClassFromString(@"FBSDisplayConfiguration") alloc] initWithCADisplay:display];
+        CGFloat scale = [config pointScale];
+        if (scale <= 0) return;
+        CGRect frame = CGRectApplyAffineTransform(display.bounds, CGAffineTransformMakeScale(1/scale, 1/scale));
+        [scene configureParameters:^(id parameters) {
+            [parameters setDisplay:config];
+            [parameters updateSettingsWithBlock:^(id settings) {
+                [settings setFrame:frame];
+                [settings setInterfaceOrientation:1];
+                [settings setForeground:YES];
+                [settings setOccluded:NO];
+
+            }];
+        }];
+        host.foregroundScene = scene;
+
+        [scene activateWithTransitionContext:nil];
+        if (host.usesDefaultShell)
+            attachForegroundLayer(host, pid, generation, 0);
+        sceneLog("RuntimeSceneHost native activation requested pid=%d generation=%u scene=%s\n",
+                 pid, generation, sceneIdentifier.UTF8String);
+    };
+    if (host.usesDefaultShell)
+        dispatch_async(dispatch_get_main_queue(), activate);
+    else
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), activate);
+}
+
+static void handleMessage(RuntimeSceneHost *host, xpc_connection_t peer,
+                          pid_t pid, xpc_object_t message) {
+    if (xpc_get_type(message) == XPC_TYPE_ERROR) {
+        if (message == XPC_ERROR_CONNECTION_INVALID)
+            [host releaseWindowForPID:pid];
+        return;
+    }
+    if (xpc_get_type(message) != XPC_TYPE_DICTIONARY)
+        return;
+    xpc_object_t reply = xpc_dictionary_create_reply(message);
+    const char *op = xpc_dictionary_get_string(message, "op");
+    if (op && !strcmp(op, "foreground-request")) {
+        if (!reply)
+            return;
+        const char *bundle = xpc_dictionary_get_string(message, "bundle-id");
+        NSString *identifier = bundle ? [NSString stringWithUTF8String:bundle] : nil;
+        [host requestForegroundForBundle:identifier peer:pid reply:reply];
+        activateForegroundScene(host, pid, identifier);
+        xpc_connection_send_message(peer, reply);
+        return;
+    }
+    uint64_t context = xpc_dictionary_get_uint64(message, "context-id");
+    uint64_t display = xpc_dictionary_get_uint64(message, "display-id");
+    uint64_t commit = xpc_dictionary_get_uint64(message, "commit-id");
+    double scale = xpc_dictionary_get_double(message, "scale");
+    xpc_object_t displayValue = xpc_dictionary_get_value(message, "display-id");
+    int error = EINVAL;
+    if (op && !strcmp(op, "window-context") && context && commit &&
+        context <= UINT32_MAX && display <= UINT32_MAX && commit <= UINT32_MAX &&
+        displayValue && xpc_get_type(displayValue) == XPC_TYPE_UINT64) {
+        error = [host submitContext:(uint32_t)context display:(uint32_t)display
+                             commit:(uint32_t)commit scale:(CGFloat)scale peer:pid];
+    }
+    sceneLog("RuntimeSceneHost window-context result=%d\n", error);
+    if (reply) {
+        xpc_dictionary_set_uint64(reply, "context-id", context);
+        xpc_dictionary_set_bool(reply, "accepted", error == 0);
+        xpc_dictionary_set_int64(reply, "error", error);
+        xpc_connection_send_message(peer, reply);
+    }
+}
+
+static BOOL loadFrontBoardFrameworks(void) {
+    const char *frameworks[] = {"BoardServices", "FrontBoardServices", "FrontBoard"};
+    for (size_t i = 0; i < sizeof frameworks / sizeof *frameworks; ++i) {
+        char path[256];
+        snprintf(path, sizeof path,
+                 "/System/Library/PrivateFrameworks/%s.framework/%s",
+                 frameworks[i], frameworks[i]);
+        if (!dlopen(path, RTLD_NOW | RTLD_LOCAL)) {
+            sceneLog("RuntimeSceneHost interface load %s: %s\n", frameworks[i], dlerror());
+            return NO;
+        }
+    }
+    return YES;
+}
+
+static id startNativeWorkspace(void) {
+    if (!loadFrontBoardFrameworks())
+        return nil;
+    Class<SceneWorkspaceDomain> cls =
+        (Class<SceneWorkspaceDomain>)NSClassFromString(@"FBWorkspaceDomain");
+    if (![cls respondsToSelector:@selector(startWorkspaceDomainListener)]) {
+        sceneLog("RuntimeSceneHost FBWorkspaceDomain listener method unavailable\n");
+        return nil;
+    }
+
+    sceneLog("RuntimeSceneHost starting native FBWorkspaceDomain listener\n");
+    id domain = [cls startWorkspaceDomainListener];
+    sceneLog("RuntimeSceneHost native workspace domain result=%s\n",
+             domain ? object_getClassName(domain) : "(nil)");
+    return domain;
+}
+
+@interface NSObject (RuntimeDisplayMode)
+- (id)currentMode;
+- (void)setCurrentMode:(id)mode;
+- (void)_setPointScale:(unsigned)scale;
+- (void)_setPreferredUIScale:(unsigned)scale;
+@end
+
+static BOOL configureDisplayScale(void) {
+    void *gestalt = dlopen("/usr/lib/libMobileGestalt.dylib", RTLD_NOW | RTLD_LOCAL);
+    CFTypeRef (*copyAnswer)(CFStringRef) = gestalt ? dlsym(gestalt, "MGCopyAnswer") : NULL;
+    id answer = copyAnswer ? CFBridgingRelease(copyAnswer(CFSTR("main-screen-scale"))) : nil;
+    unsigned scale = [answer respondsToSelector:@selector(unsignedIntValue)] ? [answer unsignedIntValue] : 0;
+    id<SceneDisplay> display = nativeDisplay();
+    id mode = [(id)display currentMode];
+    if (!scale || !mode) {
+        sceneLog("RuntimeSceneHost display scale unavailable answer=%s mode=%s\n",
+                 [answer description].UTF8String, [mode description].UTF8String);
+        return NO;
+    }
+    [mode _setPointScale:scale];
+    [mode _setPreferredUIScale:scale];
+    [(id)display setCurrentMode:mode];
+    sceneLog("RuntimeSceneHost configured display scale=%u current=%.2f mode=%s\n",
+             scale, (double)display.pointScale, [mode description].UTF8String);
+    return YES;
+}
+
+static id initializeNativeWorkspace(RuntimeSceneHost *host) {
+    if (host.usesDefaultShell && !configureDisplayScale())
+        return nil;
+    if (!loadFrontBoardFrameworks())
+        return nil;
+    if (host.usesDefaultShell)
+        setenv("XPC_SERVICE_NAME", serviceName, 1);
+    // FrontBoard decodes the application's native UIKit scene specification by class name.
+    const char *uikit = "/System/Library/Frameworks/UIKit.framework/UIKit";
+    if (!dlopen(uikit, RTLD_NOW | RTLD_LOCAL) ||
+        !NSClassFromString(@"UIApplicationSceneSpecification")) {
+        sceneLog("RuntimeSceneHost native UIKit scene specification unavailable\n");
+        return nil;
+    }
+    const char *path =
+        "/System/Library/PrivateFrameworks/FrontBoardServices.framework/FrontBoardServices";
+    void *framework = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    id (*initialize)(id<SceneWorkspaceOptions>) =
+        framework ? dlsym(framework, "FBSWorkspaceInitialize") : NULL;
+    Class<SceneWorkspaceOptions> optionsClass =
+        (Class<SceneWorkspaceOptions>)NSClassFromString(@"FBSWorkspaceInitializationOptions");
+    if (!initialize || ![optionsClass respondsToSelector:@selector(optionsWithDelegate:)]) {
+        sceneLog("RuntimeSceneHost native FBSWorkspaceInitialize interface unavailable\n");
+        return nil;
+    }
+    id<SceneWorkspaceOptions> options = [optionsClass optionsWithDelegate:host];
+    if (![options respondsToSelector:@selector(setDefaultShellEndpointEnabled:)] ||
+        ![options respondsToSelector:@selector(setEndpointMonitoringEnabled:)]) {
+        sceneLog("RuntimeSceneHost native workspace options unavailable\n");
+        return nil;
+    }
+    options.defaultShellEndpointEnabled = NO;
+    options.endpointMonitoringEnabled = YES;
+    sceneLog("RuntimeSceneHost initializing owned FBSWorkspace with endpoint monitoring\n");
+    id workspace = initialize(options);
+    sceneLog("RuntimeSceneHost FBSWorkspaceInitialize result=%s\n",
+             workspace ? object_getClassName(workspace) : "(nil)");
+    if (!workspace)
+        return nil;
+    if (host.usesDefaultShell) {
+        id support = [NSClassFromString(@"UISApplicationSupportService") sharedInstance];
+        id appContext = [NSClassFromString(@"UISApplicationInitializationContext") defaultContext];
+        [support setDefaultContext:appContext];
+        [support start];
+        sceneLog("RuntimeSceneHost native application support started before display initialization\n");
+        id (*initializeShell)(void (^)(id)) = dlsym(RTLD_DEFAULT, "FBSystemShellInitialize");
+        if (!initializeShell)
+            return nil;
+        sceneLog("RuntimeSceneHost initializing native FrontBoard system shell\n");
+        host.systemShellService = initializeShell(^(id options) {
+            sceneLog("RuntimeSceneHost native shell options class=%s\n", object_getClassName(options));
+            [options setInitializeReadyForInteraction:YES];
+            [options setInitializeDisplayManager:YES];
+            [options setShouldWaitForMigrator:NO];
+            [options setResetDarkBootState:YES];
+        });
+        sceneLog("RuntimeSceneHost native FrontBoard system shell=%s\n", [[host.systemShellService description] UTF8String]);
+    }
+
+    Class<SceneProcessManager> managerClass =
+        (Class<SceneProcessManager>)NSClassFromString(@"FBProcessManager");
+    if ([managerClass respondsToSelector:@selector(sharedInstance)]) {
+        id<SceneProcessManager> manager = [managerClass sharedInstance];
+        id<SceneWorkspaceEndpoint> endpoint = [manager respondsToSelector:@selector(incomingWorkspaceEndpoint)]
+            ? manager.incomingWorkspaceEndpoint : nil;
+        host.workspaceEndpoint = endpoint;
+        sceneLog("RuntimeSceneHost native process manager=%s workspace endpoint=%s null=%d\n",
+                 manager ? object_getClassName(manager) : "(nil)",
+                 endpoint ? object_getClassName(endpoint) : "(nil)",
+                 !endpoint || ![endpoint respondsToSelector:@selector(isNullEndpoint)] || endpoint.isNullEndpoint);
+    } else {
+        sceneLog("RuntimeSceneHost native process manager accessor unavailable\n");
+    }
+    return workspace;
+}
+
+static BOOL configureDefaultShell(RuntimeSceneHost *host, NSString *bundle) {
+    // FrontBoard's native workspace and UIKit application support share this BoardServices domain.
+    NSDictionary *domains = @{@"RuntimeSceneHost": @{
+        @"MachName": @(shellService),
+        @"Start": @"Automatic",
+        @"Multiplexing": @"Default",
+        @"Services": @{
+            @"com.apple.frontboard.workspace-service": @{},
+            @"com.apple.frontboard.system-service": @{},
+            @"com.apple.uis.applicationSupportService": @{}
+        }
+    }};
+    NSData *data = [NSJSONSerialization dataWithJSONObject:domains
+                           options:0 error:NULL];
+    NSString *configuration = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    if (!configuration || setenv("BSServiceDomains", configuration.UTF8String, 1))
+        return NO;
+
+    RBRecord app = {.role = RB_APP};
+    int error = rb_call(RB_QUERY, &app, MACH_PORT_NULL);
+    if (!error)
+        error = rb_call(RB_ACQUIRE, &app, MACH_PORT_NULL);
+    if (error) {
+        sceneLog("RuntimeSceneHost shell foreground reservation failed errno=%d\n", error);
+        return NO;
+    }
+    host.usesDefaultShell = YES;
+    host.owner = app.pid;
+    host.foregroundApp = app;
+    host.bundleIdentifier = bundle;
+    sceneLog("RuntimeSceneHost RuntimeBoard foreground pid=%d generation=%u state=%d\n",
+             app.pid, app.generation, app.state);
+    return YES;
+}
+
+int main(int argc, char **argv) {
+    @autoreleasepool {
+        RuntimeSceneHost *host = [RuntimeSceneHost new];
+        if ((argc == 2 || argc == 3) && !strcmp(argv[1], "--probe")) {
+            if (argc == 3 && !strcmp(argv[2], "--dismiss-bootui"))
+                gDismissBootUI = YES;
+            int result = [host connectDisplayWithMarker:YES];
+            [host.context invalidate];
+            sceneLog("RuntimeSceneHost display probe result=%d\n", result);
+            return result ? 1 : 0;
+        }
+        BOOL workspace = argc == 2 && !strcmp(argv[1], "--native-workspace");
+        BOOL shell = argc == 3 && !strcmp(argv[1], "--default-shell");
+        BOOL initialize = shell || ((argc == 2 || argc == 3) && !strcmp(argv[1], "--initialize-workspace"));
+        if (argc != 1 && !workspace && !initialize) {
+            fprintf(stderr, "usage: %s [--probe | --native-workspace | --initialize-workspace [bundle-id] | --default-shell bundle-id]\n", argv[0]);
+            return 2;
+        }
+        xpc_connection_t (*createNamed)(const char *, dispatch_queue_t, uint64_t) =
+            dlsym(RTLD_DEFAULT, "xpc_connection_create_mach_service");
+        pid_t (*peerPID)(xpc_connection_t) =
+            dlsym(RTLD_DEFAULT, "xpc_connection_get_pid");
+        if (!createNamed || !peerPID) {
+            sceneLog("RuntimeSceneHost native XPC interface unavailable\n");
+            return 1;
+        }
+        __attribute__((objc_precise_lifetime)) xpc_connection_t listener = createNamed(
+            serviceName, dispatch_get_main_queue(), XPC_CONNECTION_MACH_SERVICE_LISTENER);
+        if (!listener)
+            return 1;
+        xpc_connection_set_event_handler(listener, ^(xpc_object_t incoming) {
+            if (xpc_get_type(incoming) != XPC_TYPE_CONNECTION) {
+                const char *error = xpc_get_type(incoming) == XPC_TYPE_ERROR
+                    ? xpc_dictionary_get_string(incoming, XPC_ERROR_KEY_DESCRIPTION) : NULL;
+                sceneLog("RuntimeSceneHost listener event: %s\n", error ?: "unknown");
+                return;
+            }
+            xpc_connection_t peer = (xpc_connection_t)incoming;
+            xpc_connection_set_target_queue(peer, dispatch_get_main_queue());
+            __block pid_t pid = 0;
+            xpc_connection_set_event_handler(peer, ^(xpc_object_t message) {
+                @autoreleasepool {
+                    if (!pid && xpc_get_type(message) == XPC_TYPE_DICTIONARY)
+                        pid = peerPID(peer);
+                    handleMessage(host, peer, pid, message);
+                }
+            });
+            xpc_connection_activate(peer);
+        });
+        xpc_connection_activate(listener);
+        sceneLog("RuntimeSceneHost listening on %s\n", serviceName);
+        __attribute__((objc_precise_lifetime)) id domain = nil;
+        if (workspace)
+            domain = startNativeWorkspace();
+        if (shell && !configureDefaultShell(host, [NSString stringWithUTF8String:argv[2]]))
+            return 1;
+        if (initialize)
+            domain = initializeNativeWorkspace(host);
+        if (domain && initialize && argc == 3) {
+            NSString *bundle = [NSString stringWithUTF8String:argv[2]];
+            Class<SceneNamedWorkspace> cls =
+                (Class<SceneNamedWorkspace>)NSClassFromString(@"FBSceneWorkspace");
+            if (bundle.length && [cls respondsToSelector:@selector(workspaceWithIdentifier:)])
+                host.sceneWorkspace = [cls workspaceWithIdentifier:bundle];
+            sceneLog("RuntimeSceneHost native scene workspace requested=%s actual=%s main=%d\n",
+                     argv[2], host.sceneWorkspace.workspaceIdentifier.UTF8String ?: "(none)",
+                     NSThread.isMainThread);
+            if (!host.sceneWorkspace)
+                return 1;
+            host.sceneWorkspace.delegate = host;
+            sceneLog("RuntimeSceneHost native workspace delegate installed main=%d\n", NSThread.isMainThread);
+            if (shell) {
+                id support = [NSClassFromString(@"UISApplicationSupportService") sharedInstance];
+                id context = [NSClassFromString(@"UISApplicationInitializationContext") defaultContext];
+                if (!support || !context)
+                    return 1;
+                Class<SceneProcessManager> managerClass = (Class)NSClassFromString(@"FBProcessManager");
+                [[managerClass sharedInstance] addObserver:host];
+                sceneLog("RuntimeSceneHost UIKit application support on %s\n", shellService);
+                activateForegroundScene(host, host.owner, bundle);
+            }
+            CFRunLoopRun();
+            return 0;
+        }
+        (void)domain;
+        dispatch_main();
+    }
+}

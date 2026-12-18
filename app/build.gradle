@@ -1,0 +1,97 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+plugins {
+    id 'com.android.application' version '8.10.1'
+}
+
+def nativeFiles = layout.buildDirectory.dir('generated/ikernel/jni')
+def guestAssets = layout.buildDirectory.dir('generated/guest/assets')
+def managerFile = guestAssets.map { it.file('RuntimeManager') }
+def displayFile = guestAssets.map { it.file('RuntimeDisplay') }
+def renderFile = guestAssets.map { it.file('RuntimeRender') }
+
+android {
+    namespace 'dev.iosruntime.ikernel'
+    compileSdk 35
+    ndkVersion '30.0.16248370'
+
+    defaultConfig {
+        applicationId 'dev.iosruntime.ikernel'
+        minSdk 33
+        targetSdk 35
+        versionCode 1
+        versionName '1.0'
+        ndk.abiFilters 'arm64-v8a'
+    }
+
+    sourceSets.main {
+        jniLibs.srcDir(nativeFiles)
+        assets.srcDir(guestAssets)
+    }
+
+    packaging {
+        jniLibs.useLegacyPackaging = true
+        jniLibs.keepDebugSymbols.add('**/libikernel.so')
+    }
+}
+
+def kernelDir = layout.buildDirectory.dir('ikernel').get().asFile
+def buildIkernel = tasks.register('buildIkernel', Exec) {
+    def script = rootProject.file('scripts/build-kernel.sh')
+    inputs.file script
+    inputs.dir 'src/main/cpp'
+    inputs.property 'ndk', android.ndkVersion
+    outputs.file new File(kernelDir, 'ikernel')
+    outputs.dir nativeFiles
+    commandLine 'sh', script, android.sdkDirectory, android.ndkVersion, kernelDir
+    doLast {
+        project.copy {
+            from new File(kernelDir, 'ikernel')
+            into nativeFiles.get().dir('arm64-v8a')
+            rename { 'libikernel.so' }
+        }
+    }
+}
+
+def buildManager = tasks.register('buildRuntimeManager', Exec) {
+    workingDir rootProject.projectDir
+    commandLine 'bash', 'guest/runtime-manager/build.sh', managerFile.get().asFile
+    inputs.dir rootProject.file('guest/runtime-manager')
+    outputs.file managerFile
+    doFirst {
+        guestAssets.get().asFile.mkdirs()
+    }
+}
+
+def buildDisplay = tasks.register('buildRuntimeDisplay', Exec) {
+    workingDir rootProject.projectDir
+    commandLine 'bash', 'guest/runtime-display/build.sh', displayFile.get().asFile
+    inputs.dir rootProject.file('guest/runtime-display')
+    outputs.file displayFile
+}
+
+def buildRender = tasks.register('buildRuntimeRender', Exec) {
+    workingDir rootProject.projectDir
+    commandLine 'bash', 'guest/runtime-render/build.sh', renderFile.get().asFile
+    inputs.dir rootProject.file('guest/runtime-render')
+    inputs.file rootProject.file('guest/entitlements/runtime-displayable-context.plist')
+    outputs.file renderFile
+}
+
+def buildTrust = tasks.register('buildRuntimeTrust', Exec) {
+    workingDir rootProject.projectDir
+    commandLine 'bash', 'guest/runtime-trustd/build.sh', guestAssets.get().file('RuntimeTrust').asFile
+    inputs.dir rootProject.file('guest/runtime-trustd')
+    outputs.file guestAssets.get().file('RuntimeTrust')
+}
+
+def buildLocation = tasks.register('buildRuntimeLocation', Exec) {
+    workingDir rootProject.projectDir
+    commandLine 'bash', 'guest/runtime-location/build.sh', guestAssets.get().file('libRuntimeLocation.dylib').asFile
+    inputs.dir rootProject.file('guest/runtime-location')
+    inputs.file rootProject.file('guest/location.m')
+    outputs.file guestAssets.get().file('libRuntimeLocation.dylib')
+}
+
+tasks.named('preBuild') {
+    dependsOn buildIkernel, buildManager, buildDisplay, buildRender, buildTrust, buildLocation
+}

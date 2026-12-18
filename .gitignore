@@ -1,0 +1,12 @@
+.gradle/
+.idea/
+*.iml
+local.properties
+build/
+.cxx/
+.DS_Store
+__pycache__/
+/local/*
+!/local/README.md
+*.ipsw
+*.ipa

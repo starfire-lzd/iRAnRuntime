@@ -1,0 +1,16 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.INTERNET" />
+    <application>
+        <activity android:name=".NativePanelActivity"
+                  android:launchMode="singleTask"
+                  android:exported="true"
+                  android:screenOrientation="portrait"
+                  android:process=":native_panel" />
+        <activity android:name=".LiveSurfaceActivity"
+                  android:exported="true"
+                  android:excludeFromRecents="true"
+                  android:screenOrientation="portrait"
+                  android:process=":surface_probe" />
+    </application>
+</manifest>

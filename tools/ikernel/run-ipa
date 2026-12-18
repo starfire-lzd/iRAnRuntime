@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+set -euo pipefail
+
+usage() {
+    echo "Usage: ANDROID_SERIAL=SERIAL tools/ikernel/run-ipa LOCAL_IPA"
+    echo "Set IKERNEL_DATA_PROFILE to select a separate persistent Data container and scratch directory."
+}
+if [[ ${1:-} == --help ]]; then usage; exit 0; fi
+if [[ $# -ne 1 ]]; then usage >&2; exit 2; fi
+: "${ANDROID_SERIAL:?Set ANDROID_SERIAL to the target device serial}"
+repo=$(cd "$(dirname "$0")/../.." && pwd)
+adb=${ADB:-adb}
+remote=/data/local/tmp/iosruntime-ikernel
+out=${IKERNEL_VALIDATION_DIR:-"$repo/build/ikernel-validation"}
+data_root=$out/m3-root
+scratch=$remote/m3-scratch
+run_name=m3
+if [[ -n ${IKERNEL_DATA_PROFILE:-} ]]; then
+    [[ $IKERNEL_DATA_PROFILE =~ ^[a-zA-Z0-9_-]+$ ]] || { echo "Invalid IKERNEL_DATA_PROFILE" >&2; exit 2; }
+    data_root=$out/m3-data-$IKERNEL_DATA_PROFILE
+    scratch=$scratch-$IKERNEL_DATA_PROFILE
+    run_name=$run_name-$IKERNEL_DATA_PROFILE
+fi
+device() { "$adb" -s "$ANDROID_SERIAL" shell -T "$1"; }
+device "test -x '$remote/ikernel' && test -f '$remote/root/usr/lib/dyld' && test -x '$remote/root/usr/sbin/cfprefsd'" || {
+    echo "Prepare the shell root and system resources with tools/ikernel/deploy-root.sh." >&2
+    exit 1
+}
+mkdir -p "$out/m3-root"
+manager_name=runtime-manager-$run_name
+display_name=runtime-display-$run_name
+render_name=runtime-render-$run_name
+"$repo/guest/runtime-manager/build.sh" "$out/$manager_name"
+"$repo/guest/runtime-display/build.sh" "$out/$display_name"
+"$repo/guest/runtime-render/build.sh" "$out/$render_name"
+python3 "$repo/tools/ikernel/ipa.py" "$out/m3-root" "$1" --data-root "$data_root" >"$out/$run_name-launch.json"
+app=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["app"])' "$out/$run_name-launch.json")
+home=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["env"]["HOME"])' "$out/$run_name-launch.json")
+bundle=$(dirname "$(dirname "$app")")
+for container in "$bundle" "$home"; do
+    if ! device "test -d '$remote/root$container'"; then
+        device "mkdir -p '$remote/root${container%/*}'"
+        parent=$remote/root${container%/*}
+        name=${container##*/}
+        staging=$(device "mktemp -d '$parent/.ipa.XXXXXX'")
+        source_root=$out/m3-root
+        if [[ $container == "$home" ]]; then source_root=$data_root; fi
+        COPYFILE_DISABLE=1 tar -C "$source_root${container%/*}" -cf - "$name" |
+            device "tar -xf - -C '$staging' && mv '$staging/$name' '$parent/$name' && rmdir '$staging'"
+    fi
+done
+manager=/usr/local/bin/$manager_name
+display=/usr/local/bin/$display_name
+render=/usr/local/bin/$render_name
+device "mkdir -p '$remote/root/usr/local/bin' '$scratch'"
+install_guest() {
+    local source=$1 destination=$remote/root$2 staged
+    staged=$(device "mktemp '$destination.XXXXXX'")
+    device "cat >'$staged' && chmod 755 '$staged' && mv -f '$staged' '$destination'" <"$source"
+}
+install_guest "$out/$manager_name" "$manager"
+install_guest "$out/$display_name" "$display"
+install_guest "$out/$render_name" "$render"
+printf -v launch '%q ' "$remote/ikernel" --root "$remote/root" --scratch "$scratch" \
+    --pid 1 --panel-port 0 --log "${IKERNEL_LOG:-missing,trap}" \
+    --only "$manager_name,$display_name,$render_name,cfprefsd,${app##*/}" -e OS_ACTIVITY_DT_MODE=1 \
+    "$manager" --home "$home" --provider com.apple.backboard.display.services "$display" \
+    --provider com.apple.CARenderServer "$render" \
+    --provider-no-args com.apple.cfprefsd.daemon /usr/sbin/cfprefsd --provider-arg daemon \
+    --app-persona mobile --app "$app"
+device "cd '$remote' && exec $launch" 2>&1 | tee "$out/$run_name-k70-guest.log"
