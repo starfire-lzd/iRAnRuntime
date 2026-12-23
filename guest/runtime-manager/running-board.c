@@ -3,14 +3,15 @@
 #include <stdbool.h>
 #include <stdio.h>
 
-// Single foreground app and single scene host. Each can monitor the other.
-// Only the manager's spawn/reap loop mutates these records.
+// At most four managed apps plus the scene host. Only the manager's
+// spawn/reap loop mutates these records.
+#define MAX_APPS 4
 typedef struct {
     RBRecord record;
     mach_port_t observer;
 } Slot;
 
-static Slot app, host;
+static Slot apps[MAX_APPS], host;
 static uint32_t generation;
 
 static void unsubscribe(Slot *slot) {
@@ -49,28 +50,68 @@ static void transition(Slot *slot, int state, int status) {
 
 static pid_t provider;
 
-void rb_set_provider(pid_t pid) {
-    provider = pid;
+static Slot *app_slot_for_pid(pid_t pid) {
+    for (size_t i = 0; i < MAX_APPS; ++i)
+        if (apps[i].record.pid && apps[i].record.pid == pid) return &apps[i];
+    return NULL;
 }
 
+static bool is_known_pid(pid_t pid) {
+    return pid == provider || (host.record.pid && pid == host.record.pid) || app_slot_for_pid(pid);
+}
+
+static Slot *front_app(void) {
+    for (size_t i = 0; i < MAX_APPS; ++i)
+        if (apps[i].record.pid && apps[i].record.state == RB_FOREGROUND) return &apps[i];
+    for (size_t i = 0; i < MAX_APPS; ++i)
+        if (apps[i].record.pid) return &apps[i];
+    return NULL;
+}
+
+void rb_set_provider(pid_t pid) { provider = pid; }
+
 void rb_started(int role, pid_t pid) {
-    Slot *slot = role == RB_APP ? &app : &host;
-    slot->record = (RBRecord){.role = role, .pid = pid, .generation = ++generation};
-    transition(slot, RB_RUNNING, 0);
+    if (role == RB_APP) {
+        Slot *slot = app_slot_for_pid(pid);
+        if (!slot) {
+            for (size_t i = 0; i < MAX_APPS && !slot; ++i)
+                if (!apps[i].record.pid) slot = &apps[i];
+            for (size_t i = 0; i < MAX_APPS && !slot; ++i)
+                if (apps[i].record.state != RB_FOREGROUND) slot = &apps[i];
+            if (!slot) slot = &apps[0];
+        }
+        slot->record = (RBRecord){.role = role, .pid = pid, .generation = ++generation};
+        transition(slot, RB_RUNNING, 0);
+        return;
+    }
+    host.record = (RBRecord){.role = role, .pid = pid, .generation = ++generation};
+    transition(&host, RB_RUNNING, 0);
 }
 
 void rb_exited(pid_t pid, int status) {
     if (pid == provider)
         provider = 0;
-    Slot *slot = pid == app.record.pid ? &app : pid == host.record.pid ? &host : NULL;
-    if (!slot)
+    if (pid == host.record.pid) {
+        for (size_t i = 0; i < MAX_APPS; ++i) {
+            unsubscribe(&apps[i]);
+            if (apps[i].record.pid && apps[i].record.state == RB_FOREGROUND)
+                transition(&apps[i], RB_RUNNING, 0);
+        }
+        transition(&host, RB_EXITED, status);
+        unsubscribe(&host);
+        host.record = (RBRecord){0};
         return;
-    unsubscribe(slot == &host ? &app : &host);
-    if (slot == &host && app.record.state == RB_FOREGROUND)
-        transition(&app, RB_RUNNING, 0);
+    }
+    Slot *slot = app_slot_for_pid(pid);
+    if (!slot) return;
+    bool wasForeground = slot->record.state == RB_FOREGROUND;
     transition(slot, RB_EXITED, status);
     unsubscribe(slot);
     slot->record = (RBRecord){0};
+    if (wasForeground) {
+        Slot *next = front_app();
+        if (next) transition(next, RB_FOREGROUND, 0);
+    }
 }
 
 void rb_handle(mach_msg_header_t *header, pid_t caller) {
@@ -88,16 +129,40 @@ void rb_handle(mach_msg_header_t *header, pid_t caller) {
         return;
     }
     RBRecord key = request->record;
-    Slot *slot = key.role == RB_APP ? &app : key.role == RB_HOST ? &host : NULL;
+    Slot *slot = NULL;
     int error = 0;
-    if (caller <= 0 || (caller != app.record.pid && caller != host.record.pid &&
-                        !(caller == provider && op == RB_QUERY)))
+    if (caller <= 0 || !is_known_pid(caller))
         error = EPERM;
-    else if (!slot || !slot->record.pid)
+    else if (key.role == RB_HOST)
+        slot = host.record.pid ? &host : NULL;
+    else if (key.role == RB_APP) {
+        if (key.pid)
+            slot = app_slot_for_pid(key.pid);
+        else
+            slot = front_app();
+    }
+    if (!error && op == RB_QUERY_ALT) {
+        slot = NULL;
+        if (key.role != RB_APP)
+            error = EINVAL;
+        else {
+            for (size_t i = 0; i < MAX_APPS; ++i)
+                if (apps[i].record.pid && apps[i].record.pid != provider &&
+                    apps[i].record.pid != host.record.pid &&
+                    apps[i].record.state != RB_FOREGROUND) {
+                    slot = &apps[i];
+                    break;
+                }
+            if (!slot)
+                error = ESRCH;
+        }
+    }
+    if (!error && !slot)
         error = ESRCH;
-    else if (op != RB_QUERY && (key.generation != slot->record.generation || key.pid != slot->record.pid))
+    if (!error && op != RB_QUERY && op != RB_QUERY_ALT && op != RB_SUBSCRIBE && op != RB_CANCEL &&
+        (key.generation != slot->record.generation || key.pid != slot->record.pid))
         error = ESTALE;
-    else if (op == RB_SUBSCRIBE || op == RB_CANCEL) {
+    if (!error && (op == RB_SUBSCRIBE || op == RB_CANCEL)) {
         if (caller == slot->record.pid)
             error = EPERM;
         else {
@@ -107,12 +172,24 @@ void rb_handle(mach_msg_header_t *header, pid_t caller) {
                 request->events.name = MACH_PORT_NULL;
             }
         }
-    } else if (op == RB_ACQUIRE || op == RB_RELEASE) {
-        if (caller != host.record.pid || slot != &app)
+    } else if (!error && (op == RB_ACQUIRE || op == RB_RELEASE)) {
+        if (caller != host.record.pid || key.role != RB_APP)
             error = EPERM;
-        else if (app.record.state != (op == RB_ACQUIRE ? RB_FOREGROUND : RB_RUNNING))
-            transition(&app, op == RB_ACQUIRE ? RB_FOREGROUND : RB_RUNNING, 0);
+        else if (key.pid != slot->record.pid || key.generation != slot->record.generation)
+            error = ESTALE;
+        else if (op == RB_ACQUIRE) {
+            for (size_t i = 0; i < MAX_APPS; ++i)
+                if (&apps[i] != slot && apps[i].record.pid && apps[i].record.state == RB_FOREGROUND)
+                    transition(&apps[i], RB_RUNNING, 0);
+            if (slot->record.state != RB_FOREGROUND)
+                transition(slot, RB_FOREGROUND, 0);
+        } else if (slot->record.state == RB_FOREGROUND) {
+            transition(slot, RB_RUNNING, 0);
+        }
     }
+    if (op == RB_QUERY_ALT)
+        fprintf(stderr, "RuntimeBoard alt query caller=%d error=%d pid=%d\n", caller, error,
+                slot ? slot->record.pid : 0);
     mach_port_t port = header->msgh_remote_port;
     header->msgh_remote_port = MACH_PORT_NULL;
     mach_msg_destroy(header);

@@ -1,6 +1,8 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 set -euo pipefail
+# Autoconf uses the host diff exit status to install generated headers.
+export PATH="/usr/bin:/bin:$PATH"
 sdk=$1
 ndk=$2
 sources=$3

@@ -19,7 +19,7 @@ import (
 
 // Bump whenever the pruning rules change so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v31\n"
+const launchdPruneVersion = "p1-2-v32\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -213,7 +213,6 @@ var launchdDisabledLabels = []string{
 	// Continuity / CarPlay / External Accessories / OTA Assets / Telemetry / Indexers.
 	"com.apple.cloudpaird",
 	"com.apple.coreservices.useractivityd",
-	"com.apple.carkitd",
 	"com.apple.deviceaccessd",
 	"com.apple.bluetoothuserd",
 	"com.apple.wifip2pd",
@@ -392,6 +391,9 @@ var launchdReenabledLabels = append([]string{
 	"com.apple.financed",
 	"com.apple.ScreenTimeAgent",
 	"com.apple.dmd",
+	// The minimal CarPlay runtime starts carkitd on demand; old roots may still carry
+	// its disabled.plist entry from earlier pruning.
+	"com.apple.carkitd",
 }, accountServiceLabels...)
 
 // Poster (wallpaper) AppExtensions removed from launchd.plist's AppExtensions table. None:

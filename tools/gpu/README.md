@@ -1,15 +1,18 @@
-# Android GPU bridge
+# Android GPU 图形桥接
 
-The native iOS Metal path uses reims-vgpu's guest bundle, the ikernel GPU protocol,
-and an Android `gpu-host` backed by metal2vulkan. This directory contains iDroid's
-host, protocol headers, SDK compatibility declarations, pinned upstream revisions,
-and patch series. Third-party checkouts and build products stay outside Git.
-The metal2vulkan series includes the AndroidRuntime-local disposable depth/stencil
-attachment fix used by the K70 AMap session (`Runtime-combine-disposable-depth-and-stencil-attach-m.patch`).
+原生 iOS Metal 命令通过 reims-vgpu 客体组件和 ikernel 图形协议送到 Android GPU 宿主，由 metal2vulkan 转交 Vulkan。当前目录维护宿主源码、协议头文件、SDK 声明、上游版本清单与补丁。第三方源码检出目录及构建产物留在本地。
 
-## Build
+## APK 构建
 
-Run from this directory with Android NDK 29, Rust/rustup, and an iOS SDK available:
+从仓库根目录使用 `./gradlew :app:assembleDebug`。Gradle 通过 `buildAmapGpu` 编译 Android 图形组件，`stageGpuBundle` 准备客体图形资源。源码路径优先级和当前固件限制见[依赖说明](../../docs/dependencies.md)。宿主和客体 bundle 应来自同一套打过补丁的 reims-vgpu 源码。
+
+Android 面板通过 `kernel/display_link.h` 中的协议传递 AHardwareBuffer 句柄和同步栅栏。显示中继把它们交给 `libruntime_display.so`，SurfaceControl 直接显示，无需 CPU 读回。面板连接仍传递触控和显示控制，IDNP 模式 2 关闭像素传输。单独抓取像素时使用 `--capture-panel`。
+
+## 独立准备 GPU 输入
+
+以下为 GPU 工具链的独立准备流程。APK 使用项目 Gradle 指定的 NDK。独立工具原有验证环境使用 NDK 29、Rust、rustup 和 iOS SDK。
+
+在 `tools/gpu/` 内运行：
 
 ```sh
 export ANDROID_NDK=/path/to/android-ndk
@@ -18,55 +21,20 @@ scripts/gpu-sources.sh
 scripts/build-gpu.sh lib bundle host driver
 ```
 
-The driver build needs Meson, CMake, flex, bison, glslangValidator and Python's
-mako, packaging and pyyaml. It builds Mesa Turnip and libadrenotools from the
-revisions in `gpu/sources.lock`. `TURNIP=/path/libvulkan_freedreno.so` with
-`TURNIP_NOTICES=/path/notices` can supply a separately built driver.
-On a Mac without a working Metal compiler, `RVG_COMMITTED_METALLIBS=1` selects
-upstream's committed shader products for the host library build.
+驱动构建还需要 Meson、CMake、flex、bison、glslangValidator 和 Python 的 mako、packaging、pyyaml。Mesa Turnip 与 libadrenotools 使用 [sources.lock](gpu/sources.lock) 中的版本。已有驱动可通过 `TURNIP` 和 `TURNIP_NOTICES` 一起指定。Mac 缺少可用的 Metal 编译器时，`RVG_COMMITTED_METALLIBS=1` 选用上游已提交的着色器产物。
 
-Outputs under `build/gpu`:
+| 独立构建产物（相对 build/gpu） | 用途 |
+| --- | --- |
+| `host/bin/gpu-host`、`host/bin/reims-vgpu-compile`、`host/lib/libreims_vgpu.so` | 宿主与编译工具 |
+| `driver/` | Turnip、加载组件及 libadrenotools |
+| `bundle/reims-graphics.bundle` | 固件根目录下的 `/System/Library/Extensions/` 图形组件 |
 
-- `host/bin/gpu-host`, `host/bin/reims-vgpu-compile`, `host/lib/libreims_vgpu.so`
-- `driver/`: Turnip, loader shim and libadrenotools
-- `bundle/reims-graphics.bundle`: guest driver, installed in the prepared root's
-  `/System/Library/Extensions/`
+## 设备诊断
 
-Deploy the host directory and driver directory into a private runtime directory.
-Start the host with `LD_LIBRARY_PATH=RUNTIME/lib RUNTIME/bin/gpu-host --driver
-RUNTIME/driver @androidruntime-amap`, then pass `--gpu @androidruntime-amap
---gpu-only AMapiPhone` to ikernel. Give each simultaneous runtime its own socket,
-root, scratch directory and panel port. Host and guest bundle must come from the
-same patched reims-vgpu source tree.
+APK 自行启动宿主与显示中继。独立测试需分配各自的套接字、根目录、临时目录及面板端口。宿主参数 `--display 'run-as dev.androidruntime.ikernel APK_NATIVE_DIR/libdisplayrelay.so' --mode 1170x2532` 中的 APK_NATIVE_DIR 指已安装 APK 的 arm64 库目录。
 
-The Android viewer uses the display link in `kernel/display_link.h`. Start the
-host with `--display 'run-as dev.androidruntime.ikernel APK_NATIVE_DIR/libdisplayrelay.so'
---mode 1170x2532`, where `APK_NATIVE_DIR` is the installed APK's extracted arm64
-library directory. The Android viewer (`AmapRuntimeService`) starts the
-host with this command; `scripts/run-amap.sh` and `scripts/resume-amap.sh` start
-capture-only hosts without the display link. The relay forwards AHardwareBuffer handles and fences
-to `libruntime_display.so`; SurfaceControl presents the buffers without CPU pixel
-readback. The panel TCP socket remains connected for touch and display controls,
-using IDNP mode 2 to disable pixel delivery. Pixel capture uses `--capture-panel`
-without the display link.
+支持驱动选择的探针可通过 `ANDROIDRUNTIME_GPU_DRIVER=system` 使用系统 Vulkan 驱动，小米 15（Adreno 830）已验证该路径。K70 使用 Turnip。翻转完成时归还上一帧的合成源，IDCP 复制通知还会归还当前源。宿主等待实际确认或断开，不将等待 50 ms 视为完成。在仓库根目录执行 `python3 -m unittest discover -s tests/gpu -p 'test_present.py'` 可验证该行为。
 
-`ANDROIDRUNTIME_GPU_DRIVER=system` makes the live entry points use the system Vulkan
-driver, as tested on Xiaomi 15 / Adreno 830. The default `turnip` retains the K70
-configuration. A flip completion releases the previous compositor source; IDCP's
-copy notice additionally releases the current source. The host waits for one of
-these confirmations, with disconnect handling, rather than treating a 50 ms wait
-as a completed flip. The host-side regression test is
-`python3 -m unittest discover -s tests/gpu -p 'test_present.py'`.
+## 来源
 
-## Existing K70 package
-
-The working shell deployment is `/data/local/tmp/iosruntime-ikernel/render/gpu`
-(`bin`, `lib`, `driver`). The live host uses `@iosruntime-amap-map`; its guest root
-is `/data/local/tmp/iosruntime-backboard.92bPgp/root`. These are local deployment
-artifacts, not repository inputs. An isolated deployment can copy that complete
-GPU directory and the guest bundle from the prepared root; it must start on a
-new socket. Firmware and downloaded driver binaries are not stored here.
-
-Sources originate in iDroid's `gpu/`, `scripts/build-gpu.sh`,
-`scripts/gpu-sources.sh`, `scripts/source-terms.py`, `kernel/gpu_link.h` and
-`kernel/display_link.h`. Source license notices are retained.
+代码来自 iDroid 的 GPU 目录、构建与源码准备脚本、许可工具及 GPU 和显示协议头文件，原有许可证声明保留。metal2vulkan 补丁包含 K70 高德路径使用的临时深度与模板附件合并修复。详细协议、性能分析与补丁背景见[硬件渲染说明](gpu/README.md)。

@@ -33,6 +33,8 @@
 namespace idroid { extern char g_exe_path[1024]; }
 namespace idroid::trap {
 Sys resolve4(const uint64_t* a);
+Sys mdns(const uint64_t* a);
+Sys p2p(const uint64_t* a);
 Sys dns4(const uint64_t* a);
 Sys net_mib(const int* name, unsigned n, uint64_t oldp, uint64_t oldlenp);
 namespace {
@@ -339,9 +341,13 @@ constexpr int kIfCountOid[] = {4, 18, 0, 1, 1};  // Darwin net/if_mib.h
 constexpr int kLocationWaitOid = 0x1ff9;  // net.idroid.location.wait (futex wait, bypassing g_dyn)
 constexpr int kLocationOid = 0x1ffd;      // net.idroid.location (bypassing g_dyn)
 constexpr int kResolve4Oid = 0x1fff;  // net.idroid.resolve4 (bypassing g_dyn)
+constexpr int kMdnsOid = 0x1ff7;  // net.idroid.mdns (bypassing g_dyn)
+constexpr int kP2pOid = 0x1ff3;   // net.idroid.p2p (bypassing g_dyn)
 constexpr int kProcCpuType = 0x1ffe;  // sysctl.proc_cputype, optionally followed by a guest PID
 constexpr char kProcCpuTypeName[] = "sysctl.proc_cputype";
 constexpr char kResolve4Name[] = "net.idroid.resolve4";
+constexpr char kMdnsName[] = "net.idroid.mdns";
+constexpr char kP2pName[] = "net.idroid.p2p";
 
 Sys read_proc_cputype(int32_t target, uint64_t oldp, uint64_t oldlenp, uint64_t newp) {
   if (newp) return Sys::fail(d::EPERM_);
@@ -641,6 +647,18 @@ Sys sysctl(Ctx& c, const uint64_t* a) {
       int oid = kResolve4Oid;
       return reply_oid(&oid, sizeof oid);
     }
+    if (nl == sizeof(kMdnsName) - 1 && !memcmp(nm, kMdnsName, nl)) {
+      int oid = kMdnsOid;
+      return reply_oid(&oid, sizeof oid);
+    }
+    if (nl == sizeof(kP2pName) - 1 && !memcmp(nm, kP2pName, nl)) {
+      int oid = kP2pOid;
+      return reply_oid(&oid, sizeof oid);
+    }
+    if (nl == sizeof(kDns4Name) - 1 && !memcmp(nm, kDns4Name, nl)) {
+      int oid = kDns4Oid;
+      return reply_oid(&oid, sizeof oid);
+    }
     if (nl == sizeof(kDns4Name) - 1 && !memcmp(nm, kDns4Name, nl)) {
       int oid = kDns4Oid;
       return reply_oid(&oid, sizeof oid);
@@ -684,6 +702,8 @@ Sys sysctl(Ctx& c, const uint64_t* a) {
   if (n >= 3 && name[0] == 0 && (name[1] == 1 || name[1] == 4))
     return oid_meta(name[1], name + 2, n - 2, a[2], a[3]);
   if (n == 1 && name[0] == kResolve4Oid) return resolve4(a);
+  if (n == 1 && name[0] == kMdnsOid) return mdns(a);
+  if (n == 1 && name[0] == kP2pOid) return p2p(a);
   if (n == 1 && name[0] == kDns4Oid) return dns4(a);
   if ((n == 1 || n == 2) && name[0] == kProcCpuType)
     return read_proc_cputype(n == 2 ? name[1] : proc::self_pid(), a[2], a[3], a[4]);
@@ -725,36 +745,40 @@ Sys sysctl(Ctx& c, const uint64_t* a) {
 Sys sysctlbyname(Ctx& c, const uint64_t* a) {
   if (!g_boottime.sec) g_boottime.sec = time(nullptr) - 60;
   const char* nm = reinterpret_cast<const char*>(a[0]);
-  if (a[1] == sizeof(kIfCountName) - 1 && !memcmp(nm, kIfCountName, a[1]))
+  size_t nl = a[1];
+  while (nl && nm[nl - 1] == 0) --nl;
+  if (nl == sizeof(kIfCountName) - 1 && !memcmp(nm, kIfCountName, nl))
     return net_mib(kIfCountOid, 5, a[2], a[3]);
-  if (a[1] == sizeof(kResolve4Name) - 1 && !memcmp(nm, kResolve4Name, a[1])) return resolve4(a);
-  if (a[1] == sizeof(kDns4Name) - 1 && !memcmp(nm, kDns4Name, a[1])) return dns4(a);
-  if (a[1] == sizeof(kProcCpuTypeName) - 1 && !memcmp(nm, kProcCpuTypeName, a[1]))
+  if (nl == sizeof(kResolve4Name) - 1 && !memcmp(nm, kResolve4Name, nl)) return resolve4(a);
+  if (nl == sizeof(kMdnsName) - 1 && !memcmp(nm, kMdnsName, nl)) return mdns(a);
+  if (nl == sizeof(kP2pName) - 1 && !memcmp(nm, kP2pName, nl)) return p2p(a);
+  if (nl == sizeof(kDns4Name) - 1 && !memcmp(nm, kDns4Name, nl)) return dns4(a);
+  if (nl == sizeof(kProcCpuTypeName) - 1 && !memcmp(nm, kProcCpuTypeName, nl))
     return read_proc_cputype(proc::self_pid(), a[2], a[3], a[4]);
-  if (a[1] == sizeof(kMotionName) - 1 && !memcmp(nm, kMotionName, a[1])) return motion_value(a);
-  if (a[1] == sizeof(kLocationName) - 1 && !memcmp(nm, kLocationName, a[1]))
+  if (nl == sizeof(kMotionName) - 1 && !memcmp(nm, kMotionName, nl)) return motion_value(a);
+  if (nl == sizeof(kLocationName) - 1 && !memcmp(nm, kLocationName, nl))
     return location_value(a, false, c.th);
-  if (a[1] == sizeof(kLocationWaitName) - 1 && !memcmp(nm, kLocationWaitName, a[1]))
+  if (nl == sizeof(kLocationWaitName) - 1 && !memcmp(nm, kLocationWaitName, nl))
     return location_value(a, true, c.th);
-  const Entry* e = by_name(nm, a[1]);
+  const Entry* e = by_name(nm, nl);
   if (!e) {
-    Dyn* dv = dyn_find(nm, a[1]);
-    if (a[4] && a[1] < sizeof g_dyn[0].name) {  // a write: remember it
+    Dyn* dv = dyn_find(nm, nl);
+    if (a[4] && nl < sizeof g_dyn[0].name) {  // a write: remember it
       if (!dv && g_ndyn < 64) {
         dv = &g_dyn[g_ndyn++];
-        memcpy(dv->name, nm, a[1]);
-        dv->name[a[1]] = 0;
+        memcpy(dv->name, nm, nl);
+        dv->name[nl] = 0;
       }
       if (dv) {
         dv->len = static_cast<uint32_t>(a[5] < sizeof dv->val ? a[5] : sizeof dv->val);
         memcpy(dv->val, reinterpret_cast<void*>(a[4]), dv->len);
         dv->set = true;
       }
-      ILOG(kMissing, "sysctlbyname %.*s set (kept)", static_cast<int>(a[1]), nm);
+      ILOG(kMissing, "sysctlbyname %.*s set (kept)", static_cast<int>(nl), nm);
       return Sys::ok();
     }
     if (dv && dv->set) return dyn_read(*dv, a[2], a[3]);
-    ILOG(kMissing, "sysctlbyname %.*s", static_cast<int>(a[1]), nm);
+    ILOG(kMissing, "sysctlbyname %.*s", static_cast<int>(nl), nm);
     return Sys::fail(d::ENOENT_);
   }
   if (a[4]) return Sys::ok();

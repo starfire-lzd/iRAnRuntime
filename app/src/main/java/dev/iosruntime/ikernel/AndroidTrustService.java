@@ -21,12 +21,17 @@ import java.util.concurrent.Executors;
 /** Android certificate verification for the guest's native trustd XPC receiver. */
 public final class AndroidTrustService extends Service {
     private final ExecutorService requests = Executors.newCachedThreadPool();
+    private final IBinder binder = new android.os.Binder();
     private volatile ServerSocket listener;
+    private boolean destroyed;
     @Override public void onCreate() {
         super.onCreate();
         new Thread(() -> {
             try (ServerSocket server = new ServerSocket(37978, 16, InetAddress.getByName("127.0.0.1"))) {
-                listener = server;
+                synchronized (this) {
+                    if (destroyed) return;
+                    listener = server;
+                }
                 Log.i("AndroidTrust", "Listening on 127.0.0.1:37978");
                 while (!server.isClosed()) {
                     Socket peer = server.accept();
@@ -63,8 +68,9 @@ public final class AndroidTrustService extends Service {
         } catch (Exception error) { Log.i("AndroidTrust", "Request rejected: " + error); }
     }
     @Override public int onStartCommand(Intent intent, int flags, int id) { return START_NOT_STICKY; }
-    @Override public IBinder onBind(Intent intent) { return null; }
-    @Override public void onDestroy() {
+    @Override public IBinder onBind(Intent intent) { return binder; }
+    @Override public synchronized void onDestroy() {
+        destroyed = true;
         ServerSocket server = listener;
         if (server != null) try { server.close(); } catch (IOException ignored) { }
         requests.shutdownNow();

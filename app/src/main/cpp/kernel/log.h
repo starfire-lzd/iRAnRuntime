@@ -16,6 +16,7 @@ enum class Log : uint32_t {
   kPath = 1u << 4,     // guest path resolution
   kEnter = 1u << 5,    // every trap at entry (to see calls that block)
   kCaller = 1u << 6,   // with trap: the guest return address of each call
+  kWifi = 1u << 8,     // host Wi-Fi bridge reports, discovery table and per-socket routing
   kFrames = 1u << 7,   // the display: swaps a second and how long each waited for its picture;
                        // a moving finger's samples a second and how they were spaced
 };

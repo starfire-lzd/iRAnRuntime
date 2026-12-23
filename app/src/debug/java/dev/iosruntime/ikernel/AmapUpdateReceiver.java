@@ -10,7 +10,9 @@ public final class AmapUpdateReceiver extends BroadcastReceiver {
     @Override public void onReceive(Context context, Intent intent) {
         if (Intent.ACTION_MY_PACKAGE_REPLACED.equals(intent.getAction())
                 && context.getSharedPreferences("amap-runtime", Context.MODE_PRIVATE).getBoolean("running", false)) {
-            context.startForegroundService(new Intent(context, AmapRuntimeService.class));
+            context.startForegroundService(new Intent(context, AmapRuntimeService.class)
+                    .putExtra("carplay_viewer", context.getSharedPreferences("amap-runtime", Context.MODE_PRIVATE)
+                            .getBoolean("wireless", false)));
         }
     }
 }

@@ -10,36 +10,68 @@
 
 static pthread_mutex_t connectionLock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t ready = PTHREAD_COND_INITIALIZER;
-static int connection = -1, auth = 1, services, precise, hasCompass;
-static BOOL connected, wantsLocation, wantsCompass, wantsPermission, haveFix;
-static double latest[11];
+static int connection = -1, auth = 1, services, precise, hasCompass, hasMotion, hasAltimeter;
+static BOOL connected, wantsLocation, wantsCompass, wantsMotion, wantsAltimeter, wantsPermission, haveFix;
+static double latest[13];
 static void commandLocked(int action) {
     char command[40]; int length = snprintf(command, sizeof command, "{\"action\":%d}\n", action);
     if (connection >= 0) write(connection, command, length);
 }
+void iosruntime_motion_event(int kind, const double *values);
 static void consume(NSDictionary *event) {
     int kind = [event[@"kind"] intValue];
-    double fix[11] = {0};
-    pthread_mutex_lock(&connectionLock);
     if (kind == 1) {
+        pthread_mutex_lock(&connectionLock);
         auth = [event[@"authorization"] intValue]; services = [event[@"enabled"] boolValue];
         precise = [event[@"precise"] boolValue]; hasCompass = [event[@"compass"] boolValue];
+        hasMotion = [event[@"motion"] boolValue]; hasAltimeter = [event[@"altimeter"] boolValue];
         if (auth != 4) haveFix = NO;
         connected = YES; pthread_cond_broadcast(&ready);
-    } else {
-        NSArray *values = event[@"fix"];
-        if (![values isKindOfClass:NSArray.class] || values.count != 11) {
-            pthread_mutex_unlock(&connectionLock); return;
-        }
-        for (unsigned i=0;i<11;++i) fix[i] = [values[i] doubleValue];
-        if (kind == 2) { memcpy(latest, fix, sizeof latest); haveFix = YES; }
+        pthread_mutex_unlock(&connectionLock);
+        dispatch_async(dispatch_get_main_queue(), ^{ iosruntime_location_event(1, NULL); });
+        return;
     }
-    pthread_mutex_unlock(&connectionLock);
-    NSData *payload = [NSData dataWithBytes:fix length:sizeof fix];
-    dispatch_async(dispatch_get_main_queue(), ^{
-        iosruntime_location_event(kind, payload.bytes);
-    });
-    if (kind == 2) fprintf(stderr, "RuntimeLocation received fix accuracy=%.1f time=%.0f\n", fix[3], fix[9]);
+    const char *arrayKey = (kind == 2 || kind == 4) ? "fix" : kind == 5 ? "motion" : kind == 6 ? "altimeter" : kind == 7 ? "light" : NULL;
+    if (!arrayKey) return;
+    NSArray *values = event[@(arrayKey)];
+    if (![values isKindOfClass:NSArray.class]) return;
+    if (kind == 2 || kind == 4) {
+        double fix[13] = {0};
+        unsigned expected = kind == 2 ? 11 : 7;
+        if (values.count < expected || values.count > 13) return;
+        unsigned count = (unsigned)MIN(values.count, (NSUInteger)13);
+        for (unsigned i=0;i<count;++i) fix[i] = [values[i] doubleValue];
+        NSDictionary *meta = [event[@"meta"] isKindOfClass:NSDictionary.class] ? event[@"meta"] : nil;
+        if (kind == 2) {
+            if (meta) {
+                if (count < 12) fix[11] = [meta[@"accessory"] boolValue] ? 1 : 0;
+                if (count < 13) fix[12] = [meta[@"source"] intValue];
+            }
+            pthread_mutex_lock(&connectionLock);
+            memcpy(latest, fix, sizeof latest); haveFix = YES;
+            pthread_mutex_unlock(&connectionLock);
+            fprintf(stderr, "RuntimeLocation received fix accuracy=%.1f time=%.0f simulated=%d accessory=%d source=%.0f",
+                    fix[3], fix[9], fix[10] != 0, fix[11] != 0, fix[12]);
+            if (meta)
+                fprintf(stderr, " provider=%s sats=%d/%d cn0=%.1f/%.1f mask=%d satInfo=%lu raw=%lu clock=%d",
+                        [meta[@"provider"] UTF8String] ?: "-", [meta[@"gnssUsed"] intValue],
+                        [meta[@"gnssVisible"] intValue], [meta[@"gnssMaxCn0"] doubleValue],
+                        [meta[@"gnssMeanCn0"] doubleValue], [meta[@"gnssMask"] intValue],
+                        (unsigned long)[meta[@"gnssSatellites"] count],
+                        (unsigned long)[meta[@"gnssMeasurements"] count],
+                        meta[@"gnssClock"] != nil);
+            fprintf(stderr, "\n");
+        }
+        NSData *payload = [NSData dataWithBytes:fix length:sizeof fix];
+        NSDictionary *metaCopy = meta ? [meta copy] : nil;
+        dispatch_async(dispatch_get_main_queue(), ^{ iosruntime_location_event_meta(2, payload.bytes, metaCopy); });
+        return;
+    }
+    unsigned count = (unsigned)MIN(values.count, (NSUInteger)32);
+    double extra[32] = {0};
+    for (unsigned i=0;i<count;++i) extra[i] = [values[i] doubleValue];
+    NSData *payload = [NSData dataWithBytes:extra length:count * sizeof(double)];
+    dispatch_async(dispatch_get_main_queue(), ^{ iosruntime_motion_event(kind, payload.bytes); });
 }
 static void *receive(void *unused) {
     (void)unused;
@@ -58,8 +90,10 @@ static void *receive(void *unused) {
             if (wantsPermission) commandLocked(Request);
             if (wantsLocation) commandLocked(Start);
             if (wantsCompass) commandLocked(CompassOn);
+            if (wantsMotion) commandLocked(MotionOn);
+            if (wantsAltimeter) commandLocked(AltimeterOn);
             pthread_mutex_unlock(&connectionLock);
-            char line[4096];
+            char line[65536];
             while (fgets(line, sizeof line, input)) {
                 @autoreleasepool {
                     NSData *data = [NSData dataWithBytes:line length:strlen(line)];
@@ -98,10 +132,20 @@ static int request(int action) {
         default:
             if (action == Start || action == Stop) wantsLocation = action == Start;
             if (action == CompassOn || action == CompassOff) wantsCompass = action == CompassOn;
+            if (action == MotionOn || action == MotionOff) wantsMotion = action == MotionOn;
+            if (action == AltimeterOn || action == AltimeterOff) wantsAltimeter = action == AltimeterOn;
             if (action == Request) wantsPermission = YES;
             commandLocked(action); break;
     }
     pthread_mutex_unlock(&connectionLock); return result;
+}
+int iosruntime_motion_available(int kind) {
+    ensureConnection(); pthread_mutex_lock(&connectionLock);
+    int result = kind == 5 ? hasMotion : kind == 6 ? hasAltimeter : 0;
+    pthread_mutex_unlock(&connectionLock); return result;
+}
+int iosruntime_motion_request(int action) {
+    return request(action);
 }
 static bool cached(double *value) {
     ensureConnection(); pthread_mutex_lock(&connectionLock);

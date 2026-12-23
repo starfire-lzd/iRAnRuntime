@@ -2,6 +2,7 @@
 
 #include "identity.h"
 #include "iokit.h"
+#include "hid_touch.h"
 
 #include <sys/mman.h>
 #include <sys/random.h>
@@ -508,7 +509,8 @@ struct Node {
   int keyboard = -1;  // slot on the panel link, or not a keyboard
   int mouse = -1;
   int gamepad = -1;
-  bool hotplug() const { return keyboard >= 0 || mouse >= 0 || gamepad >= 0; }
+  bool external_touch = false;
+  bool hotplug() const { return external_touch || keyboard >= 0 || mouse >= 0 || gamepad >= 0; }
   std::vector<int> children;
   std::string socket;  // a package's service (iokit_package.h): where its daemon listens
 };
@@ -550,7 +552,10 @@ struct PadSettings {
 };
 GamepadSlot g_gamepads[hostlink::kGamepads];
 
+InputSlot g_external_touch;
+
 InputSlot& input_slot(const Node& n) {
+  if (n.external_touch) return g_external_touch;
   if (n.keyboard >= 0) return g_keyboards[n.keyboard];
   if (n.gamepad >= 0) return g_gamepads[n.gamepad];
   return g_mice[n.mouse];
@@ -564,12 +569,17 @@ struct InputRegistry {
   uint32_t keyboard_generation[hostlink::kKeyboards]{}, mouse_generation[hostlink::kMice]{};
   PadSettings settings[hostlink::kGamepads];
 
+  hostlink::DeviceInfo touchscreen{};
+  uint32_t touch_generation = 0;
+
   uint32_t& generation(const Node& n) {
+    if (n.external_touch) return touch_generation;
     if (n.gamepad >= 0) return pad_generation[n.gamepad];
     return n.mouse >= 0 ? mouse_generation[n.mouse] : keyboard_generation[n.keyboard];
   }
 
   hostlink::DeviceInfo& device(const Node& n) {
+    if (n.external_touch) return touchscreen;
     if (n.gamepad >= 0) return gamepads[n.gamepad];
     return n.mouse >= 0 ? mice[n.mouse] : keyboards[n.keyboard];
   }
@@ -844,6 +854,7 @@ void add_network_stack() {
     g_nodes[resources].children.push_back(static_cast<int>(g_nodes.size()));
     g_nodes.push_back(std::move(n));
   }
+  logf("ikernel: IOKit net stack platform=%d have_iface=%d wifi_enabled=%d", platform, have_iface ? 1 : 0, wifi::enabled() ? 1 : 0);
   if (!have_iface && platform >= 0) {
     if (wifi::enabled()) {
       // Expose a Wi-Fi device-tree node (IODeviceTree:/wlan) and an IO80211Controller /
@@ -1356,6 +1367,20 @@ void load() {
   add_devices(kUsageKeyboard, g_keyboards, &Node::keyboard);
   add_devices(2, g_mice, &Node::mouse);
   add_devices(kUsageGamepad, g_gamepads, &Node::gamepad);
+  // Reserve a distinct event service so connecting a display never takes over the built-in panel.
+  int panel = hid_node_of(13, 4);
+  if (panel >= 0) {
+    Node touch = g_nodes[panel];
+    touch.external_touch = true;
+    touch.children.clear();
+    touch.name = "ExternalDigitizer";
+    uint64_t last = 0;
+    for (const auto& node : g_nodes) last = std::max(last, node.id);
+    touch.id = last + 1;
+    g_external_touch.node = static_cast<int>(g_nodes.size());
+    g_nodes[touch.parent].children.push_back(g_external_touch.node);
+    g_nodes.push_back(std::move(touch));
+  }
   add_network_stack();
   add_smc();
   add_haptics();
@@ -1508,6 +1533,17 @@ void input_properties(const Node& node, Value& props, const uint32_t* generation
     else if (key == "Product" && *info.name) v.s = info.name;
     else if (key == "Manufacturer" && node.gamepad < 0) v.s = "";
     else if (key == "Transport") v.s = info.flags & 4 ? "Bluetooth" : info.flags & 8 ? "USB" : "Virtual";
+  }
+  if (node.external_touch) {
+    Value uuid;
+    uuid.t = Value::kString;
+    uuid.s = info.uuid;
+    set_prop(props, "displayUUID", std::move(uuid));
+    Value builtin;
+    builtin.t = Value::kBool;
+    builtin.b = false;
+    set_prop(props, "Built-In", builtin);
+    return;
   }
   if (*info.uuid) {
     Value serial;
@@ -1847,6 +1883,8 @@ struct Connection {
   uint32_t type;
   uint32_t generation = 0;
   bool home_button = false;
+  hid::TouchReport touch{};
+  bool touch_registered = false;
   uint64_t report_queue = 0;
   uint32_t* fast_path = nullptr;  // a FastPath client's mapping: u32 size, then the latest event
   int package_fd = -1;  // to the daemon of a package's service (iokit_package.h); -1: none, or lost
@@ -2962,7 +3000,7 @@ struct HidService {
 std::mutex g_hid_lock;
 std::vector<HidService> g_hid;   // the services with a client
 bool g_ringer_on = true;         // the switch's position: at ring until the host says otherwise
-struct { bool down, from_edge; int source; float x, y; } g_fingers[5];
+struct { bool down, from_edge; int source; float x, y; } g_fingers[5], g_external_fingers[5];
 struct { bool in_range, touching; int source; float x, y; } g_stylus;
 struct {
   bool down[2];
@@ -2994,7 +3032,7 @@ HidService* hid_service(int node) {
 
 HidService* hid_service_for(uint32_t page, uint32_t usage) {
   for (auto& h : g_hid)
-    if (h.usage_page == page && h.usage == usage && g_nodes[h.node].keyboard < 0) return &h;
+    if (h.usage_page == page && h.usage == usage && g_nodes[h.node].keyboard < 0 && !g_nodes[h.node].external_touch) return &h;
   return nullptr;
 }
 
@@ -3104,7 +3142,8 @@ constexpr uint32_t kHidOptAbsolute = 1;
 // finger event per contact.
 void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, float y, uint64_t time_ns) {
   if (finger >= 5 || phase > 3) return;
-  auto& f = g_fingers[finger];
+  auto* fingers = g_nodes[d.node].external_touch ? g_external_fingers : g_fingers;
+  auto& f = fingers[finger];
   if ((phase == 0) == f.down) return;  // a second down, or a move or up with no contact
   f.x = x < 0 ? 0 : x > 1 ? 1 : x;
   f.y = y < 0 ? 0 : y > 1 ? 1 : y;
@@ -3149,7 +3188,7 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
   double sum_x = 0, sum_y = 0;
   uint32_t n = 1;
   for (uint32_t k = 0; k < 5; ++k) {
-    auto& g = g_fingers[k];
+    auto& g = fingers[k];
     bool changed = k == finger;
     if (!g.down && !changed) continue;
     if (g.down) {
@@ -3935,7 +3974,7 @@ void open_input(HidService& d) {
   } else if (n.gamepad >= 0) {
     auto& p = g_gamepads[n.gamepad];
     gamepad_report(p, p.buttons, p.axes, 0, true);
-  } else {
+  } else if (n.keyboard >= 0) {
     enqueue_key(d, kUsagePageKeyboard, kUsageKeyboardPower, true);
     for (uint32_t key : g_keyboards[n.keyboard].held) enqueue_key(d, key >> 16, key & 0xffff, true);
   }
@@ -3981,7 +4020,7 @@ void hotplug_device(InputSlot& m, int source, const hostlink::DeviceInfo* next, 
           if (!settings.motion) hostlink::gamepad_motion(node.gamepad, false);
         }
       }
-    } else {
+    } else if (node.mouse >= 0) {
       auto& mouse = g_mice[node.mouse];
       if (mouse.buttons) mouse_report(mouse, 0, 0, 0, 0, 0, 0);
       mouse.buttons = 0;
@@ -4014,8 +4053,8 @@ void hotplug_device(InputSlot& m, int source, const hostlink::DeviceInfo* next, 
   if (present && !same) service_changed(m.node, true);
   if (!same || owner_changed)
     ILOG(kMissing, "%s %d %s (VID %04x PID %04x)",
-         node.keyboard >= 0 ? "keyboard" : node.gamepad >= 0 ? "gamepad" : "mouse",
-         node.keyboard >= 0 ? node.keyboard : node.gamepad >= 0 ? node.gamepad : node.mouse,
+         node.keyboard >= 0 ? "keyboard" : node.gamepad >= 0 ? "gamepad" : node.external_touch ? "digitizer" : "mouse",
+         node.keyboard >= 0 ? node.keyboard : node.gamepad >= 0 ? node.gamepad : node.external_touch ? 0 : node.mouse,
          !present ? "detached" : same ? "synced" : "attached",
          present ? next->vendor : 0, present ? next->product : 0);
 }
@@ -4085,13 +4124,19 @@ void pointer_from_host(HidService& d, double dx, double dy, uint64_t time_ns, bo
 
 // User devices and the event system live in different guest processes. Deliver reports
 // in order to the process that owns the consumer service's IODataQueue and Mach port.
-struct ButtonReport { uint64_t timestamp; bool down; };
+struct UserReport {
+  uint64_t timestamp = 0;
+  bool down = false;
+  enum Kind { Button, Attach, Detach, Touch } kind = Button;
+  hostlink::DeviceInfo device{};
+  struct Contact { float x, y; bool down; } contacts[5]{};
+};
 struct ButtonReports {
   shm::Lock lock;
   std::atomic<uint32_t> changed;
   std::atomic<uint32_t> orientation;  // latest UIDeviceOrientation (1..6, 0=unset -> 1)
   uint32_t head, count;
-  ButtonReport pending[32];
+  UserReport pending[32];
 };
 ButtonReports* g_buttons;
 pid_t g_button_reader;
@@ -4406,7 +4451,7 @@ void input_from_host(const hostlink::Input& in) {
   }
 }
 
-int32_t submit_button(ButtonReport report) {
+int32_t submit_user_report(UserReport report) {
   shm::Hold hold(g_buttons->lock);
   const size_t capacity = std::size(g_buttons->pending);
   if (g_buttons->count == capacity) return kIOReturnNoSpace;
@@ -4416,9 +4461,9 @@ int32_t submit_button(ButtonReport report) {
   return 0;
 }
 
-void* deliver_buttons(void*) {
+void* deliver_user_reports(void*) {
   for (;;) {
-    ButtonReport report;
+    UserReport report;
     const uint32_t seen = g_buttons->changed.load();
     bool have;
     {
@@ -4435,12 +4480,29 @@ void* deliver_buttons(void*) {
       continue;
     }
     std::lock_guard<std::mutex> hold(g_hid_lock);
-    if (auto* d = hid_service_for(kUsagePageConsumer, kUsageConsumerControl))
-      enqueue_key(*d, kUsagePageConsumer, 0x40, report.down, report.timestamp);
+    if (report.kind == UserReport::Button) {
+      if (auto* d = hid_service_for(kUsagePageConsumer, kUsageConsumerControl))
+        enqueue_key(*d, kUsagePageConsumer, 0x40, report.down, report.timestamp);
+    } else if (report.kind == UserReport::Attach) {
+      hotplug_device(g_external_touch, 0, &report.device);
+    } else if (report.kind == UserReport::Detach) {
+      hotplug_device(g_external_touch, 0, nullptr);
+      for (auto& f : g_external_fingers) f = {};
+    } else if (g_external_touch.node >= 0) {
+      auto& d = *hid_service(g_external_touch.node);
+      for (unsigned i = 0; i < 5; ++i) {
+        const auto& c = report.contacts[i];
+        const auto& f = g_external_fingers[i];
+        if (!c.down && !f.down) continue;
+        unsigned phase = c.down ? (f.down ? 1 : 0) : 2;
+        ILOG(kFrames, "HID external contact=%u phase=%u x=%.3f y=%.3f queue=%d", i, phase, c.x, c.y, !!d.queue);
+        touch_from_host(d, i, phase, c.down ? c.x : f.x, c.down ? c.y : f.y, 0);
+      }
+    }
   }
 }
 
-int32_t button_method(Connection& cn, uint32_t selector, const std::vector<uint64_t>& scalars,
+int32_t user_device_method(Connection& cn, uint32_t selector, const std::vector<uint64_t>& scalars,
                       const std::string& input) {
   switch (selector) {
     case 0: {  // Create: consumer control, one Menu bit followed by seven padding bits.
@@ -4451,17 +4513,51 @@ int32_t button_method(Connection& cn, uint32_t selector, const std::vector<uint6
       Value props;
       if (!parse_matching(input, &props)) return kIOReturnBadArgument;
       const Value* d = props.get("ReportDescriptor");
+      if (d && d->t == Value::kData && cn.touch.parse(d->s)) {
+        if (g_external_touch.node < 0) return kIOReturnNoDevice;
+        UserReport report{};
+        report.kind = UserReport::Attach;
+        auto& info = report.device;
+        info.flags = 1;
+        if (auto* v = props.get("VendorID")) info.vendor = v->num;
+        if (auto* v = props.get("ProductID")) info.product = v->num;
+        if (auto* v = props.get("Product")) snprintf(info.name, sizeof info.name, "%s", v->s.c_str());
+        if (auto* v = props.get("displayUUID")) snprintf(info.uuid, sizeof info.uuid, "%s", v->s.c_str());
+        logf("HID external digitizer contacts=%u bytes=%u display=%s", cn.touch.count, cn.touch.bytes, info.uuid);
+        int32_t result = submit_user_report(report);
+        cn.touch_registered = result == 0;
+        return result;
+      }
       if (!d || d->t != Value::kData || d->s.size() != sizeof descriptor ||
           memcmp(d->s.data(), descriptor, sizeof descriptor)) return kIOReturnUnsupported;
       cn.home_button = true;
       return 0;
     }
-    case 1: cn.home_button = false; return 0;  // Terminate
+    case 1:
+      cn.home_button = false;
+      if (cn.touch_registered) {
+        cn.touch_registered = false;
+        return submit_user_report({0, false, UserReport::Detach});
+      }
+      return 0;
     case 2:  // HandleReport
+      if (cn.touch_registered) {
+        auto* data = reinterpret_cast<const unsigned char*>(input.data());
+        if (input.size() != cn.touch.bytes || (cn.touch.report_id && data[0] != cn.touch.report_id))
+          return kIOReturnBadArgument;
+        UserReport report{};
+        report.kind = UserReport::Touch;
+        for (unsigned i = 0; i < cn.touch.count; ++i) {
+          const auto& f = cn.touch.fingers[i];
+          report.contacts[i] = {float(f.x.read(data)) / f.x.maximum,
+                                float(f.y.read(data)) / f.y.maximum, f.touch.read(data) != 0};
+        }
+        return submit_user_report(report);
+      }
       if (!cn.home_button) return kIOReturnNoDevice;
       if (input.size() != 1 || scalars.size() != 1) return kIOReturnBadArgument;
-      return submit_button({scalars[0], (input[0] & 1) != 0});
-    case 4: return cn.home_button ? 0 : kIOReturnNoDevice;  // RegisterService
+      return submit_user_report({scalars[0], (input[0] & 1) != 0});
+    case 4: return cn.home_button || cn.touch_registered ? 0 : kIOReturnNoDevice;  // RegisterService
     default: return kIOReturnUnsupported;
   }
 }
@@ -4682,9 +4778,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       ILOG(kMissing, "IOKit notification %s %s -> %zu", type.c_str(), describe(m).c_str(), found.size());
       size_t index = g_iters.add(std::move(found));
       const Value* provider = m.get("IOProviderClass");
-      int hid = g_keyboards[0].node >= 0 ? g_keyboards[0].node :
-                g_mice[0].node >= 0 ? g_mice[0].node : g_gamepads[0].node;
-      if (hid >= 0 && (!provider || conforms(g_nodes[hid], provider->s)) &&
+      const bool watches_input = std::any_of(g_nodes.begin(), g_nodes.end(), [&](const Node& n) {
+        return n.hotplug() && (!provider || conforms(n, provider->s));
+      });
+      if (watches_input &&
           rq.nports == 1 && rd.references(header.refs, rq.id == 2884 || rq.id == 2868)) {
         out.reply_notifier = ipc::io_matching_create(rq.ports[0], index);
         if (out.reply_notifier) {
@@ -5060,7 +5157,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       if (rq.id == 2816 && conn && g_nodes[conn->node].cls == "IOHIDResource") {
         if (conn->report_queue) vm::deallocate(conn->report_queue, kHidQueueBytes);
         conn->report_queue = 0;
-        conn->home_button = false;
+        user_device_method(*conn, 1, {}, {});
       }
       if (rq.id == 2816 && conn) {
         auto& cn = *conn;
@@ -5136,6 +5233,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           return true;
         }
       }
+      if (g_nodes[node].external_touch) logf("HID external open type=%u", type);
       const uint64_t opened = g_conns.add(node, type, generation);
       g_conns.at(opened)->package_fd = package_fd;
       if (conforms(g_nodes[node], "IOHIDEventService") && type == kHidFastPathClientType) {
@@ -5147,7 +5245,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         HidService* h = hid_service(node);
         if (h->usage_page == kUsagePageConsumer && g_button_reader != getpid()) {
           pthread_t reader;
-          if (create_host_thread(&reader, nullptr, deliver_buttons, nullptr) == 0) {
+          if (create_host_thread(&reader, nullptr, deliver_user_reports, nullptr) == 0) {
             pthread_detach(reader);
             g_button_reader = getpid();
           }
@@ -5338,7 +5436,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           inband_out = static_cast<uint32_t>(so.size());
         }
       } else if (cls == "IOHIDResource") {
-        out.ret = async ? kIOReturnUnsupported : button_method(*conn, selector, scalars, inband);
+        out.ret = async ? kIOReturnUnsupported : user_device_method(*conn, selector, scalars, inband);
         if (out.ret) return true;
       } else if (cls == "AppleAPFSContainer" && selector == 9 && inband.size() >= 4 && inband_out >= 2) {
         // volume role (APFS_VOL_ROLE_*, u16) by 0-based volume index, in the volumes' order
@@ -5906,5 +6004,10 @@ void set_serial(const char* serial) {
 }
 
 void init() { g_latest_motion = shm::make<LatestMotion>(); }
+
+// Loads the registry before the first guest starts, so nodes derived from host state (the
+// WLAN controller/interface) are visible to launchd's first probe, not only to later
+// callers of the lazy loader.
+void preload() { load(); }
 
 }  // namespace idroid::iokit

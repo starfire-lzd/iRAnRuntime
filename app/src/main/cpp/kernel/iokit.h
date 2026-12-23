@@ -40,6 +40,7 @@ uint64_t user_client_trap(const uint64_t* a);
 // Before the first fork: the latest device motion, which the process that takes the host's
 // samples (backboardd) writes and the FastPath clients of every process (locationd) read.
 void init();
+void preload();
 
 // In a fork's child: the display's swaps are shown by a thread of the parent's.
 void reset_after_fork();

@@ -189,6 +189,10 @@ final class VideoDecoderLink implements Closeable {
             if ((available & ~AvcProtocol.SURFACES) == 0x80) return;
             DataInputStream in = new DataInputStream(socket.getInputStream());
             int magic = in.readInt();
+            if (magic == AvcProtocol.ENCODE_AVC || magic == AvcProtocol.ENCODE_HEVC) {
+                VideoEncoderLink.serve(socket, magic == AvcProtocol.ENCODE_HEVC);
+                return;
+            }
             if (magic != AvcProtocol.AERIAL_REQUEST) {
                 new Session().run(socket, in, magic, null);
                 return;

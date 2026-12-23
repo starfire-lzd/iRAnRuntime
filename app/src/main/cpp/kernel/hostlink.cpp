@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include "commpage.h"
 #include "signals.h"
 #include "hostlink.h"
 
@@ -38,6 +39,7 @@
 #include "sensors.h"
 #include "log.h"
 #include "panel_reader.h"
+#include "path.h"
 #include "pidfd.h"
 #include "shm.h"
 #include "torch.h"
@@ -74,6 +76,22 @@ constexpr uint32_t kPowerMagic = 0x57504449;  // 'IDPW'
 constexpr uint32_t kCursorImageMagic = 0x42434449;  // 'IDCB'
 constexpr uint32_t kCursorPosMagic = 0x50434449;  // 'IDCP'
 constexpr uint32_t kTouchMagic = 0x43544449;  // 'IDTC'
+
+// CarPlay desktop runs without SpringBoard's foreground input routing. Mirror panel
+// touches into the guest root so the desktop process can synthesize UIKit events.
+static void record_panel_touch(uint32_t finger, uint32_t phase, float x, float y) {
+  const char* root = idroid::path::root();
+  if (!root || !*root) return;
+  char path[idroid::path::kMax];
+  int n = snprintf(path, sizeof path, "%s/private/var/tmp/runtime-panel-touch", root);
+  if (n <= 0 || static_cast<size_t>(n) >= sizeof path) return;
+  int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+  if (fd < 0) return;
+  struct __attribute__((packed)) { uint32_t finger, phase; float x, y; } record{finger, phase, x, y};
+  ssize_t ignored = write(fd, &record, sizeof record);
+  (void)ignored;
+  close(fd);
+}
 constexpr uint32_t kTrackpadMagic = 0x50544449;  // 'IDTP'
 constexpr uint32_t kPointerMagic = 0x54504449;  // 'IDPT'
 constexpr uint32_t kKeyMagic = 0x594b4449;    // 'IDKY'
@@ -258,6 +276,7 @@ void* touch_main(void* arg) {
       memcpy(&in.x, &w[2], 4);
       memcpy(&in.y, &w[3], 4);
       in.time_ns = at;
+      if (in.kind == Input::kTouch) record_panel_touch(in.a, in.b, in.x, in.y);
       if (in.b != 1) ILOG(kFrames, "panel touch finger %u phase %u at %.4f %.4f sink %d",
                           in.a, in.b, in.x, in.y, g_sink.load() != nullptr);
     } else if (magic == kTimeSampleMagic) {
@@ -868,6 +887,7 @@ int g_wifi_listener = -1;
 int g_wifi_client = -1;
 int g_wifi_wake = -1;
 std::atomic<bool> g_wifi_stop{false};
+bool g_wifi_tcp_listener = false;
 
 bool valid_wifi_report(const wifi::Report& r) {
   return (r.powered == 0 || r.powered == 1) &&
@@ -880,6 +900,19 @@ bool valid_wifi_scan_entry(const wifi::ScanEntry& e) {
   return e.ssid_len <= 32 &&
          e.security <= wifi::kSecEap &&
          e.ie_len <= wifi::kMaxScanIeBytes;
+}
+
+bool valid_wifi_p2p(const wifi::P2pInfo& p) {
+  // Oracle for whether the host can report P2P state: allow the interface name to stay empty
+  // before/while a group is being established. Only bound the variable-length fields.
+  return p.ssid_len <= sizeof p.ssid && p.ifname[sizeof p.ifname - 1] == 0;
+}
+
+bool valid_discovery_entry(const wifi::DiscoveryEntry& e) {
+  return e.host[0] != 0 && e.host[sizeof e.host - 1] == 0 &&
+         e.name[0] != 0 && e.name[sizeof e.name - 1] == 0 &&
+         e.type[0] != 0 && e.type[sizeof e.type - 1] == 0 &&
+         e.port != 0 && e.ipv4 != 0;
 }
 
 struct WifiCmdWatchCtx {
@@ -912,6 +945,7 @@ void* wifi_cmd_watch(void* arg) {
 }
 
 void run_wifi_client_session(int fd, int wake, uint32_t* cmd_cursor) {
+  ILOG(kWifi, "wifi.client connected fd=%d\n", fd);
   wifi::set_client_connected(true);
   timeval tv{2, 0};
   setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
@@ -926,13 +960,16 @@ void run_wifi_client_session(int fd, int wake, uint32_t* cmd_cursor) {
     return true;
   };
 
-  enum class RxPhase { kMagic, kReport, kScanHdr, kScanBody };
+  enum class RxPhase { kMagic, kReport, kJoinResult, kP2p, kScanHdr, kScanBody, kDiscoveryHdr, kDiscoveryBody };
   RxPhase phase = RxPhase::kMagic;
   std::vector<uint8_t> buf(4);
   size_t have = 0;
   size_t need = 4;
   uint32_t scan_seq = 0;
   uint32_t scan_count = 0;
+  bool timed_scans = false;
+  uint32_t discovery_seq = 0;
+  uint32_t discovery_count = 0;
 
   if (!flush_commands()) {
     wifi::set_client_connected(false);
@@ -941,7 +978,8 @@ void run_wifi_client_session(int fd, int wake, uint32_t* cmd_cursor) {
 
   while (true) {
     pollfd fds[2] = {{fd, POLLIN, 0}, {wake, POLLIN, 0}};
-    int nready = poll(fds, wake >= 0 ? 2 : 1, -1);
+    int nready = poll(fds, wake >= 0 ? 2 : 1, 1000);
+    wifi::association_tick();
     if (nready < 0) {
       if (errno == EINTR) continue;
       break;
@@ -972,22 +1010,49 @@ void run_wifi_client_session(int fd, int wake, uint32_t* cmd_cursor) {
         if (phase == RxPhase::kMagic) {
           uint32_t magic = 0;
           memcpy(&magic, buf.data(), 4);
-          if (magic == wifi::kReportMagic) {
+          if (magic == wifi::kReportMagic || magic == wifi::kNetworkMagic) {
             phase = RxPhase::kReport;
-            need = sizeof(wifi::Report);
+            need = magic == wifi::kNetworkMagic ? sizeof(wifi::NetworkReport) : sizeof(wifi::Report);
             buf.resize(need);
-          } else if (magic == wifi::kScanMagic) {
+          } else if (magic == wifi::kJoinResultMagic) {
+            phase = RxPhase::kJoinResult;
+            need = 8;
+            buf.resize(need);
+          } else if (magic == wifi::kScanMagic || magic == wifi::kTimedScanMagic) {
+            timed_scans = magic == wifi::kTimedScanMagic;
             phase = RxPhase::kScanHdr;
             need = 8;
+            buf.resize(need);
+          } else if (magic == wifi::kDiscoveryMagic) {
+            phase = RxPhase::kDiscoveryHdr;
+            need = 8;
+            buf.resize(need);
+          } else if (magic == wifi::kP2pMagic) {
+            phase = RxPhase::kP2p;
+            need = sizeof(wifi::P2pInfo);
             buf.resize(need);
           } else {
             closed = true;
             break;
           }
+        } else if (phase == RxPhase::kJoinResult) {
+          uint32_t words[2];
+          memcpy(words, buf.data(), sizeof words);
+          wifi::join_result(words[0], words[1]);
+          phase = RxPhase::kMagic;
+          need = 4;
+          buf.resize(need);
         } else if (phase == RxPhase::kReport) {
-          wifi::Report reading{};
-          memcpy(&reading, buf.data(), sizeof reading);
-          if (valid_wifi_report(reading)) wifi::report(reading);
+          wifi::NetworkReport reading{};
+          memcpy(&reading, buf.data(), need);
+          if (valid_wifi_report(reading.link)) wifi::report(reading.link, reading.primary);
+          phase = RxPhase::kMagic;
+          need = 4;
+          buf.resize(4);
+        } else if (phase == RxPhase::kP2p) {
+          wifi::P2pInfo info{};
+          memcpy(&info, buf.data(), sizeof info);
+          if (valid_wifi_p2p(info)) wifi::report_p2p(info);
           phase = RxPhase::kMagic;
           need = 4;
           buf.resize(4);
@@ -1005,17 +1070,52 @@ void run_wifi_client_session(int fd, int wake, uint32_t* cmd_cursor) {
             buf.resize(4);
           } else {
             phase = RxPhase::kScanBody;
-            need = static_cast<size_t>(scan_count) * sizeof(wifi::ScanEntry);
+            need = static_cast<size_t>(scan_count) *
+                (timed_scans ? wifi::kTimedScanEntrySize : wifi::kLegacyScanEntrySize);
             buf.resize(need);
           }
         } else if (phase == RxPhase::kScanBody) {
-          const auto* raw = reinterpret_cast<const wifi::ScanEntry*>(buf.data());
+          timespec boot_now{};
+          clock_gettime(CLOCK_BOOTTIME, &boot_now);
+          const uint64_t boot_ns = uint64_t(boot_now.tv_sec) * 1000000000 + boot_now.tv_nsec;
+          const uint64_t guest_ns = commpage::ticks_to_ns_saturating(commpage::absolute_time());
+          const size_t stride = timed_scans ? wifi::kTimedScanEntrySize : wifi::kLegacyScanEntrySize;
           std::vector<wifi::ScanEntry> clean;
           clean.reserve(scan_count);
           for (uint32_t i = 0; i < scan_count; ++i) {
-            if (valid_wifi_scan_entry(raw[i])) clean.push_back(raw[i]);
+            const auto entry = wifi::decode_scan_entry(buf.data() + i * stride,
+                                                       timed_scans, boot_ns, guest_ns);
+            if (valid_wifi_scan_entry(entry)) clean.push_back(entry);
           }
           wifi::report_scans(scan_seq, clean.data(), clean.size());
+          phase = RxPhase::kMagic;
+          need = 4;
+          buf.resize(4);
+        } else if (phase == RxPhase::kDiscoveryHdr) {
+          memcpy(&discovery_seq, buf.data(), 4);
+          memcpy(&discovery_count, buf.data() + 4, 4);
+          if (discovery_count > wifi::kMaxDiscoveryResults) {
+            closed = true;
+            break;
+          }
+          if (discovery_count == 0) {
+            wifi::report_discovery(discovery_seq, nullptr, 0);
+            phase = RxPhase::kMagic;
+            need = 4;
+            buf.resize(4);
+          } else {
+            phase = RxPhase::kDiscoveryBody;
+            need = static_cast<size_t>(discovery_count) * sizeof(wifi::DiscoveryEntry);
+            buf.resize(need);
+          }
+        } else if (phase == RxPhase::kDiscoveryBody) {
+          const auto* raw = reinterpret_cast<const wifi::DiscoveryEntry*>(buf.data());
+          std::vector<wifi::DiscoveryEntry> clean;
+          clean.reserve(discovery_count);
+          for (uint32_t i = 0; i < discovery_count; ++i) {
+            if (valid_discovery_entry(raw[i])) clean.push_back(raw[i]);
+          }
+          wifi::report_discovery(discovery_seq, clean.data(), clean.size());
           phase = RxPhase::kMagic;
           need = 4;
           buf.resize(4);
@@ -1024,6 +1124,7 @@ void run_wifi_client_session(int fd, int wake, uint32_t* cmd_cursor) {
       if (closed) break;
     }
   }
+  ILOG(kWifi, "wifi.client disconnected fd=%d\n", fd);
   wifi::set_client_connected(false);
 }
 
@@ -1055,7 +1156,7 @@ void* wifi_main(void*) {
     }
     ucred peer{};
     socklen_t len = sizeof peer;
-    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) == 0 && peer.uid == uid)
+    if (g_wifi_tcp_listener || (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) == 0 && peer.uid == uid))
       run_wifi_client_session(fd, wake, &cmd_cursor);
     std::lock_guard<std::mutex> hold(g_wifi_fds_lock);
     close(fd);
@@ -1308,7 +1409,122 @@ void* audio_main(void* arg) {
   return nullptr;
 }
 
+// ---- Bluetooth iAP2 transport stream ----
+
+// Android's RFCOMM iAP2 service connects on g_port + 3. The guest's native iAP2
+// transport opens /dev/idroid-bt; this forwards its byte stream both ways, preserving
+// packet boundaries inside the bytes (the link layer frames itself). When either side
+// closes, the other sees EOF, so a new RFCOMM connection starts a fresh device open.
+void* bt_main(void* arg) {
+  pthread_setname_np(pthread_self(), "bt-link");
+  const int in = static_cast<int>(reinterpret_cast<intptr_t>(arg));
+  int ls = -1;
+  uint64_t retry_at = 0;
+  auto start_tcp = [&] {
+    ls = listen_tcp(g_port + 3, 1, "bluetooth", retry_at != 0);
+    retry_at = ls < 0 && errno == EADDRINUSE ? now_ms() + 500 : 0;
+    if (ls >= 0) logf("ikernel: bluetooth link on 127.0.0.1:%d", g_port + 3);
+  };
+  if (g_port > 0) start_tcp();
+  else logf("ikernel: bluetooth link: no panel port to listen on");
+  int client = -1;
+  std::vector<uint8_t> to_host, to_guest;
+  auto drop_client = [&] {
+    if (client >= 0) close(client);
+    client = -1;
+    to_host.clear();
+    to_guest.clear();
+  };
+  auto flush = [&] {
+    while (!to_host.empty()) {
+      ssize_t w = send(client, to_host.data(), to_host.size(), MSG_NOSIGNAL | MSG_DONTWAIT);
+      if (w > 0) to_host.erase(to_host.begin(), to_host.begin() + w);
+      else if (w < 0 && errno == EINTR) continue;
+      else break;
+    }
+    while (!to_guest.empty()) {
+      ssize_t w = send(in, to_guest.data(), to_guest.size(), MSG_NOSIGNAL | MSG_DONTWAIT);
+      if (w > 0) to_guest.erase(to_guest.begin(), to_guest.begin() + w);
+      else if (w < 0 && errno == EINTR) continue;
+      else break;
+    }
+  };
+  bool guest_open = true;
+  while (guest_open) {
+    flush();
+    int timeout = -1;
+    if (retry_at) {
+      const uint64_t now = now_ms();
+      if (now >= retry_at) { start_tcp(); continue; }
+      timeout = static_cast<int>(retry_at - now);
+    }
+    pollfd fds[3] = {{in, static_cast<short>(POLLIN | (to_guest.empty() ? 0 : POLLOUT)), 0},
+                     {ls, POLLIN, 0},
+                     {client, static_cast<short>(POLLIN | (to_host.empty() ? 0 : POLLOUT)), 0}};
+    if (poll(fds, 3, timeout) < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    if (fds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
+      uint8_t buf[8192];
+      ssize_t r = recv(in, buf, sizeof buf, MSG_DONTWAIT);
+      if (r > 0) {
+        if (client >= 0) to_host.insert(to_host.end(), buf, buf + r);
+        else logf("ikernel: bluetooth link: guest wrote %zd bytes without a peer", r);
+      } else if (r == 0) {
+        guest_open = false;
+      } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+        guest_open = false;
+      }
+    }
+    if (fds[1].revents & POLLIN) {
+      int fd = accept_link(ls, false);
+      if (fd >= 0) {
+        drop_client();
+        client = fd;
+        fcntl(client, F_SETFL, fcntl(client, F_GETFL) | O_NONBLOCK);
+        logf("ikernel: bluetooth link: peer connected");
+      }
+    }
+    if (client >= 0 && (fds[2].revents & (POLLIN | POLLHUP | POLLERR))) {
+      uint8_t buf[8192];
+      ssize_t r = recv(client, buf, sizeof buf, MSG_DONTWAIT);
+      if (r > 0) {
+        to_guest.insert(to_guest.end(), buf, buf + r);
+      } else if (r == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+        logf("ikernel: bluetooth link: peer disconnected");
+        drop_client();
+        guest_open = false;
+      }
+    }
+  }
+  drop_client();
+  if (ls >= 0) close(ls);
+  close(in);
+  return nullptr;
+}
+
 }  // namespace
+
+int bt_open(bool cloexec) {
+  int pair[2];
+  if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) != 0) return -1;
+  fcntl(pair[0], F_SETFL, fcntl(pair[0], F_GETFL) | O_NONBLOCK);
+  if (!cloexec) fcntl(pair[1], F_SETFD, 0);
+  pthread_t t;
+  pthread_attr_t attr;
+  pthread_attr_init(&attr);
+  pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+  int e = create_host_thread(&t, &attr, bt_main, reinterpret_cast<void*>(static_cast<intptr_t>(pair[0])));
+  pthread_attr_destroy(&attr);
+  if (e != 0) {
+    close(pair[0]);
+    close(pair[1]);
+    errno = e;
+    return -1;
+  }
+  return pair[1];
+}
 
 int audio_open(bool cloexec) {
   g_audio_owner = getpid();  // the speaker's server: it, and no other, reports the volume
@@ -1637,13 +1853,15 @@ void serve_wifi_client(int fd) {
 }
 
 bool serve_wifi(const char* path) {
-  int fd = listen_unix(path, "wifi");
+  const bool tcp = path && !strncmp(path, "tcp:", 4);
+  int fd = tcp ? listen_tcp(atoi(path + 4), 1, "wifi") : listen_unix(path, "wifi");
   if (fd < 0) return false;
+  g_wifi_tcp_listener = tcp;
   int wake = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
   if (wake < 0) {
     logf("ikernel: wifi link: cannot create eventfd: errno %d", errno);
     close(fd);
-    unlink(path);
+    if (!tcp) unlink(path);
     return false;
   }
   g_wifi_stop.store(false, std::memory_order_release);
@@ -1662,7 +1880,7 @@ bool serve_wifi(const char* path) {
     close(wake);
     close(fd);
     g_wifi_listener = g_wifi_wake = -1;
-    unlink(path);
+    if (!tcp) unlink(path);
     return false;
   }
 
@@ -1680,7 +1898,7 @@ bool serve_wifi(const char* path) {
     close(wake);
     close(fd);
     g_wifi_listener = g_wifi_wake = -1;
-    unlink(path);
+    if (!tcp) unlink(path);
     return false;
   }
   pthread_detach(wt);

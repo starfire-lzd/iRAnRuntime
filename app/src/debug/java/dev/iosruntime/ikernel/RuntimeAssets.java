@@ -32,6 +32,7 @@ final class RuntimeAssets {
         JSONObject previous = installedFile.isFile()
                 ? new JSONObject(new String(Files.readAllBytes(installedFile.toPath()), StandardCharsets.UTF_8)) : new JSONObject();
         int copied = 0;
+        byte[] buffer = new byte[256 * 1024];
         Iterator<String> paths = current.keys();
         while (paths.hasNext()) {
             String path = paths.next();
@@ -54,9 +55,8 @@ final class RuntimeAssets {
             } else {
                 target.getParentFile().mkdirs();
                 File temporary = new File(target.getPath() + ".apk-new");
-                try (InputStream input = new GZIPInputStream(context.getAssets().open(assetPath(path)), 1024 * 1024);
+                try (InputStream input = new GZIPInputStream(context.getAssets().open(assetPath(path)), 64 * 1024);
                      OutputStream output = new FileOutputStream(temporary)) {
-                    byte[] buffer = new byte[1024 * 1024];
                     int count;
                     while ((count = input.read(buffer)) != -1) output.write(buffer, 0, count);
                 }
@@ -74,6 +74,14 @@ final class RuntimeAssets {
             if (!current.has(path) && !previous.getJSONObject(path).optBoolean("seed", false) && !"directory".equals(previous.getJSONObject(path).getString("kind")))
                 Files.deleteIfExists(new File(root, path).toPath());
         }
+        Path keychains = new File(root, "private/var/Keychains").toPath();
+        Path library = new File(root, "Library/Keychains").toPath();
+        if (Files.isDirectory(library, LinkOption.NOFOLLOW_LINKS)) {
+            Files.move(library, keychains);
+        }
+        Files.createDirectories(keychains);
+        Os.chmod(keychains.toString(), 0700);
+        if (!Files.isSymbolicLink(library)) Os.symlink("../private/var/Keychains", library.toString());
         File temporary = new File(base, "runtime-manifest.json.new");
         Files.write(temporary.toPath(), bundled.getBytes(StandardCharsets.UTF_8));
         Files.move(temporary.toPath(), installedFile.toPath(), StandardCopyOption.REPLACE_EXISTING);

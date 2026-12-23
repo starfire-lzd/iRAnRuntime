@@ -6,7 +6,7 @@ repo=$(cd "$(dirname "$0")/../.." && pwd)
 base=${1:?expected the prepared device runtime directory}
 out=$(mktemp -d "$repo/build/location-service.XXXXXX")
 xcrun --sdk iphoneos clang -target arm64e-apple-ios16.0 -O1 -fobjc-arc \
-    -framework Foundation -framework CoreLocation "$repo/tests/ikernel/location-service.m" -o "$out/location-service"
+    -framework Foundation -framework CoreLocation -framework CoreMotion "$repo/tests/ikernel/location-service.m" -o "$out/location-service"
 codesign --force --sign - "$out/location-service"
 adb -s "$ANDROID_SERIAL" push "$out/location-service" "$base/root/usr/local/bin/location-service" >/dev/null
 # The foreground Android viewer supplies real locations and compass samples.
@@ -16,6 +16,6 @@ adb -s "$ANDROID_SERIAL" shell "cd '$base'; s=\$(mktemp -d location-check.XXXXXX
     /usr/local/bin/runtime-manager \
     --app-env DYLD_INSERT_LIBRARIES=/usr/local/lib/libRuntimeLocation.dylib \
     --app /usr/local/bin/location-service" > "$out/device.log" 2>&1
-rg 'LOCATION fix=|LOCATION error=|PASSED|FAILED' "$out/device.log"
+rg 'LOCATION fix=|LOCATION motion|LOCATION altimeter|LOCATION error=|PASSED|FAILED' "$out/device.log"
 rg -q 'PASSED location updates=' "$out/device.log"
 printf 'Evidence: %s\n' "$out"

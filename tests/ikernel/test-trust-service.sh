@@ -4,7 +4,7 @@ set -euo pipefail
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 : "${ANDROID_SERIAL:?select the Android device}"
 base=${1:?expected the prepared device runtime directory}
-out=$(mktemp -d "$repo/build/trust-service.XXXXXX")
+out=$(mktemp -d "$repo/build/trust-service-strict.XXXXXX")
 # NativePanelActivity or HostActivity keeps AndroidTrustService running during this test.
 openssl req -x509 -newkey rsa:2048 -nodes -keyout "$out/root.key" -out "$out/root.pem" \
     -days 3650 -subj '/CN=Runtime test root' > "$out/openssl.log" 2>&1

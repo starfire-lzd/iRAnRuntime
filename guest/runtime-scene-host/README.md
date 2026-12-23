@@ -1,41 +1,42 @@
-# RuntimeSceneHost
+# RuntimeSceneHost 场景宿主
 
-`RuntimeSceneHost` uses the native BackBoard Core Animation service for one foreground IPA window on the primary display. The app must already have a real activated UIKit scene and a committed window CAContext. The host associates that context with a native `CALayerHost` under its own remote `CAContext`. QuartzCore and BackBoard enforce their regular authorization checks.
+主屏单窗口路径使用 BackBoard 的原生 Core Animation 服务。应用需要已激活的 UIKit 场景和已提交的窗口 CAContext。宿主通过自己远程 CAContext 中的 CALayerHost 关联窗口上下文，由 QuartzCore 和 BackBoard 完成授权检查。
 
-## Build and run
+[Gradle 构建](../../docs/build.md)包含 `:app:buildSceneHost`。多场景及外接屏设计见[显示与工作区](../../docs/display.md)。
 
-```sh
-guest/runtime-scene-host/build.sh
-```
+## 独立主屏探针
 
-Stage the signed host as `/usr/local/bin/runtime-scene-host` in an isolated root. Launch it with the existing RuntimeManager and the stock `com.apple.CARenderServer` service owned by native BackBoard. In the display probe use:
+单独诊断时运行 `guest/runtime-scene-host/build.sh`，将已签名的产物放入隔离根目录的 `/usr/local/bin/runtime-scene-host`。使用 RuntimeManager 与原生 BackBoard 提供的 `com.apple.CARenderServer`，显示探针参数如下：
 
 ```text
 --app-persona mobile --app /usr/local/bin/runtime-scene-host --probe
 ```
 
-The probe requests a native parent context on `CADisplay.mainDisplay`, records the actual returned display ID and exits. The hosted window path uses this provider declaration:
+探针在 CADisplay.mainDisplay 上申请父上下文，记录实际显示 ID 后退出。窗口托管路径的服务声明如下：
 
 ```text
 --provider-no-args dev.iosruntime.scene-host /usr/local/bin/runtime-scene-host --provider-persona 1000 501 501
 ```
 
-Before initializing UIKit, the app requests a foreground slot with native XPC operation `foreground-request` and its `bundle-id`. The host reserves at most one actual peer PID and returns `scene-id`, `display-id`, `width`, `height` and the `foreground` decision using the native primary display's geometry. `accepted` separately records native activation. Until the native workspace accepts the scene, the host returns `accepted=false` and `error=ENOTSUP`.
+应用在 UIKit 初始化前发送 XPC 操作 `foreground-request` 和 `bundle-id`。此探针只预留一个前台进程，依据主屏几何信息返回 `scene-id`、`display-id`、`width`、`height` 和 `foreground`。原生工作区接受场景前返回 `accepted=false` 和 `error=ENOTSUP`。
 
-After native activation, the same app process sends native XPC dictionary operation `window-context`, with `context-id`, `display-id` and `commit-id` as unsigned 64-bit values. The host replies with the context ID, `accepted` and an errno-style `error`. A positive reply records QuartzCore acknowledgement of the host's transaction. Native panel output containing the fixture's color sequence is the end-to-end criterion. The host records diagnostics at `/private/var/tmp/runtime-scene-host.log`.
+激活后同一应用发送 `window-context`，其中 `context-id`、`display-id`、`commit-id` 均为 64 位无符号整数。宿主返回上下文 ID、`accepted` 和 errno 错误码。成功回复表示 QuartzCore 确认宿主事务。端到端验收要求原生面板出现测试色序列。日志位于 `/private/var/tmp/runtime-scene-host.log`。
 
-`--native-workspace` starts the host's own named service and calls the native `FBWorkspaceDomain` listener initializer. The diagnostic records the returned object. The host retains the native object for the lifetime of the service. An initialized domain alone does not establish that UIKit received a workspace endpoint or connected a scene.
+## 工作区诊断
 
-## K70 limits observed
+- `--native-workspace` 启动具名服务并初始化原生 FBWorkspaceDomain 监听器，记录并持有返回对象。还需单独检查 UIKit 是否收到端点以及场景是否连接。
+- `--initialize-workspace` 使用 FBSWorkspaceInitialize，在关闭默认系统桌面端点时监测 FBProcessManager 交付的工作区端点。
+- `--initialize-workspace BUNDLE_ID` 在主线程创建指定应用的工作区并安装场景代理，向请求方返回实际端点。
 
-- `build/runtime-render/backboard.RQ15Vb/scene-host.log` records a successful native CA lookup and a valid CAContext. The primary LCD was display 1 at 1170×2532. The context returned display 0 and the strict display probe returned `EXDEV`. The panel contained the native boot overlay.
-- `build/runtime-render/backboard.E52XTG/scene-host.log` records the original UIKit process requesting the owned foreground slot before UIKit initialization. The native geometry was available and UIKit reached its delegate. UIKit found no native shell workspace endpoint and created no scene.
-- `build/runtime-render/backboard.DkP8vk/guest.log:7066` records the native `FBWorkspaceDomain` listener stopping at `FBWorkspaceEventDispatcher` registration. The native RunningBoard lookup returned 1102 and the dispatcher rejected its unresolved process handle with PID −1. The domain supplied no endpoint in this no-RunningBoard configuration.
+## K70 隔离实验记录
 
-The matched RunningBoard comparison used `backboard.sv6qXl` and `backboard.bMTYUH`. Without the native service aliases the dispatcher rejected the inert process handle. With native RunningBoard, process monitoring succeeded and the native listener initializer returned `nil`. Neither sample delivered an endpoint to the app. `--initialize-workspace` tests the separate native `FBSWorkspaceInitialize` entry point using endpoint monitoring with the default system-shell endpoint disabled. It logs the genuine incoming workspace endpoint, if available from `FBProcessManager`.
+以下目录位于 `build/runtime-render/`，对应不同探针配置。
 
-With `--initialize-workspace BUNDLE_ID`, the host creates the native workspace for that bundle on
-its main thread and installs a scene delegate. It returns the genuine endpoint to the requesting
-application. The K70 named-service control reached native scene request handling, which returned
-FBSWorkspaceErrorDomain Code 3 for the requested workspace. The delegate was installed and did
-not receive a scene request. See [the K70 procedure and evidence](../runtime-render/README.md#独立场景宿主原生面板实验).
+| 运行目录 | 观测 |
+| --- | --- |
+| `backboard.RQ15Vb` | 原生 CA 查找成功，主屏为 1170×2532、ID 1，CAContext 返回显示 ID 0。严格探针返回 EXDEV，面板显示启动覆盖层 |
+| `backboard.E52XTG` | UIKit 初始化前取得前台位置和几何信息，应用代理收到回调，未取得桌面工作区端点 |
+| `backboard.DkP8vk` | 未配置 RunningBoard，guest.log 第 7066 行记录查找返回 1102，FBWorkspaceEventDispatcher 拒绝 PID 为 −1 的句柄 |
+| `backboard.sv6qXl`、`backboard.bMTYUH` | 无服务别名时分发器拒绝无效句柄。使用原生 RunningBoard 后进程监控成功，原生监听器初始化返回 nil，两组均未交付端点 |
+
+具名服务对照到达原生场景请求处理，返回 FBSWorkspaceErrorDomain Code 3，已安装的代理未收到请求。详见[独立场景宿主实验](../runtime-render/README.md#独立场景宿主原生面板实验)。

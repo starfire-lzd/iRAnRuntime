@@ -11,6 +11,7 @@ import java.util.HashSet;
 final class AvcProtocol {
     // Bit 5 was the unfenced surface protocol. Never advertise it to an older guest.
     static final int AVC = 1, HEVC = 2, AERIAL = 4, VP9 = 8, AV1 = 16, SURFACES = 64;
+    static final int ENCODE_AVC = 0x45415643, ENCODE_HEVC = 0x45485643; // EAVC, EHVC
     static final int AERIAL_REQUEST = 0x49484130; // IHA0
     // 首字节与旧版的固定回复 1 区分。工厂此时没有 SPS，不能先接管再判断位深。
     static int admission(boolean avc, boolean hevcMain, boolean hevcMain10P010) {

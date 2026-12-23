@@ -8,6 +8,7 @@
 #include "gpu.h"
 #include "hostlink.h"
 #include "identity.h"
+#include "network_route.h"
 #include "panel_clients.h"
 #include "iokit.h"
 #include "iosurface.h"
@@ -315,6 +316,7 @@ void finish_cleanup(int slot, int task, int32_t pid) {
     const Proc& p = g->procs[slot];
     if (p.pid != pid || (p.task_gone && !p.cleanup_pending)) return;
   }
+  trap::agent_process_exit(pid);
   ipc::task_destroy(task, pid);
   shm::Hold h(g->lock);
   Proc& p = g->procs[slot];
@@ -1271,7 +1273,10 @@ void on_exit(int status) {
     }
     for (int k = 0; k < count; ++k)
       finish_cleanup(pending[k].slot, pending[k].task, pending[k].pid);
-    if (task >= 0) ipc::task_destroy(task, self().pid);
+    if (task >= 0) {
+      trap::agent_process_exit(self().pid);
+      ipc::task_destroy(task, self().pid);
+    }
     if (detached) shm::wake_all(&g->events);
   }
   // Fileport and other teardown callbacks can take process-local locks.

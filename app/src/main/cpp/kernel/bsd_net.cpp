@@ -16,6 +16,7 @@
 #include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -92,6 +93,25 @@ NetworkRoute network_route() {
   return route;
 }
 
+NetworkSnapshot network_snapshot() {
+  wifi::NetworkReport report{};
+  wifi::network_snapshot(&report);
+  if (!report.link.has_interface()) return {network_route(), {}, false};
+  return reported_paths(report);
+}
+
+NetworkSnapshot reported_paths(const wifi::NetworkReport& report) {
+  const auto& link = report.link;
+  const auto& path = report.primary;
+  uint32_t flags = (link.ifindex() << 8) | 6u;
+  if (link.is_default()) flags |= 1u | (path.flags & 0x60);
+  NetworkSnapshot result{{link.linked() ? link.ipv4_addr : 0u, link.linked() ? link.ipv4_mask : 0u,
+                          link.linked() ? link.ipv4_gw : 0u, flags, true}, {}, true, link.powered != 0, link.linked()};
+  if (!link.is_default() && path.addr && (path.flags & 1) && path.addr != result.en0.addr)
+    result.other = {path.addr, path.mask, path.gateway, path.flags, true};
+  return result;
+}
+
 namespace {
 using namespace idroid::gen;
 namespace d = idroid::darwin;
@@ -119,6 +139,7 @@ constexpr uint8_t kGuestReuseTracked = 1u << 2;  // reuse bits initialized for t
 
 constexpr int kInertBits = 65536;
 constexpr uint32_t kNstatCtlId = 2;
+constexpr uint32_t kAgentCtlId = 3;
 std::atomic<uint64_t> g_inert_ctl[kInertBits / 64];
 
 struct IcmpProbe {
@@ -840,7 +861,7 @@ ssize_t icmp_recv_packet(int fd, uint8_t* dst_buf, size_t dst_cap, int flags,
 // Resolve the active non-loopback host interface backing guest en0 (index 4).
 // Prefers non-point-to-point broadcast/multicast interfaces (wlan0/eth0) so link-local IPv6
 // and multicast traffic on en0 are not misrouted to a point-to-point TUN overlay.
-uint32_t default_host_ifindex() {
+uint32_t en0_host_ifindex() {
   uint32_t best = 0, fallback_p2p = 0;
   const uint32_t src4 = net_ipv4_source();
   ifaddrs* list = nullptr;
@@ -926,32 +947,67 @@ uint32_t default_host_ifindex() {
   return fallback_p2p > 1 ? fallback_p2p : 0;
 }
 
-// Bijection swapping guest en0 (4) and the active host interface so en0 resolves to a real
-// host interface while secondary host interfaces preserve distinct indices across round trips.
-uint32_t guest_ifindex_to_host(uint32_t gif) {
-  if (gif == 0 || gif == 1) return gif;
-  const uint32_t h_en0 = default_host_ifindex();
-  if (gif == kInterfaceIndex) return h_en0;
-  if (h_en0 > 1 && gif == h_en0) return kInterfaceIndex;
-  return gif;
+// Swap the two guest slots with their Android counterparts. Reverse the
+// swaps for incoming indices, including when a host index is itself 4 or 5.
+uint32_t map_interface(uint32_t index, bool to_host) {
+  if (index <= 1) return index;
+  wifi::NetworkReport report{};
+  wifi::network_snapshot(&report);
+  const auto& link = report.link;
+  const uint32_t first = link.has_interface() ? link.ifindex() : en0_host_ifindex();
+  const bool separate = !link.is_default() && report.primary.addr && (report.primary.flags & 1)
+                        && report.primary.addr != link.ipv4_addr;
+  uint32_t second = separate ? report.primary.flags >> 8 : 0;
+  if (second == first) second = 0;
+  auto swap = [](uint32_t value, uint32_t slot, uint32_t host) {
+    if (host <= 1) return value;
+    return value == slot ? host : value == host ? slot : value;
+  };
+  second = swap(second, 4, first);
+  if (to_host) {
+    if ((index == 4 && !first) || (index == 5 && separate && !second)) return 0;
+    return swap(swap(index, 5, second), 4, first);
+  }
+  return swap(swap(index, 4, first), 5, second);
 }
 
-uint32_t host_ifindex_to_guest(uint32_t hif) {
-  if (hif == 0 || hif == 1) return hif;
-  const uint32_t h_en0 = default_host_ifindex();
-  if (h_en0 > 1) {
-    if (hif == h_en0) return kInterfaceIndex;
-    if (hif == kInterfaceIndex) return h_en0;
-  }
-  return hif;
-}
+uint32_t guest_ifindex_to_host(uint32_t gif) { return map_interface(gif, true); }
+uint32_t host_ifindex_to_guest(uint32_t hif) { return map_interface(hif, false); }
 
 // A connected datagram socket addressed to itself carries PF_ROUTE acknowledgements.
 // Linux allocates its unique local address (autobind). Its queue and address therefore
 // follow the socket through dup and fork without another descriptor to close or inherit.
 std::atomic<bool> g_has_routes{false};
 
-Sys open_route_socket(int type) {
+// Select a link only for destinations covered by its connected prefix.
+// An explicit IP_BOUND_IF or per-message control always takes precedence.
+uint32_t local_link_index(int fd, const sockaddr* address) {
+  if (!address || address->sa_family != AF_INET || !wifi::enabled()) return 0;
+  const auto dst = reinterpret_cast<const sockaddr_in*>(address)->sin_addr.s_addr;
+  wifi::Report link{};
+  wifi::current(&link);
+  if (!link.ifindex() || link.is_default() || !link.on_link(dst)) return 0;
+  uint32_t bound = 0;
+  socklen_t len = sizeof bound;
+  if (getsockopt(fd, IPPROTO_IP, IP_UNICAST_IF, &bound, &len) || bound) return 0;
+  return link.ifindex();
+}
+
+// Datagram sockets may send to different networks on successive calls.
+struct DatagramLink {
+  alignas(cmsghdr) unsigned char bytes[CMSG_SPACE(sizeof(in_pktinfo))]{};
+  void apply(msghdr& message, uint32_t index) {
+    message.msg_control = bytes;
+    message.msg_controllen = sizeof bytes;
+    auto* c = CMSG_FIRSTHDR(&message);
+    c->cmsg_level = IPPROTO_IP;
+    c->cmsg_type = IP_PKTINFO;
+    c->cmsg_len = CMSG_LEN(sizeof(in_pktinfo));
+    reinterpret_cast<in_pktinfo*>(CMSG_DATA(c))->ipi_ifindex = index;
+  }
+};
+
+Sys open_route_socket(int type, int protocol) {
   if (type != SOCK_RAW) return Sys::fail(d::err(EPROTOTYPE));
   int fd = socket(AF_UNIX, SOCK_DGRAM, 0);
   if (fd < 0) return host(fd);
@@ -966,6 +1022,7 @@ Sys open_route_socket(int type) {
   }
   meta_install_fresh(fd, false);
   g_has_routes = true;
+  if (wifi::enabled()) wifi::watch_route(fd, protocol);
   return Sys::ok(fd);
 }
 
@@ -982,11 +1039,12 @@ struct CtlSocket {
   std::vector<NstatWatch> watches;
   std::vector<uint64_t> announced;
   std::vector<uint64_t> removed;
+  AgentSession agent{};
 };
 
 std::mutex g_ctl_lock;
 std::vector<CtlSocket> g_ctl_sockets;
-std::atomic<bool> g_has_nstat{false};
+std::atomic<bool> g_has_ctl_handlers{false};
 
 void set_inert_ctl(int fd, bool v) {
   if (fd < 0 || fd >= kInertBits) return;
@@ -1005,6 +1063,7 @@ void ctl_register(int fd, int peer) {
   for (auto& s : g_ctl_sockets) {
     if (s.fd == fd) {
       if (s.peer >= 0 && s.peer != peer) close(s.peer);
+      agent_close(s.agent);
       s = CtlSocket{fd, peer, 0, {}, {}, {}};
       return;
     }
@@ -1017,11 +1076,13 @@ void ctl_connect(int fd, uint32_t ctl_id) {
   for (auto& s : g_ctl_sockets) {
     if (s.fd == fd) {
       s.ctl_id = ctl_id;
-      if (ctl_id == kNstatCtlId) {
+      if (ctl_id == kAgentCtlId) {
+        g_has_ctl_handlers.store(true, std::memory_order_release);
+      } else if (ctl_id == kNstatCtlId) {
         int buf = 512 * 1024;
         setsockopt(s.fd, SOL_SOCKET, SO_RCVBUF, &buf, sizeof buf);
         setsockopt(s.peer, SOL_SOCKET, SO_SNDBUF, &buf, sizeof buf);
-        g_has_nstat.store(true, std::memory_order_release);
+        g_has_ctl_handlers.store(true, std::memory_order_release);
       }
       return;
     }
@@ -1033,14 +1094,15 @@ void ctl_close(int fd) {
   for (size_t i = 0; i < g_ctl_sockets.size(); ++i) {
     if (g_ctl_sockets[i].fd == fd) {
       if (g_ctl_sockets[i].peer >= 0) close(g_ctl_sockets[i].peer);
+      agent_close(g_ctl_sockets[i].agent);
       g_ctl_sockets.erase(g_ctl_sockets.begin() + i);
       break;
     }
   }
   bool any = false;
   for (const auto& s : g_ctl_sockets)
-    if (s.ctl_id == kNstatCtlId) { any = true; break; }
-  g_has_nstat.store(any, std::memory_order_release);
+    if (s.ctl_id == kNstatCtlId || s.ctl_id == kAgentCtlId) { any = true; break; }
+  g_has_ctl_handlers.store(any, std::memory_order_release);
 }
 
 // Darwin ntstat wire protocol layouts and message identifiers, from XNU bsd/net/ntstat.h.
@@ -1495,6 +1557,11 @@ constexpr uint32_t kAddressMax = kDarwinUnixSize;
 // server is dropped, as UDP's. Every address given back to the guest for these reads
 // 127.0.0.1:<port>. Other loopback addresses and ports stay the host's. (A resolver at
 // 127.0.0.1:53 for mDNSResponder, #210.)
+// Initialized before guest processes fork. Multiple runtimes can share the
+// Android shell UID, but each owns its loopback ports and DNS-SD endpoint.
+const std::string kLocalNamespace = std::to_string(getuid()) + "." + std::to_string(getpid());
+const std::string kUdpPrefix = "idroid-udp" + kLocalNamespace + "-";
+const std::string kDnssdServer = "idroid-mdns" + kLocalNamespace;
 constexpr char kLoPrefix[] = "/udp";
 constexpr uint32_t kLoPrivileged = 1024;
 constexpr uint32_t kLoopback = 0x7f000001;
@@ -1508,22 +1575,32 @@ struct LoDir {
 };
 
 bool lo_name(uint32_t port, sockaddr_un* un, socklen_t* len, LoDir& dir) {
+  (void)dir;
+  // Abstract names need no directory inode and avoid SELinux/permission limits on
+  // scratch paths. Include the app uid so other apps on the phone stay isolated.
   un->sun_family = AF_UNIX;
-  int n;
-  if (strlen(path::shm_dir()) + sizeof kLoPrefix + 5 <= sizeof un->sun_path) {
-    n = snprintf(un->sun_path, sizeof un->sun_path, "%s%s%u", path::shm_dir(), kLoPrefix, port);
-  } else {
-    if (dir.fd < 0) dir.fd = open(path::shm_dir(), O_PATH | O_DIRECTORY | O_CLOEXEC);
-    if (dir.fd < 0) return false;
-    n = snprintf(un->sun_path, sizeof un->sun_path, "/proc/self/fd/%d/.%s%u", dir.fd, kLoPrefix, port);
-  }
-  if (n < 0 || static_cast<size_t>(n) >= sizeof un->sun_path) { errno = ENAMETOOLONG; return false; }
-  *len = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + n + 1);
+  char name[64];
+  int n = snprintf(name, sizeof name, "%s%u", kUdpPrefix.c_str(), port);
+  if (n < 0 || (size_t)n + 1 >= sizeof un->sun_path) { errno = ENAMETOOLONG; return false; }
+  un->sun_path[0] = '\0';
+  memcpy(un->sun_path + 1, name, (size_t)n + 1);
+  *len = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 1 + (size_t)n + 1);
   return true;
 }
 
 // The port a host local socket name stands for, or -1 where it is not one of these.
 int lo_port(const char* name, size_t room) {
+  if (room > 0 && name[0] == '\0') {
+    std::string_view p(name + 1, strnlen(name + 1, room - 1));
+    if (!p.starts_with(kUdpPrefix)) return -1;
+    p.remove_prefix(kUdpPrefix.size());
+    if (p.empty()) return -1;
+    uint32_t port = 0;
+    for (char c : p) {
+      if (c < '0' || c > '9' || (port = port * 10 + (c - '0')) > 65535) return -1;
+    }
+    return static_cast<int>(port);
+  }
   std::string_view p(name, strnlen(name, room));
   std::string_view dir(path::shm_dir()), prefix(kLoPrefix);
   if (p.starts_with(dir)) {
@@ -1737,6 +1814,16 @@ struct Address {
     char name[kDarwinUnixPath + 1];
     memcpy(name, guest, n);
     name[n] = 0;
+    // The DNS-SD rendezvous point is a local name, not a file. Android's shell domain
+    // cannot create a socket file under the test root, and no guest needs to see one: a
+    // Linux abstract socket gives every guest process the same rendezvous without a disk
+    // inode (the guest path still resolves through stat only if someone ships a file).
+    if (!strcmp(name, "/var/run/mDNSResponder") || !strcmp(name, "/private/var/run/mDNSResponder")) {
+      un.sun_path[0] = '\0';
+      memcpy(un.sun_path + 1, kDnssdServer.c_str(), kDnssdServer.size() + 1);
+      len = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 2 + kDnssdServer.size());
+      return 0;
+    }
     char ignored[path::kMax], resolved[path::kMax];
     if (int e = path::resolve(name, !for_bind, ignored, resolved)) return e;
     std::string host(path::root(), path::root_len());
@@ -1794,6 +1881,17 @@ struct Address {
     uint8_t out[kDarwinUnixSize] = {};
     uint32_t n = 2;
     size_t have = len > offsetof(sockaddr_un, sun_path) ? len - offsetof(sockaddr_un, sun_path) : 0;
+    const char kDnssdPath[] = "/var/run/mDNSResponder";
+    if (have > 1 && un.sun_path[0] == '\0' && have == 2 + kDnssdServer.size() &&
+        !memcmp(un.sun_path + 1, kDnssdServer.c_str(), kDnssdServer.size() + 1)) {
+      memcpy(out + 2, kDnssdPath, sizeof kDnssdPath - 1);
+      n = static_cast<uint32_t>(2 + sizeof kDnssdPath - 1 + 1);
+      out[0] = static_cast<uint8_t>(n);
+      out[1] = 1;
+      memcpy(dst, out, std::min(*size, n));
+      *size = n;
+      return;
+    }
     std::string_view host(un.sun_path, strnlen(un.sun_path, have));
     std::string_view root(path::root(), path::root_len());
     if (!host.empty() && host.starts_with(root) &&
@@ -2285,6 +2383,10 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
       msg.msg_control = control.empty() ? nullptr : control.data();
       msg.msg_controllen = control.size();
     }
+    DatagramLink link;
+    if (!lo_udp && h.name && !msg.msg_controllen) {
+      if (uint32_t index = local_link_index(fd, peer.ptr())) link.apply(msg, index);
+    }
     int sflags = flags | MSG_NOSIGNAL | (is_inert_ctl(fd) || dgram ? MSG_DONTWAIT : 0);
     size_t size = 0;
     for (int32_t i = 0; i < h.count; ++i) size += h.iov[i].iov_len;
@@ -2441,7 +2543,7 @@ Sys open_socket(int domain, int type, int protocol) {
     if (fd >= 0 && type != SOCK_DGRAM) kevent::socket_waiting(fd);
     return host(fd);
   }
-  if (domain == 17) return open_route_socket(type);  // Darwin PF_ROUTE
+  if (domain == 17) return open_route_socket(type, protocol);  // Darwin PF_ROUTE
   // PF_SYSTEM: configd needs an event socket even when no events arrive.
   if (domain == 32 && protocol == 1) {
     if (wifi::enabled()) {
@@ -2554,6 +2656,12 @@ Sys connect_socket(int fd, Address& dst) {
   if (!lo_routed(dst) && global_ipv6_unreachable(fd, dst.ptr())) {
     kevent::socket_ready(fd);
     return Sys::fail(d::err(ENETUNREACH));
+  }
+  if (!lo_routed(dst)) {
+    if (uint32_t index = local_link_index(fd, dst.ptr())) {
+      index = htonl(index);
+      if (setsockopt(fd, IPPROTO_IP, IP_UNICAST_IF, &index, sizeof index)) return Sys::fail(d::err(errno));
+    }
   }
   Sys result;
   {
@@ -2907,6 +3015,18 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       if (n) memset(gp<void>(a[3]), 0, n);
     }
     return Sys::ok();
+  }
+  if (domain == AF_UNIX && level == 2 && is_inert_ctl(fd)) {
+    std::lock_guard<std::mutex> lock(g_ctl_lock);
+    for (auto& s : g_ctl_sockets) {
+      if (s.fd != fd || s.ctl_id != kAgentCtlId) continue;
+      uint32_t size = a[4];
+      if (get && !copy_in(&size, a[4], sizeof size)) return Sys::fail(d::EFAULT_);
+      if (size && !vm::range_in_guest(a[3], size)) return Sys::fail(d::EFAULT_);
+      int err = agent_option(s.agent, opt, gp<void>(a[3]), size, get);
+      ILOG(kWifi, "netagent.control op=%d get=%d size=%u error=%d", opt, get, size, err);
+      return err ? Sys::fail(err) : Sys::ok();
+    }
   }
   // Local (AF_UNIX) peer PID: Darwin SOL_LOCAL (0), LOCAL_PEERPID (2) returns the peer's
   // guest PID translated from Linux SO_PEERCRED.
@@ -3392,6 +3512,7 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
 // each open description owns its clients and flows. Its eventfd stays readable
 // as long as any client has an unread result.
 struct NecpClient {
+  PolicyClient parameters;
   uint8_t id[16];
   bool read;
 };
@@ -3407,8 +3528,9 @@ struct NecpState {
   std::atomic<size_t> nclients{0};  // also sampled to decide whether to watch
   size_t nflows = 0;
   bool signalled = false;
-  NetworkRoute route;
+  NetworkSnapshot paths;
   uint32_t generation = 1;
+  uint32_t agents = 0;
   uint32_t dns_hash = 0;  // active host IPv4 DNS server list digest
   NecpClient client[4096];
   NecpFlow flow[16384];
@@ -3600,37 +3722,41 @@ NetworkRoute g_route_last;       // guarded by g_necp_lock
 bool g_route_seen_up = false;      // guarded by g_necp_lock
 
 void refresh_route() {
-  auto route = network_route();
+  auto paths = network_snapshot();
+  auto route = paths.primary();
   // A later open can consume the probe's last slot. Only the optional
   // retry watch yields; resample before applying the existing route grace.
-  if (!route.addr && g_retry_route_watch && g_route_source >= 0 && (errno == EMFILE || errno == ENFILE)) {
+  if (!paths.managed && !route.addr && g_retry_route_watch && g_route_source >= 0 && (errno == EMFILE || errno == ENFILE)) {
     close(g_route_source);
     g_route_source = -1;
     g_retry_route_watch = false;
-    route = network_route();
+    route = paths.en0 = network_route();
   }
   const uint64_t now = commpage::absolute_time();
-  if (route.addr) {
+  if (paths.managed) {
+    g_route_seen_up = false;
+  } else if (route.addr) {
     g_route_seen_up = true;
     g_route_last_up = now;
     g_route_last = route;
   } else if (g_route_seen_up) {
     const bool recent = now >= g_route_last_up && now - g_route_last_up < kRouteGraceTicks;
     ILOG(kMissing, "necp: no IPv4 route%s", recent ? ", seen recently: still up" : "");
-    if (recent) route = g_route_last;
+    if (recent) route = paths.en0 = g_route_last;
     else {
       g_route_seen_up = false;
       g_route_last = {};
     }
   }
   // Preserve main's DNS-only changes, and notify same-address transport/cost changes too.
+  const uint32_t agents = agent_generation();
   const uint32_t dns_hash = route.routed() ? host_dns4_hash() : 0;
   uint32_t generation = 0;
   bool changed = false;
   for (auto& desc : g_necp) {
     auto& state = *desc.state;
     shm::Hold hold(state.lock);
-    bool different = state.route != route || state.dns_hash != dns_hash;
+    bool different = state.paths != paths || state.dns_hash != dns_hash || state.agents != agents;
     changed |= different || (generation && generation != state.generation);
     generation = std::max(generation, state.generation + different);
   }
@@ -3639,8 +3765,9 @@ void refresh_route() {
     auto& state = *desc.state;
     shm::Hold hold(state.lock);
     if (state.generation > generation ||
-        (state.route == route && state.dns_hash == dns_hash && state.generation == generation)) continue;
-    state.route = route;
+        (state.paths == paths && state.dns_hash == dns_hash && state.agents == agents && state.generation == generation)) continue;
+    state.paths = paths;
+    state.agents = agents;
     state.dns_hash = dns_hash;
     state.generation = generation;
     for (auto& c : state.clients()) c.read = false;
@@ -3673,7 +3800,16 @@ Sys necp_open() {
 // A client's result in XNU's order (necp_update_client_result): its flags, its id, the
 // policy result, then, with a route, the interface it routes through, the effective MTU and
 // that interface again, as its generation and index. TLVs have a one-byte type and a 32-bit length.
-size_t necp_result(const uint8_t* id, bool up, uint32_t generation, uint8_t* out) {
+size_t necp_result(const NecpClient& client, const NetworkSnapshot& paths, uint32_t generation, uint8_t* out) {
+  auto& params = client.parameters;
+  uint32_t index = params.bound ? params.bound : paths.default_index();
+  bool up = !params.bound ? paths.primary().routed() :
+            index == 4 ? paths.en0.routed() : index == 5 && paths.other.routed();
+  PathAgent agents[64];
+  bool blocked = false;
+  unsigned count = up ? path_agents(params, g_exe_path, index, index == 4 ? "en0" : paths.other_name(),
+                                    agents, std::size(agents), blocked) : 0;
+  up &= !blocked;
   size_t n = 0;
   auto put = [&](uint8_t type, const void* value, uint32_t length) {
     out[n] = type;
@@ -3683,17 +3819,174 @@ size_t necp_result(const uint8_t* id, bool up, uint32_t generation, uint8_t* out
   };
   auto put32 = [&](uint8_t type, uint32_t value) { put(type, &value, 4); };
   put32(7, up ? 0x100024u : 0u);  // FLAGS: HAS_IPV4 | SATISFIED | IS_GLOBAL_INTERNET
-  put(1, id, 16);             // CLIENT_ID
-  put32(2, 1);                // POLICY_RESULT: pass
+  put(1, client.id, 16);             // CLIENT_ID
+  put32(2, blocked ? 3 : 1);  // POLICY_RESULT: drop or pass
   if (up) {
-    put32(5, kInterfaceIndex);  // INTERFACE_INDEX
+    put32(5, index);  // INTERFACE_INDEX
     put32(10, 1500);            // EFFECTIVE_MTU
-    const uint32_t iface[2] = {generation, kInterfaceIndex};  // INTERFACE: generation, index
+    const uint32_t iface[2] = {generation, index};  // INTERFACE: generation, index
     put(8, iface, sizeof iface);
+    for (unsigned i = 0; i < count; ++i) put(6, agents + i, sizeof(PathAgent));
   }
   return n;
 }
-constexpr size_t kNecpResultMax = 3 * 5 + 16 + 4 + 4 + 3 * 5 + 4 + 4 + 8;
+constexpr size_t kNecpResultMax = 64 * (5 + sizeof(PathAgent)) + 3 * 5 + 16 + 4 + 4 + 3 * 5 + 4 + 4 + 8;
+
+// A policy session travels from its creator to the policy owner via a Mach
+// fileport. Keep its state on the descriptor, independent of the client eventfds.
+struct NecpSession {
+  shm::Lock lock;
+  uint32_t priority = 10;  // NECP_SESSION_PRIORITY_DEFAULT
+  pid_t locked_to = 0;
+  uint32_t next_id = 1, count = 0;
+  AgentPolicy rules[64]{};
+};
+
+Sys necp_session_open() {
+  int fd = static_cast<int>(syscall(SYS_memfd_create, "ikernel-necp", 1 /* MFD_CLOEXEC */));
+  if (fd < 0) return host(fd);
+  if (ftruncate(fd, sizeof(NecpSession)) == 0) {
+    void* p = mmap(nullptr, sizeof(NecpSession), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (p != MAP_FAILED) {
+      new (p) NecpSession;
+      munmap(p, sizeof(NecpSession));
+      return Sys::ok(fd);
+    }
+  }
+  int error = errno;
+  close(fd);
+  return Sys::fail(d::err(error));
+}
+
+static std::vector<std::pair<int, uint64_t>> policy_fds;
+static std::atomic<bool> have_policy_fds{false};
+
+static Sys add_agent_policy(NecpSession& state, const uint64_t* a) {
+  if (state.count == std::size(state.rules)) return Sys::fail(d::ENOMEM_);
+  if (a[5] < sizeof(uint32_t)) return Sys::fail(d::EINVAL_);
+  AgentPolicy rule{};
+  bool result = false, condition = false;
+  for (uint64_t pos = 0; pos < a[3];) {
+    if (a[3] - pos < 5) return Sys::fail(d::EINVAL_);
+    uint8_t type;
+    uint32_t length;
+    if (!copy_in(&type, a[2] + pos, 1) || !copy_in(&length, a[2] + pos + 1, 4))
+      return Sys::fail(d::EFAULT_);
+    pos += 5;
+    if (length > a[3] - pos) return Sys::fail(d::EINVAL_);
+    uint64_t data = a[2] + pos;
+    pos += length;
+    if (type == 2 && length == 4) {
+      if (!copy_in(&rule.order, data, 4)) return Sys::fail(d::EFAULT_);
+    } else if (type == 4 && !result && length) {
+      if (!copy_in(&rule.result, data, 1)) return Sys::fail(d::EFAULT_);
+      if (rule.result == 14 && length == 17) {
+        if (!copy_in(rule.uuid, data + 1, 16)) return Sys::fail(d::EFAULT_);
+      } else if (rule.result == 2 && length == 5) {
+        if (!copy_in(&rule.skip, data + 1, 4)) return Sys::fail(d::EFAULT_);
+      } else if (rule.result != 3 || length != 1) return Sys::fail(d::ENOTSUP_);
+      result = true;
+    } else if (type == 3 && length >= 2) {
+      uint8_t header[2];
+      if (!copy_in(header, data, 2)) return Sys::fail(d::EFAULT_);
+      const uint8_t kind = header[0], flags = header[1];
+      if (kind > 16 || (flags & ~(kind == 3 ? 3 : 1))) return Sys::fail(d::ENOTSUP_);
+      uint32_t bit = 1u << kind;
+      if ((rule.conditions & (1 | bit)) || (!kind && condition)) return Sys::fail(d::EINVAL_);
+      rule.conditions |= bit;
+      if (flags & 1) rule.negative |= bit;
+      data += 2;
+      length -= 2;
+      switch (kind) {
+        case 0: case 8:
+          if (flags || length) return Sys::fail(d::EINVAL_);
+          break;
+        case 3: case 5: case 9: {
+          char* dest = kind == 3 ? rule.domain : kind == 5 ? rule.entitlement : rule.interface;
+          size_t cap = kind == 3 ? sizeof rule.domain : kind == 5 ? sizeof rule.entitlement : sizeof rule.interface;
+          if (!length || length > cap) return Sys::fail(d::EINVAL_);
+          if (!copy_in(dest, data, length)) return Sys::fail(d::EFAULT_);
+          if (!dest[0] || dest[cap - 1]) return Sys::fail(d::EINVAL_);
+          if (kind == 3) rule.exact = flags & 2;
+          break;
+        }
+        case 7:
+          if (length != 4) return Sys::fail(d::EINVAL_);
+          if (!copy_in(&rule.uid, data, 4)) return Sys::fail(d::EFAULT_);
+          break;
+        case 16:
+          if (length != 64) return Sys::fail(d::EINVAL_);
+          if (!copy_in(rule.agent_domain, data, 32) || !copy_in(rule.agent_type, data + 32, 32))
+            return Sys::fail(d::EFAULT_);
+          break;
+        default: return Sys::fail(d::ENOTSUP_);
+      }
+      condition = true;
+    } else return Sys::fail(d::ENOTSUP_);
+  }
+  if (!result || !condition) return Sys::fail(d::EINVAL_);
+  rule.id = state.next_id++;
+  if (!copy_out(a[4], &rule.id, sizeof rule.id)) return Sys::fail(d::EFAULT_);
+  state.rules[state.count++] = rule;
+  return Sys::ok();
+}
+
+Sys necp_session_action(const uint64_t* a) {
+  int fd = static_cast<int>(a[0]);
+  struct stat st;
+  if (fstat(fd, &st)) return host(-1);
+  if (!S_ISREG(st.st_mode) || st.st_size != sizeof(NecpSession)) return Sys::fail(d::err(ENODEV));
+  char path[64], name[64] = {};
+  snprintf(path, sizeof path, "/proc/self/fd/%d", fd);
+  if (readlink(path, name, sizeof name - 1) < 0 || !strstr(name, "memfd:ikernel-necp"))
+    return Sys::fail(d::err(ENODEV));
+  void* p = mmap(nullptr, sizeof(NecpSession), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  if (p == MAP_FAILED) return host(-1);
+  auto unmap = [](NecpSession* s) { munmap(s, sizeof *s); };
+  std::unique_ptr<NecpSession, decltype(unmap)> session(static_cast<NecpSession*>(p), unmap);
+  auto& state = *session;
+  shm::Hold hold(state.lock);
+  if (state.locked_to && state.locked_to != getpid()) return Sys::fail(d::EPERM_);
+  switch (a[1]) {
+    case 1: return add_agent_policy(state, a);
+    case 3: {  // POLICY_DELETE
+      uint32_t id;
+      if (a[3] != sizeof id) return Sys::fail(d::EINVAL_);
+      if (!copy_in(&id, a[2], sizeof id)) return Sys::fail(d::EFAULT_);
+      for (unsigned i = 0; i < state.count; ++i) {
+        if (state.rules[i].id != id) continue;
+        state.rules[i] = state.rules[--state.count];
+        return Sys::ok();
+      }
+      return Sys::fail(d::ENOENT_);
+    }
+    case 4: {  // POLICY_APPLY_ALL
+      std::lock_guard<std::mutex> lock(g_necp_lock);
+      const uint64_t session_id = st.st_ino;
+      if (std::none_of(policy_fds.begin(), policy_fds.end(), [fd](auto p) { return p.first == fd; }))
+        policy_fds.emplace_back(fd, session_id);
+      have_policy_fds = true;
+      apply_agent_policies(session_id, state.rules, state.count, state.priority);
+      return Sys::ok();
+    }
+    case 6:  // POLICY_DELETE_ALL
+      state.count = 0;
+      return Sys::ok();
+    case 7: {  // SET_SESSION_PRIORITY
+      uint32_t priority;
+      if (a[3] != sizeof priority) return Sys::fail(d::EINVAL_);
+      if (!copy_in(&priority, a[2], sizeof priority)) return Sys::fail(d::EFAULT_);
+      if (!priority || priority > 11) return Sys::fail(d::EINVAL_);
+      state.priority = priority;
+      return Sys::ok(0);
+    }
+    case 8:  // LOCK_SESSION_TO_PROC
+      state.locked_to = getpid();
+      return Sys::ok(0);
+    default:
+      return Sys::fail(d::ENOTSUP_);
+  }
+}
 
 Sys necp_action(const uint64_t* a) {
   const int fd = static_cast<int>(a[0]);
@@ -3705,6 +3998,11 @@ Sys necp_action(const uint64_t* a) {
   size_t size = a[5];
   if (a[3] && !vm::range_in_guest(a[2], a[3])) return Sys::fail(d::EFAULT_);
   if (size && !vm::range_in_guest(a[4], size)) return Sys::fail(d::EFAULT_);
+  if (a[1] == 8) {  // COPY_AGENT
+    if (!id || a[3] != 16 || !buf) return Sys::fail(d::EINVAL_);
+    int error = copy_agent(id, buf, size);
+    return error ? Sys::fail(error) : Sys::ok();
+  }
   if (a[1] == 9) {  // COPY_INTERFACE
     // struct necp_interface_details (XNU bsd/net/necp.h): the name is IFXNAMSIZ (24) bytes.
     // type is the functional type (IFRTYPE_FUNCTIONAL_*: 1 loopback, 3 Wi-Fi).
@@ -3717,13 +4015,16 @@ Sys necp_action(const uint64_t* a) {
     uint32_t req_index = 0;
     memcpy(&req_index, id, sizeof req_index);
     Interface iface{};
-    if (req_index == kInterfaceIndex) {
+    if (req_index == kInterfaceIndex || req_index == 5) {
       auto& state = *owner->state;
       if (!state.nclients || g_route_source < 0) refresh_route();
       shm::Hold hold(state.lock);
-      uint32_t flags = state.route.routed() ? 0x1400u : 0u;
-      if (state.route.expensive()) flags |= 1;
-      iface = {"en0", kInterfaceIndex, state.generation, state.route.functional_type(), 0, flags, 1500};
+      const auto& path = req_index == 5 ? state.paths.other : state.paths.en0;
+      if (req_index == 5 && !path.addr) return Sys::fail(d::ENOENT_);
+      uint32_t flags = path.routed() ? 0x1400u : 0u;
+      if (path.expensive()) flags |= 1;
+      iface = {"en0", req_index, state.generation, path.functional_type(), 0, flags, 1500};
+      if (req_index == 5) strcpy(iface.name, state.paths.other_name());
     }
     else if (req_index == 1) iface = {"lo0", 1, 1, 1, 0, 0, 16384};
     else return Sys::fail(d::ENOENT_);
@@ -3755,6 +4056,20 @@ Sys necp_action(const uint64_t* a) {
     case 1: {  // ADD
       if (clients.size() == std::size(state.client)) return Sys::fail(d::ENOMEM_);
       NecpClient c{};
+      c.parameters.uid = proc::cred().euid;
+      for (size_t pos = 0; pos + 5 <= size;) {
+        uint8_t type = buf[pos];
+        uint32_t len;
+        memcpy(&len, buf + pos + 1, 4);
+        pos += 5;
+        if (len > size - pos) return Sys::fail(d::EINVAL_);
+        if (type == 3) {
+          if (len > sizeof c.parameters.domain ||
+              (len == sizeof c.parameters.domain && buf[pos + len - 1])) return Sys::fail(d::EINVAL_);
+          memcpy(c.parameters.domain, buf + pos, len);
+        } else if (type == 9 && len == 4) memcpy(&c.parameters.bound, buf + pos, 4);
+        pos += len;
+      }
       if (!fill_random(c.id, 16)) return Sys::fail(d::EIO_);
       c.id[9] &= ~1;
       memcpy(id, c.id, 16);
@@ -3785,7 +4100,7 @@ Sys necp_action(const uint64_t* a) {
       if (!c) return Sys::fail(d::ENOENT_);
       if (action != 4 && c->read) return Sys::ok();  // nothing new
       uint8_t out[kNecpResultMax];
-      size_t n = necp_result(c->id, state.route.routed(), state.generation, out);
+      size_t n = necp_result(*c, state.paths, state.generation, out);
       if (size < n) {
         if (action == 26) c->read = true;
         state.sync(fd);
@@ -4050,10 +4365,10 @@ void necp_route_event() {
 }
 
 bool net_ctl_fd(int fd) {
-  if (!g_has_nstat.load(std::memory_order_acquire) || fd < 0) return false;
+  if (!g_has_ctl_handlers.load(std::memory_order_acquire) || fd < 0) return false;
   std::lock_guard<std::mutex> lock(g_ctl_lock);
   for (const auto& s : g_ctl_sockets)
-    if (s.fd == fd && s.ctl_id == kNstatCtlId) return true;
+    if (s.fd == fd && (s.ctl_id == kNstatCtlId || s.ctl_id == kAgentCtlId)) return true;
   return false;
 }
 
@@ -4062,6 +4377,24 @@ Sys net_ctl_write(int fd, const void* buf, size_t len) {
   if (!buf && len) return Sys::fail(d::EFAULT_);
   std::lock_guard<std::mutex> lock(g_ctl_lock);
   for (auto& s : g_ctl_sockets) {
+    if (s.fd == fd && s.ctl_id == kAgentCtlId) {
+      // Legacy netagent datagrams carry a message id echoed by the kernel.
+      struct Header { uint8_t op, flags; uint16_t pad; uint32_t id, error, length; } h;
+      if (len < sizeof h || s.agent.multiple) return Sys::fail(d::EINVAL_);
+      memcpy(&h, buf, sizeof h);
+      if (h.op < kAgentRegister || h.op > kAgentUpdate) h.error = 2;
+      else if (h.length != len - sizeof h) h.error = 3;
+      else {
+        auto* payload = static_cast<uint8_t*>(const_cast<void*>(buf)) + sizeof h;
+        int err = agent_option(s.agent, h.op, payload, h.length, false);
+        h.error = !err ? 0 : err == d::ENOENT_ ? 4 : err == d::EEXIST_ ? 5 :
+                  h.op == kAgentUpdate ? 6 : 3;
+      }
+      h.flags = 1;
+      h.length = 0;
+      if (send(s.peer, &h, sizeof h, MSG_DONTWAIT | MSG_NOSIGNAL) < 0) return host(-1);
+      return Sys::ok(len);
+    }
     if (s.fd == fd && s.ctl_id == kNstatCtlId) {
       ntstat::handle_message(s, static_cast<const uint8_t*>(buf), len);
       return Sys::ok(len);
@@ -4096,6 +4429,17 @@ uint32_t net_guest_ifindex_to_host(uint32_t gif) { return guest_ifindex_to_host(
 uint32_t net_host_ifindex_to_guest(uint32_t hif) { return host_ifindex_to_guest(hif); }
 
 void net_fd_closed(int fd) {
+  if (have_policy_fds) {
+    std::lock_guard<std::mutex> lock(g_necp_lock);
+    auto it = std::find_if(policy_fds.begin(), policy_fds.end(), [fd](auto p) { return p.first == fd; });
+    if (it != policy_fds.end()) {
+      uint64_t session = it->second;
+      policy_fds.erase(it);
+      have_policy_fds = !policy_fds.empty();
+      if (std::none_of(policy_fds.begin(), policy_fds.end(), [session](auto p) { return p.second == session; }))
+        apply_agent_policies(session, nullptr, 0);
+    }
+  }
   set_inert_ctl(fd, false);
   ctl_close(fd);
   meta_close(fd);
@@ -4119,8 +4463,12 @@ void net_fd_closed(int fd) {
 
 void necp_duplicated(int from, int to, bool clofork, bool fileport) {
   meta_duplicate(from, to);
-  if (!g_has_necp || from == to) return;
+  if (g_has_routes && from != to) wifi::duplicate_route(from, to);
+  if (from == to || (!g_has_necp && !have_policy_fds)) return;
   std::lock_guard<std::mutex> lock(g_necp_lock);
+  for (auto p : policy_fds) {
+    if (p.first == from) { policy_fds.emplace_back(to, p.second); break; }
+  }
   if (auto* desc = necp_descriptor(from)) desc->fds.push_back({to, clofork, fileport});
 }
 
@@ -4158,7 +4506,7 @@ void necp_reset(NecpReset how) {
       for (const auto& s : g_ctl_sockets)
         if (s.peer >= 0) close(s.peer);
       g_ctl_sockets.clear();
-      g_has_nstat.store(false, std::memory_order_release);
+      g_has_ctl_handlers.store(false, std::memory_order_release);
     }
   }
   if (!g_has_necp) return;
@@ -4296,6 +4644,75 @@ bool query_dnsproxyd_stream(int fd, const char* name, size_t name_len, uint8_t* 
 // The static NDK resolver cannot query this phone's DNS. Use Android's resolver
 // socket for AF_INET / SOCK_STREAM results, with the app's default network,
 // falling back to /etc/resolv.conf UDP DNS queries on standard Linux hosts.
+Sys mdns(const uint64_t* a) {
+  if (a[4]) {
+    char request[34]{};
+    if (a[5] < 2 || a[5] >= sizeof request) return Sys::fail(d::EINVAL_);
+    if (!copy_in(request, a[4], a[5])) return Sys::fail(d::EFAULT_);
+    if (request[0] != '+' && request[0] != '-') return Sys::fail(d::EINVAL_);
+    return wifi::browse_service(request + 1, request[0] == '+') ? Sys::ok() : Sys::fail(d::EINVAL_);
+  }
+  size_t cap = 0;
+  if (!copy_in(&cap, a[3], sizeof cap)) return Sys::fail(d::EFAULT_);
+  size_t out_len = 0;
+  if (a[2] && cap >= sizeof(wifi::DiscoveryEntry)) {
+    size_t count = std::min<size_t>(cap / sizeof(wifi::DiscoveryEntry), 64);
+    wifi::DiscoveryEntry entries[64] = {};
+    count = wifi::list_discovery(entries, count);
+    out_len = count * sizeof(wifi::DiscoveryEntry);
+    if (out_len && !copy_out(a[2], entries, out_len)) return Sys::fail(d::EFAULT_);
+  }
+  if (!copy_out(a[3], &out_len, sizeof out_len)) return Sys::fail(d::EFAULT_);
+  return Sys::ok();
+}
+
+Sys p2p(const uint64_t* a) {
+  if (a[4]) {
+    char text[160] = {};
+    size_t len = std::min<size_t>(a[5], sizeof(text) - 1);
+    if (len == 0 || !copy_in(text, a[4], len)) return Sys::fail(d::EFAULT_);
+    char* save = nullptr;
+    char* cmd = strtok_r(text, " \t\r\n", &save);
+    if (!cmd) return Sys::fail(d::EINVAL_);
+    auto parse_bssid = [](const char* s, uint8_t out[6]) {
+      unsigned b[6] = {};
+      if (!s || sscanf(s, "%x:%x:%x:%x:%x:%x", &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) != 6)
+        return false;
+      for (int i = 0; i < 6; ++i) out[i] = static_cast<uint8_t>(b[i]);
+      return true;
+    };
+    uint32_t op = 0, arg = 0;
+    uint8_t bssid[6] = {};
+    const char* ssid = nullptr;
+    const char* pass = nullptr;
+    if (!strcmp(cmd, "discover")) op = wifi::kCmdP2pDiscover;
+    else if (!strcmp(cmd, "stop-discover")) op = wifi::kCmdP2pStopDiscover;
+    else if (!strcmp(cmd, "start-group")) {
+      op = wifi::kCmdP2pStartGroup;
+      ssid = strtok_r(nullptr, " \t\r\n", &save);
+      pass = strtok_r(nullptr, " \t\r\n", &save);
+      arg = 15;
+    } else if (!strcmp(cmd, "stop-group")) op = wifi::kCmdP2pStopGroup;
+    else if (!strcmp(cmd, "query")) op = wifi::kCmdP2pQuery;
+    else if (!strcmp(cmd, "connect")) {
+      op = wifi::kCmdP2pConnect;
+      const char* mac = strtok_r(nullptr, " \t\r\n", &save);
+      const char* intent = strtok_r(nullptr, " \t\r\n", &save);
+      if (!parse_bssid(mac, bssid)) return Sys::fail(d::EINVAL_);
+      arg = intent ? static_cast<uint32_t>(atoi(intent)) : 0;
+    } else return Sys::fail(d::EINVAL_);
+    return wifi::enqueue_p2p_command(op, arg, bssid, ssid, pass) ? Sys::ok() : Sys::fail(d::ENOTCONN_);
+  }
+  size_t cap = 0;
+  if (!copy_in(&cap, a[3], sizeof cap)) return Sys::fail(d::EFAULT_);
+  wifi::P2pInfo info{};
+  wifi::p2p_info(&info);
+  size_t out_len = cap >= sizeof info ? sizeof info : 0;
+  if (out_len && !copy_out(a[2], &info, out_len)) return Sys::fail(d::EFAULT_);
+  if (!copy_out(a[3], &out_len, sizeof out_len)) return Sys::fail(d::EFAULT_);
+  return Sys::ok();
+}
+
 Sys resolve4(const uint64_t* a) {
   if (!a[5] || a[5] > 254) return Sys::fail(d::EINVAL_);
   char name[256] = {};
@@ -4321,6 +4738,20 @@ Sys resolve4(const uint64_t* a) {
       if (cap >= 4) {
         out_len = 4;
         if (!copy_out(a[2], &literal, 4) || !copy_out(a[3], &out_len, sizeof out_len))
+          return Sys::fail(d::EFAULT_);
+      }
+      return Sys::ok();
+    }
+  }
+
+  // Host-discovered Bonjour services resolve their .local hostnames from ikernel's
+  // mDNS table before falling back to Android's resolver.
+  if (tlen > 0 && tlen < sizeof trimmed) {
+    uint32_t mdns_addr = 0;
+    if (wifi::resolve_mdns(name, a[5], &mdns_addr)) {
+      if (cap >= 4) {
+        out_len = 4;
+        if (!copy_out(a[2], &mdns_addr, 4) || !copy_out(a[3], &out_len, sizeof out_len))
           return Sys::fail(d::EFAULT_);
       }
       return Sys::ok();
@@ -4533,6 +4964,19 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       bool dgram = !e && local_dgram(fd);
       int sflags = MSG_NOSIGNAL | message_flags(a[3]) | (is_inert_ctl(fd) || dgram ? MSG_DONTWAIT : 0);
       auto send = [&] {
+        if (a[4] && !lo_routed(addr)) {
+          if (uint32_t index = local_link_index(fd, addr.ptr())) {
+            iovec iov{gp<void>(a[1]), a[2]};
+            msghdr msg{};
+            msg.msg_name = addr.ptr();
+            msg.msg_namelen = addr.len;
+            msg.msg_iov = &iov;
+            msg.msg_iovlen = 1;
+            DatagramLink link;
+            link.apply(msg, index);
+            return sendmsg(fd, &msg, sflags);
+          }
+        }
         return sendto(fd, gp<void>(a[1]), a[2], sflags, a[4] ? addr.ptr() : nullptr, a[4] ? addr.len : 0);
       };
       long r = -1;
@@ -4598,6 +5042,8 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
     case B_getsockopt: case B_setsockopt:
       *out = socket_option(fd, a, n == B_getsockopt);
       return true;
+    case B_necp_session_open: *out = necp_session_open(); return true;
+    case B_necp_session_action: *out = necp_session_action(a); return true;
     case B_necp_open: *out = necp_open(); return true;
     case B_necp_client_action: *out = necp_action(a); return true;
     default: return false;

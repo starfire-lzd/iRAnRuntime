@@ -8,6 +8,10 @@
 // Private RuntimeManager protocol. Handles are valid within one bootstrap namespace.
 #define RB_SCENE_SERVICE "dev.iosruntime.scene-host"
 enum { RB_QUERY = 5200, RB_SUBSCRIBE, RB_CANCEL, RB_ACQUIRE, RB_RELEASE, RB_RESPONSE, RB_CHANGE };
+// Fire-and-forget RuntimeManager request: payload is a NUL-terminated bundle id.
+enum { RB_LAUNCH_APP = 5210, RB_LAUNCH_PAYLOAD_MAX = 512 };
+// Internal query used by the scene host to locate a just-launched alternate app.
+enum { RB_QUERY_ALT = 5220 };
 enum { RB_APP = 1, RB_HOST = 2 };
 enum { RB_RUNNING = 1, RB_FOREGROUND, RB_EXITED };
 

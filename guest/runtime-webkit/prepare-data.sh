@@ -43,10 +43,12 @@ group() {
 account root 0 0 /var/root /bin/sh
 account mobile 501 501 /var/mobile /bin/sh
 account _installd 33 33 /var/installd /usr/bin/false
+account _iconservices 276 276 /var/db/iconservices /usr/bin/false
 account nobody -2 -2 /var/empty /usr/bin/false
 group wheel 0 root
 group mobile 501 mobile
 group _installd 33 _installd
+group _iconservices 276 _iconservices
 group nobody -2 nobody
 
 # Empty first-boot persona manifest as initialized by iDroid tools/fwprep/data.go.

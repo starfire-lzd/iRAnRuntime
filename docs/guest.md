@@ -14,7 +14,7 @@
 | `mobilegestalt-helper/` | 回答显示规格和设备能力等有限的 MobileGestalt XPC 查询。 |
 | `runtime-board/` | 通过管理器的进程状态提供启动应用所需的 RunningBoard XPC 子集。 |
 | `runtime-display/` | 回答 BackBoard 主屏尺寸、比例等查询的最小显示服务。 |
-| `runtime-location/` | 将 `location.m` 连接到 Android 定位和罗盘；编译为注入应用的动态库。 |
+| `runtime-location/` | 将 `location.m` 连接到 Android 定位、罗盘、CoreMotion 运动与气压计；编译为注入应用的动态库。 |
 | `runtime-manager/` | 管理客体进程、bootstrap 服务注册与查找、按需启动及 persona。 |
 | `runtime-render/` | 使用原生 QuartzCore 建立独立渲染服务及虚拟显示，含原生显示联调脚本。 |
 | `runtime-scene-host/` | 管理前台应用场景，将应用窗口接入原生 BackBoard 的显示与输入链。 |
@@ -24,7 +24,7 @@
 
 ## APK 与高德启动路径
 
-[app/build.gradle](../app/build.gradle) 的 `preBuild` 构建内核和五项客体资产：
+[app/build.gradle](../app/build.gradle) 的 `preBuild` 覆盖内核、图形组件、客体服务及资源打包。下表列出其中五项基础资产，完整构建关系见[构建说明](build.md)。
 
 | Gradle 任务 | APK 资产 |
 | --- | --- |
@@ -36,7 +36,9 @@
 
 这些资产生成在 `app/build/generated/guest/assets/`。普通宿主的 Run guest app 路径使用上述服务；定位库通过管理器的 `--app-env DYLD_INSERT_LIBRARIES=...` 仅注入应用。
 
-高德的原生场景路径由 [run-amap.sh](../scripts/run-amap.sh) 调用 [test-backboard.sh](../guest/runtime-render/test-backboard.sh)，另行构建管理器、trustd、定位库、DNS、scene host、RunningBoard 和 MobileGestalt helper。它使用固件原生 BackBoard 显示与合成，连接 GPU host 时，`AMapiPhone` 和 BackBoard 均使用 GPU，采用 FP16 帧缓冲并保留原生计算模糊路径，Android 查看器通过 AHardwareBuffer 零拷贝显示。系统资源包含同版本固件的 FeatureFlags 和原生材质框架，应用通过 `BSServiceDomains` 获取场景初始化上下文与安全区。独立的 RuntimeDisplay 和 RuntimeRender 不承担这条路径的显示服务。脚本还使用 `runtime-webkit/prepare-data.sh` 初始化 Data，以及 `runtime-render/EventProcessorConfiguration.plist` 配置原生触摸事件处理。
+日常测试从[APK 首页](amap-desktop.md)进入。高德的原生场景路径由 BackBoard 显示与合成，AMapiPhone 和 BackBoard 连接 GPU host，使用 FP16 帧缓冲，Android 面板通过 AHardwareBuffer 显示。独立 RuntimeDisplay 和 RuntimeRender 用于其他显示路径。
+
+[run-amap.sh](../scripts/run-amap.sh) 的隔离捕获路径调用 [test-backboard.sh](../guest/runtime-render/test-backboard.sh)，通过 `runtime-webkit/prepare-data.sh` 初始化 Data，使用 `runtime-render/EventProcessorConfiguration.plist` 配置触摸。各入口的输入与设备影响见[测试说明](testing.md)。
 
 ## 构建
 
@@ -48,9 +50,9 @@
 ./gradlew :app:assembleDebug --offline
 ```
 
-输出为 `app/build/outputs/apk/debug/app-debug.apk`，内核为 `app/build/ikernel/ikernel`。`--offline` 要求 Gradle 插件和依赖已缓存；首次构建可移除此参数。构建 APK 不需要固件或 IPA，也不会自动构建 GPU 运行库。
+输出为 `app/build/outputs/apk/debug/app-debug.apk`，内核为 `app/build/ikernel/ikernel`。`--offline` 要求 Gradle 插件和依赖已缓存；首次构建可移除此参数。当前 APK 打包需要[本地固件、IPA 和 GPU 输入](dependencies.md)，Gradle 构建 GPU 运行库。
 
-只构建 APK 使用的客体资产：
+单独验证表中五项资产时可执行以下命令。
 
 ```sh
 ./gradlew :app:buildRuntimeManager :app:buildRuntimeDisplay \
@@ -72,7 +74,7 @@ guest/mobilegestalt-helper/build.sh build/guest/MobileGestaltHelper
 guest/runtime-xpc/build.sh "$PWD/build/guest/runtime-xpc"
 ```
 
-DNS 没有独立 `build.sh`；与高德启动脚本相同的编译、签名方式为：
+DNS 由 `:app:buildRuntimeDns` 调用 [build-runtime-dns.sh](../scripts/build-runtime-dns.sh) 构建。单独诊断编译和签名时可参考以下命令。
 
 ```sh
 mkdir -p build/guest
@@ -95,6 +97,6 @@ python3 -m unittest discover -s tests/ikernel
 
 构建与签名只能证明产物可生成。客体运行测试还需要选定的 arm64 Android 设备、adb、已部署的 ikernel、准备后的固件根目录和原生系统服务。相关入口包括 [test-runtime.sh](../tools/ikernel/test-runtime.sh)、[runtime-render/test.sh](../guest/runtime-render/test.sh) 和 [test-location-service.sh](../tests/ikernel/test-location-service.sh)；它们会操作设备，不能作为纯本机测试运行。定位测试需要 Android viewer 位于前台并已获使用期间定位权限。
 
-高德需要使用者有权使用的未加密 IPA、完整系统资源和匹配的 GPU host、驱动及客体 bundle。输入约定见 [local/README.md](../local/README.md)，GPU 构建见 [tools/gpu/README.md](../tools/gpu/README.md)，启动与保留 Data 复跑见 [项目 README](../README.md)。默认 APK 内的五项资产不等于上述系统资源和 GPU 已部署。
+高德需要使用者有权使用的未加密 IPA、完整系统资源和匹配的 GPU host、驱动及客体 bundle。输入约定见 [local/README.md](../local/README.md)，GPU 构建见 [tools/gpu/README.md](../tools/gpu/README.md)，启动与保留 Data 复跑见 [项目 README](../README.md)。组件编译结果与 APK 设备验收分别记录。
 
 固件、官方库、IPA、应用 Data、日志和构建产物留在 Git 忽略目录；自研客体源码、接口声明、权限配置和构建脚本进入版本控制。

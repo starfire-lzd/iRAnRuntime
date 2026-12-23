@@ -8,6 +8,7 @@ def guestAssets = layout.buildDirectory.dir('generated/guest/assets')
 def managerFile = guestAssets.map { it.file('RuntimeManager') }
 def displayFile = guestAssets.map { it.file('RuntimeDisplay') }
 def renderFile = guestAssets.map { it.file('RuntimeRender') }
+def carplayFile = guestAssets.map { it.file('runtime-carplay') }
 
 android {
     namespace 'dev.iosruntime.ikernel'
@@ -88,6 +89,16 @@ def buildTrust = tasks.register('buildRuntimeTrust', Exec) {
     outputs.file guestAssets.get().file('RuntimeTrust')
 }
 
+def buildRuntimeCarplay = tasks.register('buildRuntimeCarplay', Exec) {
+    workingDir rootProject.projectDir
+    commandLine 'bash', 'guest/runtime-carplay/build.sh', carplayFile.get().asFile
+    inputs.dir rootProject.file('guest/runtime-carplay')
+    outputs.file carplayFile
+    doFirst {
+        guestAssets.get().asFile.mkdirs()
+    }
+}
+
 def buildLocation = tasks.register('buildRuntimeLocation', Exec) {
     workingDir rootProject.projectDir
     commandLine 'bash', 'guest/runtime-location/build.sh', guestAssets.get().file('libRuntimeLocation.dylib').asFile
@@ -96,16 +107,58 @@ def buildLocation = tasks.register('buildRuntimeLocation', Exec) {
     outputs.file guestAssets.get().file('libRuntimeLocation.dylib')
 }
 
+def buildCarplayPrompt = tasks.register('buildRuntimeCarPlayPrompt', Exec) {
+    workingDir rootProject.projectDir
+    commandLine 'bash', 'guest/runtime-carplay-prompt/build.sh', guestAssets.get().file('runtime-carplay-prompt').asFile
+    inputs.dir rootProject.file('guest/runtime-carplay-prompt')
+    outputs.file guestAssets.get().file('runtime-carplay-prompt')
+    doFirst {
+        guestAssets.get().asFile.mkdirs()
+    }
+}
+
+def buildCarplayPairing = tasks.register('buildRuntimeCarPlayPairing', Exec) {
+    workingDir rootProject.projectDir
+    commandLine 'bash', 'guest/runtime-carplay-pairing/build.sh', guestAssets.get().file('libRuntimeCarPlayPairing.dylib').asFile
+    inputs.dir rootProject.file('guest/runtime-carplay-pairing')
+    outputs.file guestAssets.get().file('libRuntimeCarPlayPairing.dylib')
+    doFirst {
+        guestAssets.get().asFile.mkdirs()
+    }
+}
+
+def carplayLibraries = ['Session', 'Service'].collect { component ->
+    def directory = "guest/runtime-carplay-${component.toLowerCase()}"
+    def library = guestAssets.get().file("libRuntimeCarPlay${component}.dylib").asFile
+    tasks.register("buildRuntimeCarPlay${component}", Exec) {
+        workingDir rootProject.projectDir
+        commandLine 'bash', "${directory}/build.sh", library
+        inputs.dir rootProject.file(directory)
+        outputs.file library
+        doFirst { library.parentFile.mkdirs() }
+    }
+}
+
+def buildCarplayTouch = tasks.register('buildRuntimeTouch', Exec) {
+    workingDir rootProject.projectDir
+    commandLine 'bash', 'guest/runtime-carplay-touch/build.sh', guestAssets.get().file('libRuntimeTouch.dylib').asFile
+    inputs.dir rootProject.file('guest/runtime-carplay-touch')
+    outputs.file guestAssets.get().file('libRuntimeTouch.dylib')
+    doFirst {
+        guestAssets.get().asFile.mkdirs()
+    }
+}
+
 tasks.named('preBuild') {
-    dependsOn buildIkernel, buildManager, buildDisplay, buildRender, buildTrust, buildLocation
+    dependsOn buildIkernel, buildManager, buildDisplay, buildRender, buildTrust, buildLocation, buildRuntimeCarplay, buildCarplayTouch, buildCarplayPairing, buildCarplayPrompt
 }
 
 def localSettings = new Properties()
 if (rootProject.file('local.properties').exists()) {
     rootProject.file('local.properties').withInputStream { localSettings.load(it) }
 }
-def gpuSources = providers.environmentVariable('IDROID_GPU_SRC')
-        .orElse(localSettings.getProperty('gpu.src.dir', rootProject.file('tools/gpu/work/src').path)).get()
+def gpuSources = rootProject.file(providers.environmentVariable('IDROID_GPU_SRC')
+        .orElse(localSettings.getProperty('gpu.src.dir', rootProject.file('tools/gpu/work/src').path)).get()).absolutePath
 def gpuNativeFiles = layout.buildDirectory.dir('generated/gpu/jni/arm64-v8a')
 android.sourceSets.main.jniLibs.srcDir(layout.buildDirectory.dir('generated/gpu/jni'))
 def buildAmapGpu = tasks.register('buildAmapGpu', Exec) {
@@ -170,8 +223,40 @@ tasks.named('preBuild') { dependsOn buildAmapGpu, sceneHost, board, gestalt, dns
 def runtimeAssets = layout.buildDirectory.dir('generated/runtime/assets')
 android.sourceSets.main.assets.srcDir(runtimeAssets)
 android.androidResources.noCompress += ['rtd']
+def wirelessServices = [
+    'runtime-installer': 'runtime-manager/build-installer.sh',
+    'runtime-acc-transport': 'runtime-acc-transport/build.sh',
+    'runtime-ea-consumer': 'runtime-ea-consumer/build.sh',
+    'libRuntimeVideo.dylib': 'runtime-video/build.sh'
+].collect { binary, script ->
+    tasks.register("build" + binary.split('[-.]').collect { it.capitalize() }.join(''), Exec) {
+        workingDir rootProject.projectDir
+        inputs.dir rootProject.file("guest/$script").parentFile
+        inputs.dir rootProject.file("guest/entitlements")
+        outputs.file guestAssets.get().file(binary)
+        doFirst { guestAssets.get().asFile.mkdirs() }
+        commandLine 'bash', "guest/$script", guestAssets.get().file(binary).asFile
+    }
+}
+
+def prepareFirmwareTool = tasks.register('buildHostFwprep', Exec) {
+    workingDir rootProject.projectDir
+    inputs.dir rootProject.file('tools/fwprep')
+    inputs.file rootProject.file('scripts/build-fwprep.sh')
+    outputs.file rootProject.file('build/host/fwprep')
+    def tools = rootProject.file('build/toolchain')
+    if (new File(tools, 'go/bin/go').isFile()) {
+        environment 'GOROOT', "$tools/go"
+        environment 'GOCACHE', "$tools/cache"
+        environment 'GOMODCACHE', "$tools/mod"
+        environment 'PATH', "$tools/go/bin:" + System.getenv('PATH')
+    }
+    commandLine 'bash', 'scripts/build-fwprep.sh', 'host'
+}
+
 def packageRuntimeAssets = tasks.register('packageRuntimeAssets', Exec) {
-    dependsOn buildManager, buildTrust, buildLocation, sceneHost, board, gestalt, dns, gpuBundle
+    dependsOn buildManager, buildTrust, buildLocation, buildRuntimeCarplay, buildCarplayTouch, buildCarplayPairing, buildCarplayPrompt, carplayLibraries, sceneHost, board, gestalt, dns, gpuBundle
+    dependsOn wirelessServices, prepareFirmwareTool
     outputs.dir runtimeAssets
     // The packager compares file metadata and only recompresses changed inputs.
     outputs.upToDateWhen { false }
@@ -181,3 +266,9 @@ def packageRuntimeAssets = tasks.register('packageRuntimeAssets', Exec) {
             rootProject.file(providers.gradleProperty('runtimeAmapIpa').getOrElse('local/apps/amap.ipa'))
 }
 tasks.named('preBuild') { dependsOn packageRuntimeAssets }
+
+// Zipflinger cannot update an existing APK with offsets beyond 2 GiB.
+// Rebuild the final archive while keeping compiled code and packed assets incremental.
+tasks.matching { it.name == 'packageDebug' }.configureEach {
+    outputs.upToDateWhen { false }
+}

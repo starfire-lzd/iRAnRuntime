@@ -1,26 +1,25 @@
-# 高德桌面入口
+# AndroidRuntime 测试 APK
 
-Debug APK 包含固件、苹果共享缓存、高德 IPA、客体服务、内核与 GPU 组件。安装后点击“高德地图（iOS）”即可启动，无需另行部署设备目录。
+构建、安装和入口见 [README](../README.md#构建和安装)。Debug APK 包含固件、共享缓存、高德、无线桌面、客体服务、内核和 GPU 组件。
 
-## 构建与安装
+本页记录当前 Debug 变体。公共代码迁移与正式入口见[首页设计](android-app.md)。动态安装和升级见[应用管理](application.md)。
 
-本机提供 `local/firmware/root`、`local/apps/amap.ipa` 和 `local/gpu/driver`。通过 `IDROID_GPU_SRC` 或 `local.properties` 的 `gpu.src.dir` 指定 reims-vgpu 与 metal2vulkan 源码的父目录。Gradle 编译 GPU host、运行库、shader 编译器和客体服务，并将匹配的驱动一起打包。
+## 启动方式
 
-```sh
-./gradlew :app:assembleDebug
-adb -s "$ANDROID_SERIAL" install -r app/build/outputs/apk/debug/app-debug.apk
-```
+测试首页在同一进程内管理两个工作区。高德直接启动手机主屏，无线桌面使用外接显示工作区并同时注册高德。Gradle 从同一份 launchd 服务目录生成两个启动器。APK 自行启动显示、音频、Wi-Fi、蓝牙和 MediaCodec 通道，连接确认由手机界面处理。
 
-本地固件目录可通过 `-PruntimeFirmwareRoot=/path/to/root` 指定，IPA 可通过 `-PruntimeAmapIpa=/path/to/amap.ipa` 指定。苹果固件和 IPA 保留在 Git 忽略目录。
+## 无线连接
 
-## 增量释放
+首次启动无线桌面时，如果 Android 未返回本机蓝牙地址，在手机设置中搜索「蓝牙地址」，填写手机的地址并点「保存并启动」。接收端和 Wi-Fi 的地址都不能用于此处。需要修改时，先停止运行，再点首页的「本机蓝牙地址」。
 
-`assets/runtime-manifest.json` 记录受管理文件的路径、类型、大小、修改时间、权限和符号链接目标。文件分别压缩保存。首次启动释放至 `files/amap/root`；以后根据随包清单、已安装清单和目标文件状态，只释放新增、变更或缺失文件。升级移除的受管理文件会删除，运行产生的用户数据保留。清单在本轮释放完成后更新。
+覆盖安装后若 MacPlay 提示蓝牙重连超时，可能是接收端缓存的 RFCOMM 通道与手机重新分配的通道不一致。保持无线桌面运行，关闭再打开手机蓝牙，等蓝牙恢复后重新启动接收。此操作会短暂断开其他蓝牙设备。
 
-覆盖安装后，正在运行的服务自动恢复并使用新 APK 中的内核与 GPU 程序。应用数据容器标识保持固定，后续覆盖安装继续使用同一份数据。卸载 APK 会删除应用私有数据。
+## 数据和升级
 
-日志复用 `files/amap/run/{guest,gpu}.log`。小米 15 使用系统 Vulkan；K70 的 SM8550 使用随包 Turnip。桌面入口、`scripts/run-amap.sh` 和 `scripts/resume-amap.sh` 的显示模式使用同一个前台服务，面板控制端口为 39784。按 Home 返回桌面后再次打开图标可恢复显示。
+应用目录为 `files/amap/root`。安装清单根据路径、文件类型、大小、权限及修改时间更新资源。高德的应用容器和数据容器使用固定标识。用户偏好及应用数据在首次启动时初始化，覆盖安装保留，卸载时清除。
+
+`files/amap/run/aks.key` 与 Guest 钥匙串配套保存，清理日志时保留此文件。日志位于 `files/amap/run/`，包含 `guest.log` 和 `gpu.log` 或 `gpu-turnip.log`。K70 使用随包 Turnip 驱动。单独启动高德的画幅为 1170×2532，无线桌面的主屏为 1280×720。接收端画面由外接显示会话协商。
 
 ## 已知限制
 
-当前固件准备目录含约 5.82 GiB dyld 共享缓存。压缩打包不等于最小依赖裁剪。桌面入口随 Debug APK 提供，客体画幅为 1170×2532。FP16 帧缓冲并关闭计算模糊与 backdrop compute，背景材质效果会有差异。定位权限需在手机上授予。
+完整固件包含约 5.82 GiB 的 dyld 共享缓存，设备需要为 APK 和解压后的文件预留空间。手机主屏与无线接收端应分别验收，主屏出现地图不能证明外接场景已经显示。

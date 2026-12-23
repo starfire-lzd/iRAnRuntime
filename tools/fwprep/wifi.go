@@ -26,7 +26,7 @@ func wifiCmd(args []string) error {
 	if *root == "" || fl.NArg() != 0 {
 		usage()
 	}
-	return syncWifiService(*root, !*remove)
+	return configureWifiService(*root, !*remove, !*remove)
 }
 
 // syncWifiService registers or removes Setup:/Network/Service/dev.idroid.en0 in iOS's
@@ -34,16 +34,28 @@ func wifiCmd(args []string) error {
 // State:/Network/Service/dev.idroid.en0/IPv4 as en0's primary IPv4 service.
 // On a first boot before iOS creates preferences.plist, this is a no-op.
 func syncWifiService(root string, enable bool) error {
+	return configureWifiService(root, enable, false)
+}
+
+// A standalone runtime root starts without a preferences database or a first-boot assistant.
+func configureWifiService(root string, enable, bootstrap bool) error {
 	path := filepath.Join(root, scPrefsRelPath)
 	raw, err := os.ReadFile(path)
-	if err != nil {
-		if os.IsNotExist(err) {
+	doc := map[string]any{}
+	fresh := os.IsNotExist(err)
+	if fresh {
+		if !bootstrap {
 			return nil
 		}
+		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+			return err
+		}
+		const id = "dev.idroid.default"
+		doc["CurrentSet"] = "/Sets/" + id
+		doc["Sets"] = map[string]any{id: map[string]any{"UserDefinedName": "Automatic"}}
+	} else if err != nil {
 		return err
-	}
-	doc := map[string]any{}
-	if _, err := plist.Unmarshal(raw, &doc); err != nil {
+	} else if _, err := plist.Unmarshal(raw, &doc); err != nil {
 		return fmt.Errorf("read %s: %w", scPrefsRelPath, err)
 	}
 	curSet, _ := doc["CurrentSet"].(string)
@@ -180,6 +192,9 @@ func syncWifiService(root string, enable bool) error {
 	out, err := plist.Marshal(doc, plist.BinaryFormat)
 	if err != nil {
 		return fmt.Errorf("marshal %s: %w", scPrefsRelPath, err)
+	}
+	if fresh {
+		return writeFileAtomicMode(path, out, 0644)
 	}
 	st, err := os.Stat(path)
 	if err != nil {

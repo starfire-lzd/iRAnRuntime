@@ -12,11 +12,13 @@ BOOL CLLocationCoordinate2DIsValid(CLLocationCoordinate2D coordinate) {
 // on its UI thread; the host delivers them on the guest main run loop.
 int (*iosruntime_location_request)(int);
 bool (*iosruntime_cached_location)(double *);
-enum { Authorization, Services, Precise, Request, Start, Stop, HasCompass, CompassOn, CompassOff };
+enum { Authorization, Services, Precise, Request, Start, Stop, HasCompass, CompassOn, CompassOff,
+       MotionOn, MotionOff, AltimeterOn, AltimeterOff };
 static NSHashTable *watchers, *subscribers, *compasses;
 static char headingBodyKey, headingOrientationKey, lastHeadingKey;
 static char lastLocationKey, onceKey, reportedStatusKey, sourceKey;
 static char activityKey, pausesKey, allowsBackgroundKey, showsIndicatorKey, headingFilterKey;
+static char desiredAccuracyKey, distanceFilterKey, externalGNSSKey;
 
 static NSHashTable *table(NSHashTable **slot) {
   if (!*slot)
@@ -168,14 +170,56 @@ static void notifyAuthorization(CLLocationManager *manager) {
     [delegate locationManager:manager didChangeAuthorizationStatus:status];
 }
 
-static CLLocation *makeLocation(const double *fix) {
+@interface CLLocation (IOSRuntimeExternalGNSS)
+@property(nonatomic, readonly) NSDictionary *iosruntime_externalGNSS;
+@property(nonatomic, readonly) NSDictionary *externalGNSSInfo;
+@property(nonatomic, readonly) NSArray *gnssSatellites;
+@property(nonatomic, readonly) NSArray *gnssMeasurements;
+@property(nonatomic, readonly) NSDictionary *gnssClock;
+@property(nonatomic, readonly) NSArray *satellitesInfo;
+@property(nonatomic, readonly) NSInteger satelliteNum;
+@property(nonatomic, readonly) NSInteger satelliteCount;
+@property(nonatomic, readonly) BOOL isExternalAccessory;
+@end
+@implementation CLLocation (IOSRuntimeExternalGNSS)
+- (NSDictionary *)iosruntime_externalGNSS {
+  id value=objc_getAssociatedObject(self,&externalGNSSKey);
+  return [value isKindOfClass:NSDictionary.class] ? value : nil;
+}
+- (NSDictionary *)externalGNSSInfo { return [self iosruntime_externalGNSS]; }
+- (NSArray *)gnssSatellites {
+  id value=[self iosruntime_externalGNSS][@"gnssSatellites"];
+  return [value isKindOfClass:NSArray.class] ? value : nil;
+}
+- (NSArray *)gnssMeasurements {
+  id value=[self iosruntime_externalGNSS][@"gnssMeasurements"];
+  return [value isKindOfClass:NSArray.class] ? value : nil;
+}
+- (NSDictionary *)gnssClock {
+  id value=[self iosruntime_externalGNSS][@"gnssClock"];
+  return [value isKindOfClass:NSDictionary.class] ? value : nil;
+}
+- (NSArray *)satellitesInfo { return self.gnssSatellites; }
+- (NSInteger)satelliteNum {
+  id used=[self iosruntime_externalGNSS][@"gnssUsed"];
+  if ([used respondsToSelector:@selector(integerValue)]) return [used integerValue];
+  return (NSInteger)self.gnssSatellites.count;
+}
+- (NSInteger)satelliteCount { return (NSInteger)self.gnssSatellites.count; }
+- (BOOL)isExternalAccessory { return self.sourceInformation.isProducedByAccessory; }
+@end
+
+static CLLocation *makeLocation(const double *fix, NSDictionary *meta) {
   CLLocationSourceInformation *source=[[[CLLocationSourceInformation alloc]
-      initWithSoftwareSimulationState:fix[10]!=0 andExternalAccessoryState:NO] autorelease];
-  return [[[CLLocation alloc]
+      initWithSoftwareSimulationState:fix[10]!=0 andExternalAccessoryState:fix[11]!=0] autorelease];
+  CLLocation *location=[[[CLLocation alloc]
       initWithCoordinate:CLLocationCoordinate2DMake(fix[0], fix[1])
       altitude:fix[2] horizontalAccuracy:fix[3] verticalAccuracy:fix[4]
       course:fix[5] courseAccuracy:fix[6] speed:fix[7] speedAccuracy:fix[8]
       timestamp:[NSDate dateWithTimeIntervalSince1970:fix[9]] sourceInfo:source] autorelease];
+  if (location && meta)
+    objc_setAssociatedObject(location, &externalGNSSKey, meta, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+  return location;
 }
 
 @implementation CLLocationManager (IOSRuntimeLocation)
@@ -204,6 +248,20 @@ static CLLocation *makeLocation(const double *fix) {
 - (CLActivityType)activityType {
   NSNumber *value = objc_getAssociatedObject(self, &activityKey);
   return value ? value.integerValue : CLActivityTypeOther;
+}
+- (CLLocationAccuracy)desiredAccuracy {
+  NSNumber *value = objc_getAssociatedObject(self, &desiredAccuracyKey);
+  return value ? value.doubleValue : kCLLocationAccuracyBest;
+}
+- (void)setDesiredAccuracy:(CLLocationAccuracy)value {
+  objc_setAssociatedObject(self, &desiredAccuracyKey, @(value), OBJC_ASSOCIATION_RETAIN);
+}
+- (CLLocationDistance)distanceFilter {
+  NSNumber *value = objc_getAssociatedObject(self, &distanceFilterKey);
+  return value ? value.doubleValue : kCLDistanceFilterNone;
+}
+- (void)setDistanceFilter:(CLLocationDistance)value {
+  objc_setAssociatedObject(self, &distanceFilterKey, @(value), OBJC_ASSOCIATION_RETAIN);
 }
 - (void)setActivityType:(CLActivityType)value {
   objc_setAssociatedObject(self, &activityKey, @(value), OBJC_ASSOCIATION_RETAIN);
@@ -285,8 +343,8 @@ static CLLocation *makeLocation(const double *fix) {
   CLLocation *last = objc_getAssociatedObject(self, &lastLocationKey);
   if (last)
     return last;
-  double fix[11];
-  return iosruntime_cached_location(fix) ? makeLocation(fix) : nil;
+  double fix[13];
+  return iosruntime_cached_location(fix) ? makeLocation(fix, nil) : nil;
 }
 - (void)startUpdatingLocation {
   @synchronized([CLLocationManager class]) {
@@ -338,13 +396,13 @@ static void deliverHeading(CLLocationManager *manager, const double *fix) {
   if ([delegate respondsToSelector:@selector(locationManager:didUpdateHeading:)])
     [delegate locationManager:manager didUpdateHeading:heading];
 }
-void iosruntime_location_event(int kind, const double *fix) {
+void iosruntime_location_event_meta(int kind, const double *fix, NSDictionary *meta) {
   @autoreleasepool {
     NSArray *managers;
     @synchronized([CLLocationManager class]) {
       managers = [(kind == 1 ? watchers : kind == 4 ? compasses : subscribers) allObjects];
     }
-    CLLocation *location = kind == 2 ? makeLocation(fix) : nil;
+    CLLocation *location = kind == 2 ? makeLocation(fix, meta) : nil;
     for (CLLocationManager *manager in managers) {
       id<CLLocationManagerDelegate> delegate = manager.delegate;
       if (kind == 4) {
@@ -375,4 +433,8 @@ void iosruntime_location_event(int kind, const double *fix) {
         [manager stopUpdatingLocation];
     }
   }
+}
+
+void iosruntime_location_event(int kind, const double *fix) {
+  iosruntime_location_event_meta(kind, fix, nil);
 }

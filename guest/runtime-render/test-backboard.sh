@@ -21,9 +21,13 @@ show_panel=0
 test_seconds=${IOSRUNTIME_TEST_SECONDS:-35}
 scene_host_mode=none
 workspace_mode=none
+mode=amap
 app_ipa=${IOSRUNTIME_TEST_IPA:-}
 for option in "$@"; do
     case "$option" in
+        --network) mode=network; cmm=0; notifyd=1; copy_icu=0 ;;
+        --carplay) mode=carplay; cmm=1; notifyd=1; copy_icu=1 ;;
+        --carplay-desktop) mode=carplay_desktop; cmm=1; notifyd=1; copy_icu=1 ;;
         --without-cmm) cmm=0 ;;
         --with-notifyd) notifyd=1 ;;
         --with-stock-container) stock_container=1 ;;
@@ -38,7 +42,7 @@ for option in "$@"; do
         --show-panel) show_panel=1; capture_panel=1 ;;
         --without-icu) copy_icu=0 ;;
         *)
-            echo "usage: $0 [--without-cmm] [--with-notifyd] [--with-stock-container] [--with-cmm-agent-persona] [--trace-system-container] [--without-icu] [--external-scene [--native-workspace | --initialize-workspace] | --scene-host-probe] [--capture-panel | --show-panel] [--capture-offscreen | --show-offscreen]" >&2
+            echo "usage: $0 [--carplay|--network] [--without-cmm] [--with-notifyd] [--with-stock-container] [--with-cmm-agent-persona] [--trace-system-container] [--without-icu] [--external-scene [--native-workspace | --initialize-workspace] | --scene-host-probe] [--capture-panel | --show-panel] [--capture-offscreen | --show-offscreen]" >&2
             exit 2 ;;
     esac
 done
@@ -73,6 +77,10 @@ if [[ -n $app_ipa ]]; then
     fi
     workspace_mode=--default-shell
 fi
+if [[ $mode == carplay && ( $scene_host_mode != none || $workspace_mode != none || -n $app_ipa ) ]]; then
+    echo "CarPlay mode cannot be combined with scene, workspace or IPA options." >&2
+    exit 2
+fi
 if [[ $workspace_mode != none && $scene_host_mode != app ]]; then
     echo "Native workspace testing requires the external scene fixture." >&2
     exit 2
@@ -87,14 +95,29 @@ if [[ $show_panel == 1 && $scene_host_mode != app ]]; then
     exit 2
 fi
 
+if [[ $show_panel == 1 && $mode != carplay_desktop ]]; then
+    exec bash "$repo/scripts/deploy-amap-launcher.sh"
+fi
+
 device() { adb -s "$ANDROID_SERIAL" shell -T "$@"; }
 
 output="$repo/build/runtime-render"
 mkdir -p "$output"
-output=$(mktemp -d "$output/backboard.XXXXXX")
+prefix=backboard
+if [[ $mode == carplay ]]; then prefix=carplay; fi
+output=$(mktemp -d "$output/$prefix.XXXXXX")
 device "test -x '$baseline/ikernel' && test -x '$baseline/root/usr/lib/dyld' &&
     test -x '$baseline/root/usr/sbin/cfprefsd'"
-if [[ -n $firmware_root ]]; then
+if [[ $mode == network ]]; then
+    firmware_root=${firmware_root:-$baseline/root}
+    device "test -x '$firmware_root/usr/sbin/wifid'"
+elif [[ $mode == carplay ]]; then
+    device "test -x '$baseline/root/usr/libexec/carkitd'"
+    if [[ -n $firmware_root ]]; then
+        device "test -f '$firmware_root/System/Library/xpc/launchd.plist' &&
+            test -x '$firmware_root/usr/libexec/carkitd'"
+    fi
+elif [[ -n $firmware_root ]]; then
     device "test -f '$firmware_root/System/Library/xpc/launchd.plist' &&
         test -x '$firmware_root/usr/libexec/backboardd'"
 else
@@ -107,14 +130,29 @@ echo "Logs: $output"
 
 # The guest process name is inherited from ikernel across guest exec. Match
 # this invocation's unique scratch argument to clean up its isolated group.
+video_pid=
+cleanup_bridges() {
+    if [[ -n $video_pid ]]; then
+        device "kill $video_pid 2>/dev/null || true"
+        video_pid=
+    fi
+    if [[ $mode == carplay ]]; then
+        device "am broadcast -a dev.androidruntime.STOP_CARPLAY_BRIDGES -p dev.androidruntime.ikernel --es bridge_owner '$target'" >/dev/null 2>&1 || true
+    fi
+}
 cleanup() {
     device "ps -A -o PID,NAME,ARGS | awk '\$2 == \"ikernel\" {
         for (i = 3; i <= NF; ++i)
             if (\$i == \"$target/scratch\") print \$1
     }' | while read -r pid; do kill -9 \"\$pid\" 2>/dev/null || true; done"
 }
+cleanup_root() {
+    device "rm -rf '$target'" 2>/dev/null || true
+}
 host_port=
 validator_pid=
+saved_homes=()
+saved_domains=()
 cleanup_panel() {
     if [[ -n $validator_pid ]]; then
         kill "$validator_pid" 2>/dev/null || true
@@ -124,7 +162,8 @@ cleanup_panel() {
         adb -s "$ANDROID_SERIAL" forward --remove "tcp:$host_port"
     fi
 }
-trap 'cleanup; cleanup_panel' EXIT
+cleanup_status_bridge() { :; }
+trap 'cleanup_bridges; cleanup; cleanup_status_bridge; cleanup_panel; if [[ -z ${IOSRUNTIME_KEEP_DEVICE_ROOT:-} ]]; then cleanup_root; fi' EXIT
 
 if [[ -n ${RUNTIME_MANAGER:-} ]]; then
     cp -p "$RUNTIME_MANAGER" "$output/runtime-manager"
@@ -132,20 +171,35 @@ else
     "$repo/guest/runtime-manager/build.sh" "$output/runtime-manager"
 fi
 "$repo/guest/runtime-trustd/build.sh" "$output/runtime-trustd"
-"$repo/guest/runtime-location/build.sh" "$output/libRuntimeLocation.dylib"
-if [[ -n $app_ipa ]]; then
-    xcrun --sdk iphoneos clang -target arm64e-apple-ios16.0 -O1 -fblocks \
-        -framework CoreFoundation -framework SystemConfiguration \
-        "$repo/guest/dns/idroid-dns.c" -o "$output/idroid-dns"
-    codesign --force --sign - --entitlements "$repo/guest/dns/idroid-dns.entitlements" "$output/idroid-dns"
+if [[ $mode != network ]]; then
+    "$repo/guest/runtime-location/build.sh" "$output/libRuntimeLocation.dylib"
+    "$repo/guest/runtime-carplay-touch/build.sh" "$output/libRuntimeTouch.dylib"
+    "$repo/guest/runtime-carplay-app/build.sh" "$output/libRuntimeCarPlayApp.dylib"
+    "$repo/guest/runtime-carplay-pairing/build.sh" "$output/libRuntimeCarPlayPairing.dylib"
+    "$repo/guest/runtime-carplay-service/build.sh" "$output/libRuntimeCarPlayService.dylib"
+    "$repo/guest/runtime-carplay-session/build.sh" "$output/libRuntimeCarPlaySession.dylib"
+    "$repo/guest/runtime-carplay-prompt/build.sh" "$output/runtime-carplay-prompt"
+    "$repo/guest/runtime-acc-transport/build.sh" "$output/runtime-acc-transport"
+    "$repo/guest/runtime-ea-consumer/build.sh" "$output/runtime-ea-consumer"
 fi
+xcrun --sdk iphoneos clang -target arm64e-apple-ios16.0 -O1 -fblocks \
+    -framework CoreFoundation -framework SystemConfiguration \
+    "$repo/guest/dns/idroid-dns.c" -o "$output/idroid-dns"
+codesign --force --sign - --entitlements "$repo/guest/dns/idroid-dns.entitlements" "$output/idroid-dns"
 if [[ $scene_host_mode != none ]]; then
     "$repo/guest/runtime-scene-host/build.sh" "$output/runtime-scene-host"
     if [[ $scene_host_mode == app ]]; then
         "$repo/guest/runtime-board/build.sh" "$output/runtime-board-xpc"
     fi
 fi
-if [[ $scene_host_mode == none || $scene_host_mode == app ]]; then
+if [[ $mode == carplay ]]; then
+    "$repo/guest/runtime-carplay/build.sh" "$output/runtime-carplay"
+else
+    if [[ $mode == carplay_desktop && ${IOSRUNTIME_WIRELESS_DISPLAY:-0} == 0 ]]; then
+        "$repo/guest/runtime-carplay-desktop/build.sh" "$output/libRuntimeCarPlayDesktop.dylib"
+    fi
+fi
+if [[ $mode != carplay && $mode != network && ( $scene_host_mode == none || $scene_host_mode == app ) ]]; then
     fixture=local-scene
     if [[ $scene_host_mode == app ]]; then
         fixture=scene
@@ -154,8 +208,29 @@ if [[ $scene_host_mode == none || $scene_host_mode == app ]]; then
         "$repo/tests/ikernel/build-uikit-ipa.sh" "$fixture" "$output/UIKitProbe.ipa" >/dev/null
     fi
     mkdir -p "$output/bundle" "$output/data"
+    # Keep interactive app data on this device. Only the container identifiers
+    # are needed by the IPA staging tool on the build machine.
+    app_data=private/var/mobile/Containers/Data/Application
+    if [[ $show_panel == 1 && -n ${IOSRUNTIME_EXTRA_IPAS:-} ]]; then
+        mkdir -p "$output/data/$app_data"
+        device "mkdir -p '$baseline/app-data'"
+        if device "ls '$baseline/app-data'/*/.com.apple.mobile_container_manager.metadata.plist >/dev/null 2>&1"; then
+            device "cd '$baseline/app-data' && tar -cf - */.com.apple.mobile_container_manager.metadata.plist" |
+                tar -C "$output/data/$app_data" -xf -
+        fi
+    fi
     python3 "$repo/tools/ikernel/ipa.py" "$output/bundle" "${app_ipa:-$output/UIKitProbe.ipa}" \
-        --data-root "$output/data" > "$output/launch.json"
+        --data-root "$output/data" --allow-arm64e --merge-scene-domains > "$output/launch.json"
+    if [[ -n ${IOSRUNTIME_EXTRA_IPAS:-} ]]; then
+        IFS=':' read -r -a extra_ipas <<< "$IOSRUNTIME_EXTRA_IPAS"
+        extra_index=0
+        for extra_ipa in "${extra_ipas[@]}"; do
+            [[ -n $extra_ipa ]] || continue
+            python3 "$repo/tools/ikernel/ipa.py" "$output/bundle" "$extra_ipa" \
+                --data-root "$output/data" --allow-arm64e --merge-scene-domains > "$output/extra-launch-$extra_index.json"
+            extra_index=$((extra_index + 1))
+        done
+    fi
 fi
 "$repo/guest/mobilegestalt-helper/build.sh" "$output/MobileGestaltHelper"
 # Read the source package's job metadata and copy only system resources.
@@ -166,17 +241,42 @@ else
     adb -s "$ANDROID_SERIAL" exec-out run-as "$source_package" cat \
         files/root/System/Library/xpc/launchd.plist > "$output/launchd.plist"
 fi
-assets=(usr/libexec/backboardd
-    System/Library/FeatureFlags
-    System/Library/PrivateFrameworks/ProgressUI.framework
-    System/Library/PrivateFrameworks/FontServices.framework
-    System/Library/PrivateFrameworks/CoreUI.framework
-    System/Library/PrivateFrameworks/CoreMaterial.framework
-    System/Library/PrivateFrameworks/CoreMaterial3D.framework
-    System/Library/PrivateFrameworks/MaterialKit.framework
-    System/Library/HIDPlugins/ServicePlugins/IOHIDEventServicePlugin.plugin)
+audio_probe_binary=
+if [[ ${IOSRUNTIME_AUDIO_PROBE:-0} == 1 ]]; then
+    audio_probe_binary="$output/audiomxd"
+    "$repo/guest/runtime-carplay-audio-probe/build.sh" "$audio_probe_binary"
+fi
+if [[ $mode == network ]]; then
+    assets=(usr/sbin/wifid usr/libexec/nehelper)
+    xcrun --sdk iphoneos clang -target arm64e-apple-ios16.0 -framework CoreFoundation -framework SystemConfiguration \
+        "$repo/tests/ikernel/network-probe.c" "$repo/tests/ikernel/network-data.c" "$repo/tests/ikernel/network-corewifi.m" -framework Foundation -o "$output/network-probe"
+    codesign --force --sign - --entitlements "$repo/tests/ikernel/network-probe.entitlements" "$output/network-probe"
+else
+    assets=(usr/libexec/backboardd
+        System/Library/FeatureFlags
+        System/Library/LocationBundles
+        System/Library/PrivateFrameworks/ProgressUI.framework
+        System/Library/PrivateFrameworks/FontServices.framework
+        System/Library/PrivateFrameworks/CoreUI.framework
+        System/Library/PrivateFrameworks/CoreMaterial.framework
+        System/Library/PrivateFrameworks/CoreMaterial3D.framework
+        System/Library/PrivateFrameworks/MaterialKit.framework
+        System/Library/HIDPlugins/ServicePlugins/IOHIDEventServicePlugin.plugin)
+    if [[ $mode == carplay_desktop || $mode == carplay ]]; then
+        assets+=(usr/libexec/carkitd)
+    fi
+fi
 if [[ $notifyd == 1 ]]; then
     assets+=(usr/sbin/notifyd)
+    if [[ $mode != network && -n $firmware_root ]]; then
+        assets+=(usr/libexec/keybagd)
+    fi
+fi
+if [[ $mode == carplay || $mode == carplay_desktop ]]; then
+    assets+=(usr/sbin/wifid usr/libexec/nehelper usr/sbin/mDNSResponder usr/sbin/mDNSResponderHelper usr/libexec/hostapd usr/libexec/airplayd usr/libexec/audiomxd usr/libexec/rapportd usr/libexec/securityd)
+    assets+=(System/Library/PrivateFrameworks/MediaExperience.framework System/Library/Frameworks/Security.framework)
+    assets+=(System/Library/PrivateFrameworks/MediaRemote.framework usr/libexec/mediaplaybackd)
+    assets+=(System/Library/Frameworks/IOKit.framework System/Library/Frameworks/ExtensionFoundation.framework)
 fi
 if [[ $cmm == 1 ]]; then
     assets+=(usr/libexec/containermanagerd usr/libexec/containermanagerd_system
@@ -185,7 +285,8 @@ if [[ $cmm == 1 ]]; then
         System/Library/PrivateFrameworks/MobileContainerManager.framework)
 fi
 device "set -eu
-mkdir -p '$target/scratch' '$target/root/usr/local/bin' '$target/root/usr/sbin' '$target/root/private/var/tmp'
+mkdir -p '$target/scratch/.ikernel-shm' '$target/root/usr/local/bin' '$target/root/usr/sbin' '$target/root/usr/libexec' '$target/root/private/var/tmp'
+chmod 0777 '$target/scratch' '$target/scratch/.ikernel-shm'
 cp -R '$baseline/root/System' '$target/root/'
 if [ -d '$baseline/root/private/preboot/Cryptexes/OS' ]; then
     mkdir -p '$target/root/private/preboot/Cryptexes'
@@ -201,11 +302,25 @@ if [ -d '$baseline/root/usr/share/langid' ]; then
     cp -pR '$baseline/root/usr/share/langid' '$target/root/usr/share/'
 fi
 cp -R '$baseline/root/private/etc' '$target/root/private/'
-cp -p '$baseline/root/usr/sbin/cfprefsd' '$target/root/usr/sbin/'
+cp -p '$baseline/root/usr/sbin/cfprefsd' '$target/root/usr/sbin/'"
+if [[ $cmm == 1 ]]; then
+    device "sh -s -- '$target/root' 1" < "$repo/guest/runtime-webkit/prepare-data.sh"
+fi
+device "set -eu
 cd '$target/root'
-ln -s private/etc etc
+mkdir -p Library private/var/Keychains private/var/keybags private/var/db
+chmod 700 private/var/Keychains private/var/keybags
+ln -s ../private/var/Keychains Library/Keychains
+test -e etc || ln -s private/etc etc
 ln -s private/var var
 ln -s private/var/tmp tmp"
+if [[ $cmm == 1 ]] && device "test -f '$target/root/System/Library/CoreServices/iconservicesagent'"; then
+    device "mkdir -p '$target/root/private/var/db/iconservices/Library/Preferences' '$target/root/private/var/db/iconservices/Library/Caches'"
+    touch "$output/iconservicesagent"
+fi
+if [[ $mode == carplay ]]; then
+    device "mkdir -p '$target/root/private/var/mobile/Library/Preferences'         '$target/root/private/var/mobile/Library/Caches' '$target/root/private/var/mobile/tmp'"
+fi
 if [[ -n ${IKERNEL:-} ]]; then
     adb -s "$ANDROID_SERIAL" push "$IKERNEL" "$target/ikernel" >/dev/null
     device "chmod 755 '$target/ikernel'"
@@ -213,10 +328,16 @@ else
     device "cp -p '$baseline/ikernel' '$target/ikernel'"
 fi
 if [[ -n $firmware_root ]]; then
+    if [[ $cmm == 1 ]] && device "test -x '$firmware_root/usr/libexec/installd'"; then
+        assets+=(usr/libexec/installd Applications)
+        device "mkdir -p '$target/root/private/var/installd/Library/Caches' '$target/root/Applications'"
+        touch "$output/installd"
+    fi
     existing_assets=()
     for asset in "${assets[@]}"; do
         if device "test -e '$firmware_root/$asset'"; then
             existing_assets+=("$asset")
+            if [[ $asset == usr/libexec/keybagd ]]; then export IOSRUNTIME_KEYBAGD=1; fi
         fi
     done
     device "set -o pipefail
@@ -225,16 +346,90 @@ else
     device "set -o pipefail
 run-as '$source_package' tar -C files/root -cf - ${assets[*]} | tar -C '$target/root' -xf -"
 fi
+if [[ -n $audio_probe_binary ]]; then
+    device "mkdir -p '$target/root/usr/libexec'"
+    adb -s "$ANDROID_SERIAL" push "$audio_probe_binary" "$target/root/usr/libexec/audiomxd" >/dev/null
+    device "chmod 755 '$target/root/usr/libexec/audiomxd'"
+    python3 - "$output/extra-launch-0.json" <<'PYJSON'
+import json, sys
+json.dump({"app": "/usr/libexec/audiomxd", "bundle_id": "com.autonavi.amap",
+           "env": {"HOME": "/private/var/mobile"}}, open(sys.argv[1], "w"))
+PYJSON
+fi
+if [[ -n ${IOSRUNTIME_CARPLAY_RESOURCES:-} ]]; then
+    device "test -d '$IOSRUNTIME_CARPLAY_RESOURCES/System'"
+    device "set -o pipefail
+tar -C '$IOSRUNTIME_CARPLAY_RESOURCES' -cf - System | tar -C '$target/root' -xf -"
+fi
+if [[ $mode == network || $mode == carplay || $mode == carplay_desktop ]]; then
+    resources=(System/Library/FeatureFlags)
+    if [[ $mode != network ]]; then
+        resources+=(System/Library/Audio/Plug-Ins/HAL)
+    fi
+    for resource in "${resources[@]}"; do
+        if ! device "test -d '$target/root/$resource'"; then
+            parent=$(dirname "$resource")
+            device "mkdir -p '$target/root/$parent'"
+            adb -s "$ANDROID_SERIAL" push "$repo/local/firmware/root/$resource" "$target/root/$parent/"
+        fi
+    done
+    if ! device "test -x '$target/root/usr/libexec/configd'"; then
+        adb -s "$ANDROID_SERIAL" push "$repo/local/carplay/configd" "$target/root/usr/libexec/"
+    fi
+    if ! device "test -d '$target/root/System/Library/SystemConfiguration'"; then
+        adb -s "$ANDROID_SERIAL" push "$repo/local/carplay/SystemConfiguration" "$target/root/System/Library/"
+    fi
+    powerd=System/Library/CoreServices/powerd.bundle
+    if ! device "test -x '$target/root/$powerd/powerd'"; then
+        adb -s "$ANDROID_SERIAL" push "$repo/local/carplay/powerd.bundle" "$target/root/System/Library/CoreServices/"
+    fi
+fi
+# Match the configured mobile user created by tools/fwprep/data.go.
+if [[ $mode != network ]]; then
+    managed="$target/root/private/var/Managed Preferences/mobile"
+    device "mkdir -p '$managed'"
+    if ! device "test -f '$managed/com.apple.springboard.plist'"; then
+        adb -s "$ANDROID_SERIAL" push "$here/com.apple.springboard.plist" "$managed/" >/dev/null
+    fi
+    prefs="$target/root/private/var/mobile/Library/Preferences"
+    for domain in com.apple.purplebuddy com.apple.assistant.support; do
+        if ! device "test -f '$prefs/$domain.plist'"; then
+            adb -s "$ANDROID_SERIAL" push "$here/$domain.plist" "$prefs/" >/dev/null
+        fi
+    done
+fi
 device "mkdir -p '$target/root/System/Library/BackBoard'"
 adb -s "$ANDROID_SERIAL" push "$repo/guest/runtime-render/EventProcessorConfiguration.plist" \
     "$target/root/System/Library/BackBoard/EventProcessorConfiguration.plist" >/dev/null
-if [[ $cmm == 1 ]]; then
-    device "sh -s -- '$target/root' 1" < "$repo/guest/runtime-webkit/prepare-data.sh"
+if [[ $mode == carplay || $mode == carplay_desktop ]]; then
+    for pref in mobile/Library/Preferences/com.apple.audiomxd.plist preferences/com.apple.audiomxd.plist; do
+        if device "test -f '$baseline/root/private/var/$pref'"; then
+            device "mkdir -p '$(dirname "$target/root/private/var/$pref")' && cp -p '$baseline/root/private/var/$pref' '$target/root/private/var/$pref'"
+        fi
+    done
 fi
-if [[ $scene_host_mode == none || $scene_host_mode == app ]]; then
+device "mkdir -p '$target/root/private/var/run'"
+if [[ ( $mode == amap || $mode == carplay_desktop ) && ( $scene_host_mode == none || $scene_host_mode == app ) ]]; then
     for source in bundle data; do
         COPYFILE_DISABLE=1 tar -C "$output/$source" -cf - . | device "tar -C '$target/root' -xf -"
     done
+    if [[ $show_panel == 1 && -n ${IOSRUNTIME_EXTRA_IPAS:-} ]]; then
+        for extra in "$output"/extra-launch-*.json; do
+            home=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["env"]["HOME"])' "$extra")
+            [[ $home == /$app_data/* ]] || continue
+            saved="$baseline/app-data/${home##*/}"
+            device "if [ -d '$saved' ]; then cp -a '$saved/.' '$target/root$home/'; fi"
+            # cfprefsd stores the application domain outside the data container.
+            domain=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["bundle_id"])' "$extra")
+            prefs=private/var/mobile/Library/Preferences
+            device "mkdir -p '$target/root/$prefs' '$baseline/app-preferences'
+                if [ -f '$baseline/app-preferences/$domain.plist' ]; then
+                    cp -p '$baseline/app-preferences/$domain.plist' '$target/root/$prefs/'
+                fi"
+            saved_domains+=("$domain")
+            saved_homes+=("$home")
+        done
+    fi
 fi
 
 if [[ $stock_container == 1 ]]; then
@@ -283,6 +478,18 @@ PY
         device "tar -C '$target/root/private/var/containers/Data/System' -xf -"
 fi
 
+if [[ -n $app_ipa || $mode == network || $mode == carplay || $mode == carplay_desktop ]]; then
+    fwprep=${FWPREP:-$repo/build/android/fwprep}
+    if [[ ! -x $fwprep ]]; then "$repo/scripts/build-fwprep.sh" android; fi
+    adb -s "$ANDROID_SERIAL" push "$fwprep" "$target/fwprep" >/dev/null
+    device "chmod 755 '$target/fwprep'"
+    device "set -e
+        '$target/fwprep' wifi -root '$target/root'
+        cd '$target/root'
+        mkdir -p Library/Preferences
+        ln -s ../../private/var/preferences/SystemConfiguration Library/Preferences/SystemConfiguration"
+fi
+
 if [[ -n $app_ipa ]]; then
     phone_languages=$(device 'settings get system system_locales' | tr -d '\r')
     if [[ -z $phone_languages || $phone_languages == null ]]; then
@@ -290,10 +497,11 @@ if [[ -n $app_ipa ]]; then
     fi
     phone_locale=${phone_languages%%,*}
     phone_locale=${phone_locale//-/_}
-    fwprep=${FWPREP:-$repo/build/android/fwprep}
-    adb -s "$ANDROID_SERIAL" push "$fwprep" "$target/fwprep" >/dev/null
-    device "chmod 755 '$target/fwprep'; '$target/fwprep' locale --root '$target/root' \
+    device "'$target/fwprep' locale --root '$target/root' \
         --languages '$phone_languages' --locale '$phone_locale'"
+    if [[ -f "$output/iconservicesagent" ]]; then
+        device "cd '$target/root/private/var' && cp mobile/Library/Preferences/.GlobalPreferences.plist db/iconservices/Library/Preferences/"
+    fi
     printf 'languages=%s locale=%s\n' "$phone_languages" "$phone_locale" > "$output/locale"
 fi
 
@@ -303,38 +511,67 @@ if [[ -n ${IOSRUNTIME_SYSTEM_RESOURCES:-} ]]; then
         device "tar -C '$target/root' -xf -"
 fi
 
+if device "test -x '$target/root/usr/libexec/airplayd'"; then
+    "$repo/guest/runtime-video/build.sh" "$output/libRuntimeVideo.dylib"
+    "$repo/guest/runtime-video/build-host.sh" "$output"
+    device "mkdir -p '$target/root/usr/local/lib'"
+    adb -s "$ANDROID_SERIAL" push "$output/libRuntimeVideo.dylib" "$target/root/usr/local/lib/" >/dev/null
+    adb -s "$ANDROID_SERIAL" push "$output/video-host.jar" "$target/" >/dev/null
+    video_pid=$(device "cd '$target' && chmod 444 video-host.jar
+        CLASSPATH='$target/video-host.jar' nohup app_process / dev.iosruntime.ikernel.VideoEncoderHost '$target/root' >video-host.log 2>&1 </dev/null & echo \$!")
+fi
 # Copy the stock launchd argv and service reset semantics into a guest launcher.
 # ikernel's direct command line passes at most 63 arguments; execve preserves
 # the complete service catalog and keeps RuntimeManager at guest PID 1.
-python3 "$repo/scripts/generate-amap-launcher.py" "$output" "$cmm" "$notifyd" "$cmm_agent_persona" "$scene_host_mode" "$workspace_mode"
+launcher_mode=$mode
+if [[ $mode == carplay_desktop ]]; then launcher_mode=carplay-desktop; fi
+python3 "$repo/scripts/generate-amap-launcher.py" "$output" "$cmm" "$notifyd" "$cmm_agent_persona" "$scene_host_mode" "$workspace_mode" "$launcher_mode"
 xcrun --sdk iphoneos clang -target arm64e-apple-ios16.0 -Wall -Wextra -Werror \
     "$output/launch.c" -o "$output/launch-backboard"
 codesign --force --sign - "$output/launch-backboard"
-adb -s "$ANDROID_SERIAL" push "$output/MobileGestaltHelper" "$target/root/usr/libexec/MobileGestaltHelper" >/dev/null
-device "mkdir -p '$target/root/usr/local/lib'"
-adb -s "$ANDROID_SERIAL" push "$output/libRuntimeLocation.dylib" "$target/root/usr/local/lib/" >/dev/null
-guest_binaries=("$output/runtime-manager" "$output/launch-backboard" "$output/runtime-trustd")
-if [[ -n $app_ipa ]]; then
-    guest_binaries+=("$output/idroid-dns")
+if [[ -f "$output/applications.plist" ]]; then
+    adb -s "$ANDROID_SERIAL" push "$output/applications.plist" "$target/root/private/var/tmp/runtime-applications.plist" >/dev/null
 fi
+adb -s "$ANDROID_SERIAL" push "$output/MobileGestaltHelper" "$target/root/usr/libexec/MobileGestaltHelper" >/dev/null
+if [[ $mode != network ]]; then
+    device "mkdir -p '$target/root/usr/local/lib'"
+    adb -s "$ANDROID_SERIAL" push "$output/libRuntimeLocation.dylib" "$target/root/usr/local/lib/" >/dev/null
+    adb -s "$ANDROID_SERIAL" push "$output/libRuntimeTouch.dylib" "$target/root/usr/local/lib/" >/dev/null
+    adb -s "$ANDROID_SERIAL" push "$output/libRuntimeCarPlayApp.dylib" "$target/root/usr/local/lib/" >/dev/null
+    adb -s "$ANDROID_SERIAL" push "$output/libRuntimeCarPlayPairing.dylib" "$target/root/usr/local/lib/" >/dev/null
+    adb -s "$ANDROID_SERIAL" push "$output/libRuntimeCarPlayService.dylib" "$target/root/usr/local/lib/" >/dev/null
+    adb -s "$ANDROID_SERIAL" push "$output/libRuntimeCarPlaySession.dylib" "$target/root/usr/local/lib/" >/dev/null
+    adb -s "$ANDROID_SERIAL" push "$output/runtime-carplay-prompt" "$target/root/usr/local/bin/" >/dev/null
+    device "chmod 755 '$target/root/usr/local/bin/runtime-carplay-prompt'"
+    device "mkdir -p '$target/root/usr/local/libexec/runtime-ea-consumer.app'"
+    adb -s "$ANDROID_SERIAL" push "$output/runtime-ea-consumer" "$target/root/usr/local/libexec/runtime-ea-consumer.app/runtime-ea-consumer" >/dev/null
+    adb -s "$ANDROID_SERIAL" push "$repo/guest/runtime-ea-consumer/Info.plist" "$target/root/usr/local/libexec/runtime-ea-consumer.app/Info.plist" >/dev/null
+    if [[ $mode == carplay_desktop && ${IOSRUNTIME_WIRELESS_DISPLAY:-0} == 0 ]]; then
+        adb -s "$ANDROID_SERIAL" push "$output/libRuntimeCarPlayDesktop.dylib" "$target/root/usr/local/lib/" >/dev/null
+    fi
+fi
+guest_binaries=("$output/runtime-manager" "$output/launch-backboard" "$output/runtime-trustd" "$output/idroid-dns")
+if [[ -f "$output/applications.plist" ]]; then
+    "$repo/guest/runtime-manager/build-installer.sh" "$output/runtime-installer"
+    guest_binaries+=("$output/runtime-installer")
+fi
+if [[ $mode != network ]]; then guest_binaries+=("$output/runtime-acc-transport"); fi
+if [[ $mode == network ]]; then guest_binaries+=("$output/network-probe"); fi
 if [[ $scene_host_mode != none ]]; then
     guest_binaries+=("$output/runtime-scene-host")
     if [[ $scene_host_mode == app ]]; then
         guest_binaries+=("$output/runtime-board-xpc")
     fi
 fi
-adb -s "$ANDROID_SERIAL" push "${guest_binaries[@]}" "$target/root/usr/local/bin/" >/dev/null
-
-if [[ $show_panel == 1 ]]; then
-    bash "$repo/scripts/deploy-amap-launcher.sh" "$output"
-    device "am start -W -n dev.androidruntime.ikernel/dev.iosruntime.ikernel.NativePanelActivity"
-    exit 0
+if [[ $mode == carplay ]]; then
+    guest_binaries+=("$output/runtime-carplay")
 fi
+adb -s "$ANDROID_SERIAL" push "${guest_binaries[@]}" "$target/root/usr/local/bin/" >/dev/null
 
 logging=trap,missing,load
 scope=runtime-trustd,idroid-dns,runtime-manager,backboardd,UIKitProbe,cfprefsd,containermanagerd,containermanagerd_system,usermanagerd,notifyd,MobileGestaltHelper
 if [[ -n $app_ipa ]]; then
-    logging=missing,load
+    logging=missing,load,trap
     app_executable=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["app"].rsplit("/", 1)[-1])' "$output/launch.json")
     scope=$scope,$app_executable
 fi
@@ -346,10 +583,31 @@ fi
 if [[ $scene_host_mode != none ]]; then
     scope=$scope,runtime-scene-host,runtime-board-xpc
 fi
+if [[ $mode == carplay || $mode == carplay_desktop ]]; then
+    if [[ ${IOSRUNTIME_WIRELESS_DISPLAY:-0} == 1 ]]; then
+        scope=runtime-installer,iconservicesagent,lsd,$app_executable,airplayd,runtime-board-xpc,runtime-carplay-prompt,carkitd,keybagd
+    else
+        scope=$scope,configd,powerd,wifid,nehelper,carkitd,accessoryd,airplayd,audiomxd,rapportd,runtime-carplay,runtime-acc-transport
+    fi
+fi
+if [[ $mode == carplay || $mode == carplay_desktop ]]; then
+    logging=$logging,wifi
+fi
+if [[ $mode == network ]]; then
+    scope=$scope,configd,wifid,nehelper,network-probe
+    logging=$logging,wifi
+fi
 panel_port=0
 if [[ $capture_panel == 1 ]]; then
     logging=$logging,frames
     panel_port=$(python3 -c 'import secrets; print(37000 + secrets.randbelow(2000))')
+fi
+if [[ $mode == carplay ]]; then
+    if [[ $panel_port == 0 ]]; then
+        panel_port=$(python3 -c 'import secrets; print(37000 + secrets.randbelow(2000))')
+    fi
+    device "am start -W -n dev.androidruntime.ikernel/dev.iosruntime.ikernel.NativePanelActivity --ei panel_port '$panel_port' --ez carplay_viewer true --ez carplay_bridges_only true --es bridge_owner '$target'" \
+        > "$output/android-bridges.log"
 fi
 if [[ $capture_panel == 1 && $show_panel == 0 ]]; then
     host_port=$(adb -s "$ANDROID_SERIAL" forward tcp:0 "tcp:$panel_port")
@@ -380,28 +638,184 @@ elif [[ $scene_host_mode == app ]]; then
     fixture_env='--system-env IOSRUNTIME_EXTERNAL_SCENE_HOST=1'
 fi
 if [[ $show_panel == 1 ]]; then
-    device "am start -W -n dev.androidruntime.ikernel/dev.iosruntime.ikernel.NativePanelActivity --ei panel_port '$panel_port'" \
+    viewer_extra=
+    if [[ $mode == carplay_desktop ]]; then viewer_extra="--ez carplay_viewer true --ez panel_control true"; fi
+    device "am start -W -n dev.androidruntime.ikernel/dev.iosruntime.ikernel.NativePanelActivity --ei panel_port '$panel_port' $viewer_extra" \
         > "$output/live-activity.log"
+    if [[ -n ${IOSRUNTIME_GPU_SOCKET:-} ]]; then
+        for ((attempt = 0; attempt < 50; attempt++)); do
+            if adb -s "$ANDROID_SERIAL" shell "grep -q 'the display: the app shows it' '$baseline/gpu-host.log' 2>/dev/null"; then
+                break
+            fi
+            sleep 0.2
+        done
+    fi
 fi
 gpu_args=
 if [[ -n ${IOSRUNTIME_GPU_SOCKET:-} ]]; then
     device "mkdir -p '$target/root/System/Library/PrivateFrameworks/HDRProcessing.framework'"
     gpu_args="--gpu '$IOSRUNTIME_GPU_SOCKET' --gpu-only '${app_executable:-UIKitProbe}' --gpu-only backboardd --system-env CA_DISABLE_PRECOMPILED_PIPELINES=1 --system-env CA_DISABLE_COMPRESSED_CG_IMAGES=1 --system-env RB_DISABLE_GPU=1 --system-env CA_FORCE_FP16_FRAMEBUFFER=1"
+    if [[ $scene_host_mode == app ]]; then gpu_args="$gpu_args --gpu-only runtime-scene-host"; fi
+    for extra_json in "$output"/extra-launch-*.json; do
+        [[ -f $extra_json ]] || continue
+        alt_executable=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["app"].rsplit("/", 1)[-1])' "$extra_json")
+        scope=$scope,$alt_executable
+        gpu_args="$gpu_args --gpu-only '$alt_executable'"
+    done
+fi
+for carplay_var in $(compgen -e | grep '^RUNTIME_CARPLAY_' || true); do
+    fixture_env="$fixture_env --system-env $carplay_var=${!carplay_var}"
+done
+panel_args=
+if [[ $mode == carplay_desktop && -z ${IOSRUNTIME_NO_PANEL_ARGS:-} ]]; then panel_args=${IOSRUNTIME_PANEL_ARGS:---panel 1280x720 --panel-scale 2}; fi
+status_bridge_pid=
+cleanup_status_bridge() {
+    if [[ -n $status_bridge_pid ]]; then
+        kill "$status_bridge_pid" 2>/dev/null || true
+        wait "$status_bridge_pid" 2>/dev/null || true
+        status_bridge_pid=
+    fi
+}
+if [[ $mode == carplay_desktop || $mode == carplay ]]; then
+    device "mkdir -p '$target/root/private/var/tmp'"
+    device "umask 077; settings get secure bluetooth_address > '$target/scratch/bluetooth-address' 2>/dev/null || true"
+    status_bridge() {
+        while true; do
+            raw=$(device 'echo @@BAT; dumpsys battery 2>/dev/null; echo @@WIFI; cmd wifi status 2>/dev/null; echo @@TEL; dumpsys telephony.registry 2>/dev/null | grep -m1 mSignalStrength; echo @@BT; settings get global bluetooth_on 2>/dev/null; echo @@BTM; dumpsys bluetooth_manager 2>/dev/null | grep -E "^  (enabled|state|name):|^  Bonded devices:|^    [0-9A-FXx:]{17} "' 2>/dev/null || true)
+            bat=${raw%%@@WIFI*}
+            wifi=${raw#*@@WIFI}; wifi=${wifi%%@@TEL*}
+            tel=${raw#*@@TEL}; tel=${tel%%@@BT*}
+            rest=${raw#*@@BT}; bt=${rest%%@@BTM*}
+            btm=${raw#*@@BTM}
+            level=$(printf '%s\n' "$bat" | awk '/ level:/{print $2; exit}')
+            bstatus=$(printf '%s\n' "$bat" | awk '/ status:/{print $2; exit}')
+            ac=$(printf '%s\n' "$bat" | awk '/AC powered:/{print $3; exit}')
+            usb=$(printf '%s\n' "$bat" | awk '/USB powered:/{print $3; exit}')
+            wireless=$(printf '%s\n' "$bat" | awk '/Wireless powered:/{print $3; exit}')
+            charging=0
+            if [[ $bstatus == 5 ]]; then charging=2
+            elif [[ $bstatus == 2 ]]; then charging=1
+            elif [[ $ac == true || $usb == true || $wireless == true ]]; then charging=1; fi
+            wifi_enabled=0; grep -q 'Wifi is enabled' <<<"$wifi" && wifi_enabled=1
+            wifi_connected=0; grep -q 'Wifi is connected' <<<"$wifi" && wifi_connected=1
+            rssi=$(grep -o 'RSSI: -\?[0-9]*' <<<"$wifi" | head -1 | awk '{print $2}')
+            [[ $rssi =~ ^-?[0-9]+$ ]] || rssi=0
+            cellular_available=0; cellular_level=0
+            if [[ $tel == *CellSignalStrength* ]]; then
+                cellular_available=1
+                if [[ $tel =~ "mWcdma=.* level=([0-9]+)" ]]; then cellular_level=${BASH_REMATCH[1]}
+                elif [[ $tel =~ "mLte=.* level=([0-9]+)" ]]; then cellular_level=${BASH_REMATCH[1]}
+                elif [[ $tel =~ "mGsm=.* level=([0-9]+)" ]]; then cellular_level=${BASH_REMATCH[1]}
+                elif [[ $tel =~ "level=([0-9]+)" ]]; then cellular_level=${BASH_REMATCH[1]}; fi
+            fi
+            bt_enabled=0; [[ $bt == *1* ]] && bt_enabled=1
+            bt_state=$(printf '%s\n' "$btm" | awk -F': ' '/^  state:/{print $2; exit}')
+            bt_name=$(printf '%s\n' "$btm" | awk -F': ' '/^  name:/{print $2; exit}')
+            bt_bonded=$(printf '%s\n' "$btm" | awk '/^  Bonded devices:/{f=1;next} f&&/^    [0-9A-FXx:]{17} /{n++} f&&/^  [^ ]/&&!/^  Bonded devices:/{exit} END{print n+0}')
+            [[ -n $bt_state ]] || bt_state=unknown
+            [[ -n $bt_bonded ]] || bt_bonded=0
+            bt_name=${bt_name//$'\n'/ }
+            [[ -n $level ]] || level=0
+            device "mkdir -p '$target/root/private/var/tmp'"
+            device "cat > '$target/root/private/var/tmp/runtime-host-capabilities.tmp'" <<EOF
+phase=compat
+wifi_available=1
+wifi_enabled=$wifi_enabled
+wifi_connected=$wifi_connected
+wifi_rssi=$rssi
+bluetooth_available=1
+bluetooth_enabled=$bt_enabled
+bluetooth_state=$bt_state
+bluetooth_name=$bt_name
+bluetooth_bonded=$bt_bonded
+EOF
+            device "mv -f '$target/root/private/var/tmp/runtime-host-capabilities.tmp' '$target/root/private/var/tmp/runtime-host-capabilities'" 2>/dev/null || true
+            device "cat > '$target/root/private/var/tmp/runtime-host-status.tmp'" <<EOF
+updated_epoch=$(date +%s)
+battery_percent=$level
+battery_charging=$charging
+wifi_enabled=$wifi_enabled
+wifi_connected=$wifi_connected
+wifi_rssi=$rssi
+cellular_available=$cellular_available
+cellular_level=$cellular_level
+display_width=1280
+display_height=720
+display_scale=2
+EOF
+            device "mv -f '$target/root/private/var/tmp/runtime-host-status.tmp' '$target/root/private/var/tmp/runtime-host-status'" 2>/dev/null || true
+            sleep 2
+        done
+    }
+    status_bridge &
+    status_bridge_pid=$!
+fi
+wifi_args=()
+profile_input=
+profile_args=
+if [[ $mode == network && ${IOSRUNTIME_NETWORK_CONTROL:-0} == 1 ]]; then
+    logging=missing,wifi
+    if [[ ${IOSRUNTIME_NETWORK_HOLD:-0} == 1 ]]; then
+        fixture_env="$fixture_env --system-env NETWORK_PROBE_HOLD=1"
+    fi
+    device "umask 077; tee '$target/wifi-profile' > '$target/root/private/var/tmp/network-join'" <&3
+    profile_input="3<wifi-profile"
+    profile_args="--wifi-profile-fd 3"
+    fixture_env="$fixture_env --system-env NETWORK_PROBE_CONTROL=1"
+fi
+if [[ $mode == network && -n ${IOSRUNTIME_NETWORK_ECHO:-} ]]; then
+    [[ $IOSRUNTIME_NETWORK_ECHO =~ ^[0-9.]+$ ]] || exit 2
+    fixture_env="$fixture_env --system-env NETWORK_PROBE_ECHO=$IOSRUNTIME_NETWORK_ECHO"
+fi
+if [[ $mode == network && -n ${IOSRUNTIME_WIFI_PORT:-} && ${IOSRUNTIME_NETWORK_CYCLE:-0} == 1 ]]; then
+    fixture_env="$fixture_env --system-env NETWORK_PROBE_CYCLE=1"
+fi
+if [[ $mode == network && -z ${IOSRUNTIME_WIFI_PORT:-} ]]; then
+    IOSRUNTIME_WIFI_PORT=$(python3 -c 'import secrets; print(40000 + secrets.randbelow(10000))')
+    python3 "$repo/tools/ikernel/wifi-bridge.py" --serial "$ANDROID_SERIAL" --port "$IOSRUNTIME_WIFI_PORT" \
+        --cycle --interval 0.5 --seconds "$test_seconds" >"$output/wifi.log" &
+    wifi_pid=$!
+    fixture_env="$fixture_env --system-env NETWORK_PROBE_CYCLE=1"
+fi
+if [[ -n ${IOSRUNTIME_WIFI_PORT:-} ]]; then
+    wifi_args=(--wifi-socket "tcp:$IOSRUNTIME_WIFI_PORT")
+elif [[ $mode == carplay || ( $mode == carplay_desktop && $show_panel == 1 && $panel_port -gt 0 ) ]]; then
+    wifi_args=(--wifi-socket "tcp:$((panel_port + 2))")
 fi
 status=0
-device "cd '$target' && timeout -k 4 $test_seconds ./ikernel --pid 1 --root '$target/root' \
-    --scratch '$target/scratch' --panel-port '$panel_port' --log '$logging' \
-    --only '$scope' $gpu_args \
-    --guest-env OS_ACTIVITY_DT_MODE=1 $fixture_env /usr/local/bin/launch-backboard >guest.log 2>&1" || status=$?
+device "cd '$target' && timeout -k 4 $test_seconds ./ikernel $profile_args --pid 1 --root '$target/root' \
+    --scratch '$target/scratch' --panel-port '$panel_port' $panel_args --log '$logging' \
+    --only '$scope' $gpu_args ${wifi_args[*]:-} \
+    --guest-env OS_ACTIVITY_DT_MODE=1 $fixture_env /usr/local/bin/launch-backboard $profile_input >guest.log 2>&1" || status=$?
 printf '%s\n' "$status" > "$output/status"
 cleanup
+for domain in "${saved_domains[@]:-}"; do
+    [[ -n $domain ]] || continue
+    device "if [ -f '$target/root/$prefs/$domain.plist' ]; then
+        cp -p '$target/root/$prefs/$domain.plist' '$baseline/app-preferences/'
+    fi"
+done
+for home in "${saved_homes[@]:-}"; do
+    [[ -n $home ]] || continue
+    saved="$baseline/app-data/${home##*/}"
+    device "set -e; cp -a '$target/root$home' '$target/saved-home'
+        rm -rf '$target/saved-home/tmp'; mkdir '$target/saved-home/tmp'
+        if [ -d '$saved' ]; then mv '$saved' '$target/previous-${home##*/}'; fi
+        mv '$target/saved-home' '$saved'"
+done
+if [[ -n $video_pid ]]; then
+    device "cat '$target/video-host.log'" > "$output/video-host.log"
+fi
 adb -s "$ANDROID_SERIAL" exec-out cat "$target/guest.log" > "$output/guest.log"
+if [[ -n $profile_args ]]; then
+    adb -s "$ANDROID_SERIAL" exec-out cat "$target/root/private/var/tmp/network-results" >> "$output/guest.log"
+fi
 if [[ $scene_host_mode != none ]]; then
     grep -aE 'posix_spawn .* -> pid ' "$output/guest.log" > "$output/guest-processes.log" || true
     device "if [ -f '$target/root/private/var/tmp/runtime-scene-host.log' ]; then cat '$target/root/private/var/tmp/runtime-scene-host.log'; fi" \
         | tee "$output/scene-host.log"
 fi
-if [[ -z $app_ipa && ( $scene_host_mode == none || $scene_host_mode == app ) ]]; then
+if [[ $mode == amap && -z $app_ipa && ( $scene_host_mode == none || $scene_host_mode == app ) ]]; then
     home=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["env"]["HOME"])' "$output/launch.json")
     adb -s "$ANDROID_SERIAL" exec-out cat "$target/root$home/UIKitProbe.log" > "$output/UIKitProbe.log" || true
     cat "$output/UIKitProbe.log"
@@ -413,7 +827,97 @@ if [[ -n $validator_pid ]]; then
     cleanup_panel
     cat "$output/native-panel.log"
 fi
+cleanup_status_bridge
+if [[ -z ${IOSRUNTIME_KEEP_DEVICE_ROOT:-} ]]; then cleanup_root; fi
+cleanup_bridges
 trap - EXIT
+if [[ $mode == network ]]; then
+    if [[ -n ${wifi_pid:-} ]]; then
+        wait "$wifi_pid"
+    fi
+    if [[ -n ${wifi_pid:-} || ${IOSRUNTIME_NETWORK_CYCLE:-0} == 1 ]]; then
+        grep -a 'NetworkProbe withdrawn' "$output/guest.log"
+        grep -a 'NetworkProbe restored' "$output/guest.log"
+    fi
+    [[ $status == 0 ]] || exit "$status"
+    grep -a 'NetworkProbe CoreWiFi en0=1 power=1 scan=1' "$output/guest.log"
+    if [[ -n $profile_args ]]; then
+        grep -a 'NetworkProbe associated step=2 address=1' "$output/guest.log"
+        grep -a 'NetworkProbe disconnected step=2' "$output/guest.log"
+    fi
+    grep -a 'NetworkProbe online' "$output/guest.log"
+    grep -a 'NetworkProbe controls=1' "$output/guest.log"
+    if [[ -n ${IOSRUNTIME_NETWORK_ECHO:-} ]]; then grep -a 'NetworkProbe echo=1' "$output/guest.log"; fi
+    if [[ -z $profile_args ]]; then grep -a 'posix_spawn /usr/sbin/wifid -> pid' "$output/guest.log"; fi
+    grep -a 'NetworkProbe setup=1 en0=1 ipv4=1 match=1 dns=1' "$output/guest.log"
+    exit 0
+fi
+if [[ $mode == carplay_desktop ]]; then
+    # carplay-desktop-verdict:begin
+    carplay_desktop_verdict() {
+        local output=$1 status=$2 panel_status=$3
+        local guest_log="$output/guest.log"
+        grep -aE 'posix_spawn .* -> pid |DashBoard|CarPlay|RuntimeSceneHost|runtime-scene-host|CarPlayApp' "$guest_log" | tail -200 || true
+        if [[ -f "$output/UIKitProbe.log" ]]; then cat "$output/UIKitProbe.log"; fi
+        echo "CarPlay desktop guest status=$status logs=$output"
+        if [[ $status != 0 && $status != 124 ]]; then
+            tail -40 "$guest_log" >&2 || true
+            return "$status"
+        fi
+        if [[ $panel_status != 0 ]]; then
+            echo "CarPlay desktop panel validator failed status=$panel_status" >&2
+            return "$panel_status"
+        fi
+        if grep -aEq 'guest breakpoint .*CarPlay\.app/CarPlay|\[CarPlayDesktop\] raw\.exception|dashboard\.launch\.(exception|failed)' "$guest_log"; then
+            echo "CarPlay desktop main process crashed" >&2
+            return 1
+        fi
+        if grep -aEq 'ikernel: pid [0-9]+ \(.*CarPlay\.app/CarPlay\) exits, status 0x[0-9a-fA-F]*[1-9a-fA-F][0-9a-fA-F]*' "$guest_log"; then
+            echo "CarPlay desktop main process exited abnormally" >&2
+            return 1
+        fi
+        if [[ ${IOSRUNTIME_WIRELESS_DISPLAY:-0} == 1 ]]; then
+            grep -aFq 'com.apple.backboardd.virtualframebuffer|lookup-handle=' "$guest_log" || {
+                echo "Wireless run missing virtual framebuffer request" >&2
+                return 1
+            }
+            echo "Wireless run ended. Confirm received frames on the external display."
+            return 0
+        fi
+        grep -a -q '\[CarPlayDesktop\]\[main\] desktop\.ready' "$guest_log" || { echo "CarPlay desktop missing desktop.ready evidence" >&2; return 1; }
+        grep -a -q 'RuntimeSceneHost native attach pid=[0-9][0-9]* .*acknowledged=1 rendered=1' "$guest_log" || { echo "CarPlay desktop missing native attach rendered evidence" >&2; return 1; }
+        grep -a -q '\[CarPlayDesktop\]\[main\] home\.loaded view=yes frame=' "$guest_log" || { echo "CarPlay desktop missing home.loaded evidence" >&2; return 1; }
+        grep -a -q '\[CarPlayDesktop\]\[main\] desktop\.attached' "$guest_log" || { echo "CarPlay desktop missing desktop.attached evidence" >&2; return 1; }
+        grep -a -q 'SwapEnd state:' "$guest_log" || { echo "CarPlay desktop missing SwapEnd evidence" >&2; return 1; }
+        return 0
+    }
+    # carplay-desktop-verdict:end
+    carplay_desktop_verdict "$output" "$status" "$panel_status" || exit $?
+    exit 0
+fi
+if [[ $mode == carplay ]]; then
+    grep -a '\[CarPlay\]' "$output/guest.log" || true
+    if [[ $status != 0 && $status != 124 ]]; then
+        tail -40 "$output/guest.log" >&2
+        exit "$status"
+    fi
+    # carplay-bridge-verdict:begin
+    if grep -a -E 'ACCTransport.*open /dev/idroid-bt failed|wifi link: cannot listen' "$output/guest.log" >&2; then
+        echo 'CarPlay host bridge startup failed' >&2
+        exit 1
+    fi
+    # carplay-bridge-verdict:end
+    grep -a -q '\[CarPlay\] framework.loaded' "$output/guest.log"
+    grep -a -q '\[CarPlay\] service.registered service=com.apple.carkit.service' "$output/guest.log"
+    grep -a -q '\[CarPlay\] carkitd.started service=com.apple.carkit.service' "$output/guest.log"
+    grep -a -q '\[CarPlay\] xpc.connected' "$output/guest.log"
+    grep -a -q '\[CarPlay\] vehicle.query.completed count=' "$output/guest.log"
+    grep -a -q '\[CarPlay\] service.ready' "$output/guest.log"
+    completions=$(grep -a -c '\[CarPlay\] vehicle.query.completed count=' "$output/guest.log")
+    [[ $completions -ge 2 ]] || { echo "CarPlay probe completed only $completions vehicle queries" >&2; exit 1; }
+    echo "CarPlay probe completed $completions successful vehicle queries"
+    exit 0
+fi
 if [[ -n $app_ipa ]]; then
     if [[ $status != 0 && $status != 124 ]]; then
         exit "$status"

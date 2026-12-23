@@ -53,6 +53,7 @@ const char* uuid_str(bool is_mac = false);
 const uint8_t* uuid_bytes(bool is_mac = false);
 uint64_t ecid();
 const uint8_t* mac_wifi();
+void load_host_bluetooth(const char* scratch);
 const uint8_t* mac_bt();
 const uint8_t* mac_eth();
 

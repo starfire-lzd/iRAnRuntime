@@ -14,6 +14,8 @@
 #include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <xpc/xpc.h>
+extern xpc_object_t xpc_create_from_plist(const void *, size_t);
 
 extern char **environ;
 extern int posix_spawnattr_setspecialport_np(posix_spawnattr_t *, mach_port_t, int);
@@ -45,6 +47,13 @@ typedef struct {
     Message message;
     mach_msg_max_trailer_t trailer;
 } Envelope;
+
+static bool trace_services(void) {
+    static int trace = -1;
+    if (trace < 0)
+        trace = getenv("RUNTIME_CARPLAY_TRACE_SERVICES") != NULL;
+    return trace == 1;
+}
 
 static void release(mach_port_t port) {
     if (MACH_PORT_VALID(port))
@@ -404,6 +413,7 @@ static int bootstrap_probe(const char *symbol) {
 enum {
     BOOTSTRAP_CHECK_IN = 0x400000ce,
     BOOTSTRAP_LOOK_UP = 0x400000cf,
+    XPC_SERVICE_INFO = 0x400002ce,
     XPC_EVENT_SNAPSHOT = 0x40000193,
     XPC_EVENT_WATCH = 0x10000196,
     XPC_SERVICE_LOOK_UP = 0x40000324,
@@ -437,7 +447,7 @@ static uint32_t wire_u32(const unsigned char *bytes) {
     return value;
 }
 
-static bool matches_string(const NativeMessage *message, const char *field, const char *expected) {
+static bool matches_field(const NativeMessage *message, const char *field, uint32_t kind, const void *expected) {
     size_t offset = sizeof message->header;
     if (message->header.msgh_bits & MACH_MSGH_BITS_COMPLEX) {
         if (message->body.msgh_descriptor_count != 1 || message->port.type != MACH_MSG_PORT_DESCRIPTOR)
@@ -465,9 +475,12 @@ static bool matches_string(const NativeMessage *message, const char *field, cons
         uint32_t type = wire_u32(cursor);
         cursor += 4;
         switch (type) {
+        case XPC_BOOL:
         case XPC_UINT64:
         case XPC_INT64:
-            width = 8;
+            width = type == XPC_BOOL ? 4 : 8;
+            if (type == kind && !strcmp(key, field))
+                return width <= (size_t)(end - cursor) && !memcmp(cursor, expected, width);
             break;
         case XPC_UUID:
             width = 16;
@@ -482,7 +495,7 @@ static bool matches_string(const NativeMessage *message, const char *field, cons
             size_t length = wire_u32(cursor);
             cursor += 4;
             width = (length + 3) & ~(size_t)3;
-            if (!strcmp(key, field))
+            if (kind == XPC_STRING && !strcmp(key, field))
                 return width <= (size_t)(end - cursor) && length == strlen(expected) + 1 &&
                        memcmp(cursor, expected, length) == 0;
             break;
@@ -495,6 +508,10 @@ static bool matches_string(const NativeMessage *message, const char *field, cons
         cursor += width;
     }
     return false;
+}
+
+static bool matches_string(const NativeMessage *message, const char *field, const char *expected) {
+    return matches_field(message, field, XPC_STRING, expected);
 }
 
 static unsigned char *xpc_field(unsigned char *out, const char *key, uint32_t type) {
@@ -554,6 +571,50 @@ static kern_return_t native_reply(mach_port_t destination, int error, mach_port_
     return send_native_reply(&message, data, out, count);
 }
 
+static unsigned char *put_string(unsigned char *out, const char *key, const char *value) {
+    out = xpc_field(out, key, XPC_STRING);
+    uint32_t size = (uint32_t)strlen(value) + 1;
+    memcpy(out, &size, sizeof size);
+    memcpy(out + 4, value, size);
+    return out + 4 + ((size + 3) & ~3u);
+}
+
+// libxpc asks launchd for its own embedded service configuration before check-in.
+static bool send_service_info(mach_port_t destination, const char *executable) {
+    const char *slash = strrchr(executable, '/');
+    if (!slash || slash - executable < 4 || strncmp(slash - 4, ".xpc", 4))
+        return false;
+    char path[PATH_MAX];
+    if (snprintf(path, sizeof path, "%.*s/Info.plist", (int)(slash - executable), executable) >= (int)sizeof path)
+        return false;
+    FILE *file = fopen(path, "rb");
+    if (!file) return false;
+    unsigned char bytes[16384];
+    size_t length = fread(bytes, 1, sizeof bytes, file);
+    fclose(file);
+    xpc_object_t plist = xpc_create_from_plist(bytes, length);
+    if (!plist) return false;
+    const char *identifier = xpc_dictionary_get_string(plist, "CFBundleIdentifier");
+    xpc_object_t config = xpc_dictionary_get_value(plist, "XPCService");
+    const char *type = config ? xpc_dictionary_get_string(config, "ServiceType") : NULL;
+    bool supported = identifier && type && strlen(identifier) + strlen(type) < 8000;
+    if (supported) {
+        NativeMessage reply = {0};
+        reply.header.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0);
+        reply.header.msgh_remote_port = destination;
+        reply.header.msgh_id = XPC_REPLY;
+        unsigned char *data = (unsigned char *)&reply + sizeof reply.header;
+        unsigned char *out = put_string(data + 20, "identifier", identifier);
+        unsigned char *nested = xpc_field(out, "xpcservice-dict", XPC_DICTIONARY);
+        out = put_string(nested + 8, "ServiceType", type);
+        uint32_t header[] = {(uint32_t)(out - nested - 4), 1};
+        memcpy(nested, header, sizeof header);
+        send_native_reply(&reply, data, out, 2);
+    }
+    xpc_release(plist);
+    return supported;
+}
+
 static kern_return_t send_event_snapshot(mach_port_t destination) {
     NativeMessage message = {0};
     message.header.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0);
@@ -579,6 +640,7 @@ typedef struct {
     char *name;
     char *executable;
     bool no_arguments;
+    bool autostart;
     char **arguments;
     size_t argument_count;
     Persona persona;
@@ -588,7 +650,12 @@ typedef struct {
     bool reset_at_close;
     PendingLookup *pending;
     mach_port_t notify_watch;
+    char *env[16];
+    size_t env_count;
 } Service;
+
+static char **application_environment(const char *home, char *home_env, char *fixed_env, char *tmp_env,
+                                      char **extra, size_t extra_count);
 
 static Service *find_service(Service *services, size_t count, const NativeMessage *message) {
     for (size_t i = 0; i < count; ++i)
@@ -650,6 +717,11 @@ static bool same_provider(const Service *a, const Service *b) {
     for (size_t i = 1; i < a->argument_count; ++i)
         if (strcmp(a->arguments[i], b->arguments[i]))
             return false;
+    if (a->env_count != b->env_count)
+        return false;
+    for (size_t i = 0; i < a->env_count; ++i)
+        if (strcmp(a->env[i], b->env[i]))
+            return false;
     return true;
 }
 
@@ -658,8 +730,18 @@ static int activate_service(Service *service, Service *services, size_t count, m
         return 0;
     char *args[] = {service->executable, service->no_arguments ? NULL : service->name, NULL};
     char **arguments = service->arguments ? service->arguments : args;
-    if (spawn_managed(&service->pid, arguments, environ, manager, &service->persona))
-        return BOOTSTRAP_UNKNOWN_SERVICE;
+    char **env = environ;
+    char **extra_env = NULL;
+    if (service->env_count) {
+        char home_env[PATH_MAX], fixed_env[PATH_MAX], tmp_env[PATH_MAX];
+        extra_env = application_environment(NULL, home_env, fixed_env, tmp_env, service->env, service->env_count);
+        if (!extra_env)
+            return ENOMEM;
+        env = extra_env;
+    }
+    int spawn_error = spawn_managed(&service->pid, arguments, env, manager, &service->persona);
+    free(extra_env);
+    if (spawn_error) return BOOTSTRAP_UNKNOWN_SERVICE;
     if (!strcmp(service->name, RB_SCENE_SERVICE) ||
         !strcmp(service->name, "com.apple.frontboard.systemappservices"))
         rb_started(RB_HOST, service->pid);
@@ -707,6 +789,39 @@ static Service *notify_publisher(Service *services, size_t count,
     return NULL;
 }
 
+typedef struct {
+    const char *bundle;
+    const char *app;
+    const char *home;
+    char *env[32];
+    size_t env_count;
+} AlternateApp;
+
+static AlternateApp g_alt;
+static pid_t g_alt_pid;
+static mach_port_t g_manager_port;
+static const Persona *g_alt_persona;
+
+static int launch_alternate_app(void) {
+    if (!g_alt.app || !g_manager_port || g_alt_pid)
+        return EINVAL;
+    char home_env[PATH_MAX], fixed_env[PATH_MAX], tmp_env[PATH_MAX];
+    char **env = application_environment(g_alt.home, home_env, fixed_env, tmp_env,
+                                         g_alt.env, g_alt.env_count);
+    if (!env)
+        return ENOMEM;
+    char *args[] = {(char *)g_alt.app, NULL};
+    pid_t pid = 0;
+    int error = spawn_managed(&pid, args, env, g_manager_port, g_alt_persona);
+    free(env);
+    if (error)
+        return error;
+    g_alt_pid = pid;
+    rb_started(RB_APP, pid);
+    fprintf(stderr, "RuntimeManager alternate app pid=%d bundle=%s\n", pid, g_alt.bundle ?: "(unknown)");
+    return 0;
+}
+
 static void handle_native(NativeMessage *message, mach_msg_size_t capacity,
                           Service *services, size_t count, mach_port_t manager) {
     mach_port_t sender = message->header.msgh_remote_port;
@@ -719,9 +834,35 @@ static void handle_native(NativeMessage *message, mach_msg_size_t capacity,
             audit = trailer;
     }
     int id = message->header.msgh_id;
-    if (id >= RB_QUERY && id <= RB_RELEASE) {
+    if (id == RB_LAUNCH_APP) {
+        size_t max = message->header.msgh_size > sizeof(mach_msg_header_t)
+            ? message->header.msgh_size - sizeof(mach_msg_header_t) : 0;
+        if (max && max < RB_LAUNCH_PAYLOAD_MAX) {
+            char bundle[RB_LAUNCH_PAYLOAD_MAX];
+            memcpy(bundle, (const unsigned char *)message + sizeof(mach_msg_header_t), max);
+            bundle[max] = 0;
+            if (!g_alt.bundle || !strcmp(bundle, g_alt.bundle))
+                launch_alternate_app();
+        }
+        message->header.msgh_remote_port = MACH_PORT_NULL;
+        message->header.msgh_bits &= ~MACH_MSGH_BITS_REMOTE_MASK;
+        mach_msg_destroy(&message->header);
+        return;
+    }
+    if ((id >= RB_QUERY && id <= RB_RELEASE) || id == RB_QUERY_ALT) {
         rb_handle(&message->header, audit ? (pid_t)audit->msgh_audit.val[5] : 0);
         return;
+    }
+    if (id == XPC_SERVICE_INFO && audit &&
+        matches_field(message, "self", XPC_BOOL, &(uint32_t){1}) &&
+        matches_field(message, "type", XPC_UINT64, &(uint64_t){6})) {
+        for (size_t i = 0; i < count; ++i) {
+            if (services[i].pid != (pid_t)audit->msgh_audit.val[5] || !services[i].executable)
+                continue;
+            if (send_service_info(sender, services[i].executable))
+                return;
+            break;
+        }
     }
     if (id == XPC_EVENT_SNAPSHOT || id == XPC_EVENT_WATCH) {
         Service *publisher = notify_publisher(services, count, message, audit);
@@ -774,6 +915,10 @@ static void handle_native(NativeMessage *message, mach_msg_size_t capacity,
     message->header.msgh_remote_port = MACH_PORT_NULL;
     message->header.msgh_bits &= ~MACH_MSGH_BITS_REMOTE_MASK;
     mach_msg_destroy(&message->header);
+    if (trace_services() && service && (check_in || id == BOOTSTRAP_LOOK_UP || id == XPC_SERVICE_LOOK_UP))
+        fprintf(stderr, "RuntimeManager %s %s pid=%d error=%d checked_in=%d\n",
+                check_in ? "check-in" : "lookup", service->name,
+                audit ? (int)audit->msgh_audit.val[5] : -1, error, service->checked_in);
     if (sender && native_reply(sender, error, error ? MACH_PORT_NULL : service->port, check_in, check_in ? NULL : audit)
             == KERN_SUCCESS && check_in && !error)
         service->checked_in = true;
@@ -829,6 +974,12 @@ static int launch_app(char **args, Service *services, size_t count, const char *
         fputs("RuntimeManager could not set container environment\n", stderr);
         return 1;
     }
+    pid_t installer = 0;
+    if (manager && g_alt.app && access("/usr/local/bin/runtime-installer", X_OK) == 0) {
+        char *install_args[] = {"/usr/local/bin/runtime-installer", NULL};
+        int rc = spawn_managed(&installer, install_args, environ, manager, persona);
+        if (rc) fprintf(stderr, "RuntimeManager installer: %s\n", strerror(rc));
+    }
     pid_t pid = 0;
     int error = manager || persona ? spawn_managed(&pid, args, env, manager, persona)
                         : posix_spawn(&pid, args[0], NULL, NULL, args, env);
@@ -839,7 +990,14 @@ static int launch_app(char **args, Service *services, size_t count, const char *
         return 126;
     }
 
+    for (size_t i = 0; i < count; ++i) {
+        if (services[i].autostart && services[i].executable && !services[i].pid)
+            activate_service(&services[i], services, count, manager);
+    }
     rb_started(RB_APP, pid);
+    g_manager_port = manager;
+    g_alt_persona = persona;
+    g_alt_pid = 0;
     NativeMessage small_message;
     NativeMessage *message = &small_message;
     mach_msg_size_t capacity = sizeof small_message;
@@ -852,6 +1010,19 @@ static int launch_app(char **args, Service *services, size_t count, const char *
             perror("RuntimeManager waitpid");
             status = 1 << 8;
             break;
+        }
+        if (installer) {
+            int install_status;
+            if (wait_child(installer, &install_status, WNOHANG) == installer)
+                installer = 0;
+        }
+        if (g_alt_pid) {
+            int alt_status = 0;
+            pid_t alt = wait_child(g_alt_pid, &alt_status, WNOHANG);
+            if (alt == g_alt_pid) {
+                rb_exited(g_alt_pid, alt_status);
+                g_alt_pid = 0;
+            }
         }
         reap_services(services, count);
         retry_lookups(services, count, manager);
@@ -880,6 +1051,13 @@ static int launch_app(char **args, Service *services, size_t count, const char *
         }
         handle_native(message, capacity, services, count, manager);
     }
+    if (installer) stop_child(installer);
+    if (g_alt_pid) {
+        stop_child(g_alt_pid);
+        rb_exited(g_alt_pid, 15 << 8);
+        g_alt_pid = 0;
+    }
+    g_manager_port = MACH_PORT_NULL;
     rb_exited(pid, status);
     if (message != &small_message)
         free(message);
@@ -984,8 +1162,22 @@ int main(int argc, char **argv) {
         }
         if (!strcmp(argv[arg], "--home") && argv[arg + 1][0] == '/') {
             home = argv[arg + 1];
+        } else if (!strcmp(argv[arg], "--alt-bundle") && argv[arg + 1][0]) {
+            g_alt.bundle = argv[arg + 1];
+        } else if (!strcmp(argv[arg], "--alt-app") && argv[arg + 1][0] == '/') {
+            g_alt.app = argv[arg + 1];
+        } else if (!strcmp(argv[arg], "--alt-home") && argv[arg + 1][0] == '/') {
+            g_alt.home = argv[arg + 1];
+        } else if (!strcmp(argv[arg], "--alt-env") && strchr(argv[arg + 1], '=') &&
+                   g_alt.env_count < sizeof g_alt.env / sizeof *g_alt.env) {
+            g_alt.env[g_alt.env_count++] = argv[arg + 1];
         } else if (!strcmp(argv[arg], "--app-env") && strchr(argv[arg + 1], '=') && argv[arg + 1][0] != '=') {
             app_env[app_env_count++] = argv[arg + 1];
+        } else if (!strcmp(argv[arg], "--autostart-provider") && argv[arg + 1][0] &&
+                   arg + 2 < argc && argv[arg + 2][0] == '/') {
+            services[count++] = (Service){.name = argv[arg + 1], .executable = argv[arg + 2],
+                                           .no_arguments = true, .autostart = true};
+            ++arg;
         } else if (!strcmp(argv[arg], "--service") && argv[arg + 1][0]) {
             services[count++] = (Service){.name = argv[arg + 1]};
         } else if (!strcmp(argv[arg], "--app-persona") && !strcmp(argv[arg + 1], "mobile")) {
@@ -998,6 +1190,10 @@ int main(int argc, char **argv) {
                 !uid_argument(argv[arg + 3], &persona->gid))
                 return 2;
             arg += 2;
+        } else if (!strcmp(argv[arg], "--provider-env") && count &&
+                   services[count - 1].executable && strchr(argv[arg + 1], '=') &&
+                   services[count - 1].env_count < sizeof services[count - 1].env / sizeof *services[count - 1].env) {
+            services[count - 1].env[services[count - 1].env_count++] = argv[arg + 1];
         } else if (!strcmp(argv[arg], "--provider-arg") && count && services[count - 1].no_arguments) {
             Service *service = &services[count - 1];
             if (!service->arguments) {
@@ -1023,8 +1219,8 @@ int main(int argc, char **argv) {
         return status ? status : launch_app(argv + arg + 1, services, count, home, app_persona, app_env, app_env_count);
     }
     fprintf(stderr, "usage: %s --self-test | --bootstrap-probe | [--init-user] [--home /container] "
-                    "[--service name] [--provider name /absolute/executable] "
-                    "[--provider-no-args name /absolute/executable] [--provider-arg arg] "
+                    "[--service name] [--autostart-provider name /absolute/executable] [--provider name /absolute/executable] "
+                    "[--provider-no-args name /absolute/executable] [--provider-arg arg] [--provider-env NAME=VALUE] "
                     "[--provider-persona id uid gid] [--reset-at-close] [--app-persona mobile] [--app-env NAME=VALUE] --app /absolute/executable [args...]\n", argv[0]);
     return 2;
 }

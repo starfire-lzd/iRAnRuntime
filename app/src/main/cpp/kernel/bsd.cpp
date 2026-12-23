@@ -260,7 +260,16 @@ Sys open_bridge(int flags, const char* name, uint8_t stream, unsigned decoder = 
       static_cast<int>(sizeof(address.sun_path))) return Sys::fail(d::ENAMETOOLONG_);
   int fd = socket(AF_UNIX, SOCK_STREAM | ((flags & O_CLOEXEC) ? SOCK_CLOEXEC : 0), 0);
   if (fd < 0) return host(fd);
-  if (connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0) {
+  socklen_t length = sizeof(address);
+  // A shell boot cannot bind socket files under the guest root. Use the same
+  // per-boot name in the abstract namespace, with the usual peer UID check.
+  if (getuid() == 2000 && !strcmp(name, "avc.sock")) {
+    size_t n = strlen(address.sun_path);
+    memmove(address.sun_path + 1, address.sun_path, n);
+    address.sun_path[0] = 0;
+    length = offsetof(sockaddr_un, sun_path) + 1 + n;
+  }
+  if (connect(fd, reinterpret_cast<sockaddr*>(&address), length) != 0) {
     const int err = errno;
     close(fd);
     return Sys::fail(d::err(err));
@@ -923,6 +932,10 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
     if (avc::active.mac) required |= avc::kSurfaces;
     return open_bridge(lflags | O_CLOEXEC, "avc.sock", 0, required);
   }
+  if (!strcmp(host_path, "/dev/idroid-video-encoder")) {
+    if ((lflags & O_ACCMODE) != O_RDWR) return Sys::fail(d::EACCES_);
+    return open_bridge(lflags | O_CLOEXEC, "avc.sock", 0);
+  }
   if (!strcmp(host_path, "/dev/idroid-folder")) {
     if ((lflags & O_ACCMODE) != O_RDWR || !folder_provider()) return Sys::fail(d::EACCES_);
     return open_bridge(lflags, "folder.sock", 0);
@@ -947,6 +960,13 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
                        : !strcmp(g_exe_path, "/usr/libexec/audiomxd");
     if (!allowed) return Sys::fail(d::EPERM_);
     return host(hostlink::audio_open(lflags & O_CLOEXEC));
+  }
+  if (!strcmp(host_path, hostlink::kBtDevice)) {
+    if ((lflags & O_ACCMODE) != O_RDWR) return Sys::fail(d::EACCES_);
+    if (strcmp(g_exe_path, "/usr/local/bin/runtime-acc-transport") &&
+        strcmp(g_exe_path, "/usr/sbin/bluetoothd"))
+      return Sys::fail(d::EPERM_);
+    return host(hostlink::bt_open(lflags & O_CLOEXEC));
   }
   if (!strcmp(host_path, hostlink::kVolumeDevice)) return host(hostlink::volume_open(lflags & O_CLOEXEC));
   if (!strcmp(host_path, "/dev/fsevents")) return host(open("/dev/null", O_RDONLY | (lflags & O_CLOEXEC)));
@@ -3198,7 +3218,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         case 0xc0644e03u: {  // CTLIOCGINFO (struct ctl_info: id, name[96])
           if (!a[2] || !vm::range_in_guest(a[2], 100)) return Sys::fail(d::EFAULT_);
           const char* name = gp<char>(a[2]) + 4;
-          uint32_t id = !strncmp(name, "com.apple.network.statistics", 96) ? 2u : 1u;
+          uint32_t id = !strncmp(name, "com.apple.network.statistics", 96) ? 2u :
+                        !strncmp(name, "com.apple.net.netagent", 96) ? 3u : 1u;
           memcpy(gp<void>(a[2]), &id, 4);
           return Sys::ok();
         }

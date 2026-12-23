@@ -7,7 +7,7 @@ import unittest
 
 
 class AmapLauncherDeployment(unittest.TestCase):
-    def deploy(self, fail):
+    def deploy(self, fail, script='scripts/deploy-amap-launcher.sh', *args):
         repo = Path(__file__).resolve().parents[2]
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
@@ -21,7 +21,7 @@ if 'install' in sys.argv and os.environ['FAIL_INSTALL'] == '1':
 ''')
             adb.chmod(0o755)
             log = directory / 'adb.log'
-            result = subprocess.run(['bash', str(repo / 'scripts/deploy-amap-launcher.sh')],
+            result = subprocess.run(['bash', str(repo / script), *args],
                 env={**os.environ, 'PATH': str(directory) + os.pathsep + os.environ['PATH'],
                      'ANDROID_SERIAL': 'fixture', 'FAIL_INSTALL': str(int(fail)), 'ADB_LOG': str(log)},
                 capture_output=True, text=True)
@@ -38,3 +38,11 @@ if 'install' in sys.argv and os.environ['FAIL_INSTALL'] == '1':
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertLess(calls.index('install -r'), calls.index('am start'))
         self.assertNotIn('tar ', calls)
+
+    def test_panel_installs_and_starts_once_without_device_staging(self):
+        result, calls = self.deploy(False, 'guest/runtime-render/test-backboard.sh',
+                                    '--external-scene', '--show-panel')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(calls.count('install -r'), 1)
+        self.assertEqual(calls.count('am start'), 1)
+        self.assertNotIn('push ', calls)

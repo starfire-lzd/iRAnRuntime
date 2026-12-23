@@ -1,34 +1,23 @@
-# Android certificate trust
+# Android 证书信任服务
 
-`runtime-trustd` receives native Security XPC requests on `com.apple.trustd`.
-It sends the public certificate chain, hostname, explicit anchors and verification date
-through loopback TCP port 37978 to `AndroidTrustService` in `:app`.
-The service calls the existing `dev.iosruntime.counter.ServerTrust` implementation;
-Gradle copies that source into the host build rather than maintaining a second policy.
+`runtime-trustd` 在 `com.apple.trustd` 接收原生 Security 的 XPC 请求，经本机 TCP 端口 37978 向 AndroidTrustService 传递公开证书链、主机名、显式信任锚和验证日期。Android 服务调用主源集中的 [ServerTrust](../../app/src/main/java/dev/iosruntime/ikernel/ServerTrust.java)。
 
-The backend checks Android trust roots, PKIX chains and HTTPS hostnames. The receiver
-returns the verified DER chain to native Security. Basic X.509 and SSL policies are
-supported; other operations or policy options fail. Android trust policy remains the
-backend's policy, including its existing limitations described in
-`app/src/main/cpp/runtime/crypto/README.md`.
+后端使用 Android 信任根，检查 PKIX 证书链和 HTTPS 主机名。客体将验证后的 DER 证书链返回原生 Security。支持基本 X.509 与 SSL 策略，其他操作或策略选项返回失败。
 
-`HostActivity` and `NativePanelActivity` start the Android service. RuntimeManager launches
-the guest receiver using:
+## 启动与注册
 
-```
+Gradle 任务 `:app:buildRuntimeTrust` 生成 RuntimeTrust 资产。HostActivity 和 NativePanelActivity 使用 Android 端服务。RuntimeManager 通过以下声明启动客体服务：
+
+```text
 --provider-no-args com.apple.trustd /usr/local/bin/runtime-trustd
 ```
 
-`guest/runtime-render/test-backboard.sh` builds and registers it. The host application's
-guest asset is named `RuntimeTrust` and is registered by `HostActivity` when it launches an app.
+## 独立探针
 
-With the Android viewer running and a prepared device root:
+启动 Android 面板并准备好设备测试根目录后，将示例路径换成对应目录：
 
 ```sh
-ANDROID_SERIAL=aeeed727 tests/ikernel/test-trust-service.sh /data/local/tmp/iosruntime-backboard.EXAMPLE
+ANDROID_SERIAL=DEVICE tests/ikernel/test-trust-service.sh /data/local/tmp/iosruntime-backboard.EXAMPLE
 ```
 
-The test runs native SecTrust through RuntimeManager in a separate scratch arena.
-An ephemeral test root is supplied only in the evaluation request. It accepts its valid
-leaf and rejects a wrong hostname, an untrusted root, an expired verification date and
-an altered signature. No certificate is installed into the Android trust store.
+测试通过 RuntimeManager 在独立临时空间运行原生 SecTrust。临时信任根只随本次验证请求传入。有效叶证书应通过，主机名错误、根不受信任、验证日期超过有效期或签名被改动均应被拒绝。测试不向 Android 信任库安装证书。

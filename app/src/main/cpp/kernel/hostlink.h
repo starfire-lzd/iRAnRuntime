@@ -295,6 +295,13 @@ void cursor_pos(int32_t x, int32_t y, uint32_t w, uint32_t h, uint32_t panel_w, 
 inline constexpr char kAudioDevice[] = "/dev/idroid-audio";
 int audio_open(bool cloexec);
 
+// Bluetooth iAP2 transport stream. Android's RFCOMM iAP2 service connects to TCP
+// `panel_port + 3`; the guest side opens /dev/idroid-bt to get a bidirectional byte
+// stream. Only the native iAP2 transport process may open it. One connection is served
+// per open; when either end closes, the guest descriptor sees EOF and the listener ends.
+inline constexpr char kBtDevice[] = "/dev/idroid-bt";
+int bt_open(bool cloexec);
+
 // The speaker's volume, from the driver in the guest to the app that plays its sound:
 // /dev/idroid-volume, 8-byte records, u32 'IDVL' and f32 (0..1), one when iOS's volume
 // changes. The app reads them from a socket beside the root (g_volume_socket).

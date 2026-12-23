@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import os
 from pathlib import Path, PurePosixPath
 import plistlib
 import shutil
@@ -33,12 +34,22 @@ def create_container(parent, identifier, content_class, populate):
     with TemporaryDirectory(dir=parent) as staging:
         source = Path(staging)
         populate(source)
-        (source / METADATA).write_bytes(plistlib.dumps({
+        metadata = {
             "MCMMetadataIdentifier": identifier,
             "MCMMetadataUUID": name,
             "MCMMetadataContentClass": content_class,
             "MCMMetadataSchemaVersion": 1,
-        }, fmt=plistlib.FMT_BINARY))
+        }
+        if content_class == 1:
+            # Same bundle ownership and installation metadata as fwprep.
+            metadata.update({
+                "MCMMetadataActiveDPClass": -1,
+                "MCMMetadataCreator": "com.apple.mobile.installd",
+                "MCMMetadataInfo": {"com.apple.MobileInstallation.ContentProtectionClass": -1},
+                "MCMMetadataOwnership": {"gid": 33, "mode": "u+rwx,g+rx,o+rx", "uid": 33, "version": 1},
+                "MCMMetadataVersion": 11,
+            })
+        (source / METADATA).write_bytes(plistlib.dumps(metadata, fmt=plistlib.FMT_BINARY))
         source.chmod(0o755)
         source.rename(parent / name)
     return name
@@ -101,11 +112,18 @@ def unpack(archive, prefix, directory, executable):
         with archive.open(member) as source, target.open("wb") as output:
             shutil.copyfileobj(source, output)
         target.chmod(0o755 if mode & 0o111 or relative == PurePosixPath(executable) else 0o644)
+    # The mobile guest must be able to traverse the installed bundle regardless of host umask.
+    for folder, _, _ in os.walk(directory):
+        os.chmod(folder, 0o755)
     for target, link in links:
         target.symlink_to(link)
 
 
-def stage(root, ipa, data_root=None):
+def merge_scene_domains(info_path):
+    domains = plistlib.loads(info_path.read_bytes())
+    return isinstance(domains.get("BSServiceDomains"), dict)
+
+def stage(root, ipa, data_root=None, allow_arm64e=False, merge_scene=False):
     bundles = root / BUNDLES.relative_to("/")
     data = (data_root or root) / DATA.relative_to("/")
     with ZipFile(ipa) as archive:
@@ -115,7 +133,7 @@ def stage(root, ipa, data_root=None):
         executable = info.get("CFBundleExecutable")
         if not isinstance(executable, str) or not executable or "/" in executable or executable in (".", ".."):
             raise ValueError("Invalid CFBundleExecutable")
-        arm64(archive.read(prefix + executable), executable)
+        arm64(archive.read(prefix + executable), executable, allow_arm64e=allow_arm64e)
         app = PurePosixPath(prefix).name
         bundle = container_for(bundles, identifier)
         if bundle is None:
@@ -133,8 +151,11 @@ def stage(root, ipa, data_root=None):
 
     home_id = container_for(data, identifier) or create_container(data, identifier, 2, create_data)
     home = str(DATA / home_id)
+    info_path = root / BUNDLES.relative_to("/") / bundle / app / "Info.plist"
+    merged = merge_scene and info_path.is_file() and merge_scene_domains(info_path)
     return {
         "app": str(BUNDLES / bundle / app / executable),
+        "scene_domains_merged": merged,
         "bundle_id": identifier,
         "env": {"HOME": home, "CFFIXED_USER_HOME": home, "TMPDIR": f"{home}/tmp/"},
     }
@@ -145,11 +166,13 @@ def main():
     parser.add_argument("root", type=Path, help="local ikernel root")
     parser.add_argument("ipa", type=Path, help="local IPA")
     parser.add_argument("--data-root", type=Path, help="separate local staging root for Data")
+    parser.add_argument("--allow-arm64e", action="store_true", help="allow arm64e-only system applications")
+    parser.add_argument("--merge-scene-domains", action="store_true", help="merge RuntimeSceneHost into an app BSServiceDomains plist")
     args = parser.parse_args()
     if not args.root.is_dir():
         parser.error("root must be an existing directory")
     try:
-        print(json.dumps(stage(args.root, args.ipa, args.data_root)))
+        print(json.dumps(stage(args.root, args.ipa, args.data_root, args.allow_arm64e, args.merge_scene_domains)))
     except (BadZipFile, KeyError, OSError, ValueError) as error:
         parser.exit(1, f"{error}\n")
 

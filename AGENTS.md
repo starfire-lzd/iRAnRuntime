@@ -1,40 +1,43 @@
-# Repository Guidelines
+# AndroidRuntime 开发规范
 
-## Project Structure & Module Organization
+## 工程边界
 
-AndroidRuntime runs iOS guest programs on an Android host through ikernel. Gradle contains one module, `:app`.
+- AndroidRuntime 是单模块 Android APK 工程，正式构建入口为仓库根目录的 Gradle Wrapper 和 `:app`。环境准备与命令见[构建说明](docs/build.md)。开发顺序和阶段验收以[实施路线图](docs/runtime-roadmap.md)为准。
+- 开发前阅读[架构说明](docs/architecture.md)、相关专项文档和组件 README。修改接口时同步检查调用方、服务端和打包配置。
+- Android 界面和硬件桥接放在 `app/src/main/`，ikernel 放在 `app/src/main/cpp/kernel/`，客体服务放在 `guest/`，构建工具放在 `tools/`，回归用例放在 `tests/` 或相应模块的测试目录。
+- 优先扩展现有组件。已有自研服务继续完善，新增简单服务优先自研，复杂跨进程服务优先复用原生进程。目标进程内优先使用原生 iOS 依赖库。
+- Android Host 提供实际硬件能力和状态。通用兼容问题在所属系统层解决，禁止按特定应用、包名或接收端添加专用补丁。
 
-- `app/src/main/java/` contains Android activities and service bridges. `app/src/main/cpp/kernel/` contains ikernel.
-- `guest/` contains native guest services for lifecycle, scenes, rendering, location, DNS, and trust. Consult each component’s README before changing its interfaces.
-- `tools/` contains firmware preparation, IPA staging, and GPU integration tools. `scripts/` provides build and device entry points.
-- `tests/` contains Python host tests, C/Objective-C guest probes, and ABI comparisons.
-- `local/` holds private firmware, IPAs, and GPU binaries. `build/` holds generated artifacts and device evidence.
+## 构建与依赖
 
-## Build, Test, and Development Commands
+- 内核、GPU、Guest 组件和系统资源纳入 Gradle 任务图。新增组件声明输入、输出、任务依赖及最终打包位置。
+- 构建不得依赖连接的设备、上次调试留下的文件或手动执行过的测试脚本。安装后的正式功能不得依赖 ADB 补推文件。
+- 新增外部依赖在[依赖说明](docs/dependencies.md)或其引用的清单中记录来源、版本、许可、准备方式和使用方。禁止写死个人绝对路径或隐式引用其他工作区。
+- 区分系统资源、用户安装的应用和测试样本。不得为新增用户应用增加固定的 APK 构建依赖。
 
-Build on macOS with JDK 17, Android SDK 35, NDK `30.0.16248370`, and Xcode with the iPhoneOS SDK. Set `sdk.dir` in `local.properties` or export `ANDROID_HOME`.
+## 功能与服务
 
-```sh
-./gradlew :app:assembleDebug
-scripts/build-fwprep.sh host
-scripts/build-fwprep.sh android
-python3 -m unittest discover -s tests/ikernel -p 'test_*.py'
-tests/abi/check.sh xnu
-tests/abi/check.sh build
-```
+- 正式功能接入 APK 的统一 Runtime。面向用户的功能从正式界面可达，公共实现放在 `main`，`debug` 仅增加调试能力。
+- 复用应用安装、目录、进程、显示和场景管理。首页、外部文件入口和自动化调用同一业务接口。
+- 由正式代码和随包服务声明管理服务发现、启动条件、依赖、运行目录、环境变量及退出清理。优先复用固件的服务声明。
+- 修改组件时更新[服务目录](docs/services.md)中相应职责和依赖入口。涉及用户行为、构建方式或测试入口的变更同步更新对应文档。
 
-Gradle builds the APK, kernel, and bundled guest services. Firmware tools require Go and cgo. ABI commands compare macOS observations and build signed guest probes respectively.
+## 脚本与调试
 
-Install `app/build/outputs/apk/debug/app-debug.apk`, then run `ANDROID_SERIAL=DEVICE scripts/run-amap.sh` with the local inputs documented in README.md. Run only one instance of this entry point at a time.
+- 脚本用于构建辅助、资源处理、自动化测试和诊断。正式运行逻辑不得只存在于测试脚本中。
+- 优先复用已有工具。新增长期脚本在[构建说明](docs/build.md)或[测试说明](docs/testing.md)记录用途、调用方、输入、输出、外部依赖和设备影响。
+- 临时脚本、日志、截图和探针产物放在本机 `build/`。专项探针与 APK 争用设备资源时先停止对应工作区，同一设备只运行一个同类入口。
 
-## Coding Style & Naming Conventions
+## 编码与验证
 
-Follow surrounding code for indentation and brace placement. Java and Python generally use four spaces. Preserve existing SPDX headers. Use Java class names in PascalCase, Python tests named `test_*.py`, and descriptive hyphenated shell script names. Keep Android, kernel, and guest responsibilities in their existing directories. No repository-wide formatter is configured.
+- 项目维护的 Markdown 文档统一用中文撰写，标题和架构图标明中文职责。命令、路径、接口标识、原始日志及许可声明保留原文。
+- 遵循相邻代码的缩进和括号风格。Java 与 Python 通常使用四空格，Java 类名用 PascalCase，Python 测试用 `test_*.py`，Shell 脚本用含义明确的连字符名称。保留原有 SPDX 声明。仓库未配置全局格式化器。
+- 执行检查前明确它能发现什么故障，以及失败后如何处理。对改动行为补充有针对性的回归用例，不设统一覆盖率门槛。
+- 宿主测试使用 Python unittest，内核语义采用 ABI 对照，Guest 集成使用设备探针。按改动选择[验证入口](docs/testing.md)。
+- 分开报告编译、安装、启动、渲染、触控和外接设备结果。正式功能以标准 APK 安装后的用户路径验收，独立探针只证明所测环节。
 
-## Testing Guidelines
+## 提交与评审
 
-Host tests use Python `unittest`. Add focused regression coverage for changed behavior. Use ABI comparisons for kernel semantics and device probes for guest integration. Before running a check, identify the failure it can detect and the action a failure would require. Report compilation, installation, rendering, and touch validation separately. No numeric coverage threshold is defined.
-
-## Commit & Pull Request Guidelines
-
-Existing commits use concise Chinese summaries describing the delivered change. Keep commits focused and stage explicit paths. Pull requests should explain behavior, validation, and known limitations. Include screenshots or log excerpts for visible device changes and link relevant issues when available. Never commit firmware, Apple libraries, keys, local configuration, or generated device artifacts.
+- 提交说明用简洁中文描述交付内容。保持改动聚焦，按明确路径暂存。
+- PR 说明行为变化、验证结果和已知限制。有界面变化时附截图或日志片段，有相关问题单时提供链接。
+- 不提交固件、苹果库、共享缓存、密钥、IPA、用户数据、本机配置、构建产物或设备采集文件。

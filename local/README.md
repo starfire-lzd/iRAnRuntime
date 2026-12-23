@@ -1,8 +1,15 @@
 # 本地输入
 
-此目录保存运行所需的本机数据，除本文件外全部由 Git 忽略。
+Gradle 从本机读取以下内容，并将运行时文件放进 Debug APK。
 
-- `firmware/`：IPSW、解包固件、苹果官方库、dyld 共享缓存及准备后的运行数据。
-- `apps/`：IPA、解包应用及本机应用数据。
+| 目录或文件 | 用途 |
+| --- | --- |
+| `firmware/root/` | 已准备的 iOS 根目录，含共享缓存、launchd 服务目录、系统框架、应用和原生服务 |
+| `apps/amap.ipa` | 未加密的高德测试包 |
+| `carplay/CarPlay.app`、`carplay/resources/System/` | 无线桌面应用及系统资源 |
+| `carplay/configd`、`carplay/SystemConfiguration/`、`carplay/powerd.bundle/` | 网络配置和电源管理服务 |
+| `gpu/driver/` | Android GPU 驱动 |
 
-这些文件由使用者自行准备，不随源码分发。构建脚本的输出位于仓库的 `build/` 或 `app/build/`；Android SDK 路径写入被忽略的 `local.properties`。不要将固件、官方库、APK 或本机配置加入版本控制。
+使用同一固件版本的组件。根目录应包含 `installd`、`iconservicesagent`、`wifid`、`airplayd`、`audiomxd` 和 `carkitd`，并保留可执行权限。GPU 源码默认放在 `tools/gpu/work/src`，版本和补丁由 `tools/gpu/gpu/sources.lock` 与 `tools/gpu/gpu/patches/` 管理。
+
+以上本地输入不随源码分发。Android SDK 路径写入 `local.properties`。固件、官方库、IPA、APK 和本机配置留在本地。

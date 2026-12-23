@@ -37,7 +37,7 @@ def manifest(info):
     return ET.tostring(root, encoding='unicode')
 
 
-def arm64(data, name):
+def arm64(data, name, allow_arm64e=False):
     """Read the arm64 slice described by mach-o/fat.h and mach-o/loader.h."""
     if data[:4] in (b'\xca\xfe\xba\xbe', b'\xca\xfe\xba\xbf'):
         count, = struct.unpack_from('>I', data, 4)
@@ -49,7 +49,7 @@ def arm64(data, name):
                 break
     if len(data) < 32 or struct.unpack_from('<II', data) != (0xfeedfacf, 0x100000c):
         raise SystemExit(f'{name}: expected an arm64 Mach-O for iOS')
-    if (struct.unpack_from('<I', data, 8)[0] & 0xffffff) == 2:
+    if (struct.unpack_from('<I', data, 8)[0] & 0xffffff) == 2 and not allow_arm64e:
         raise SystemExit(f'{name}: arm64e-only images are not supported')
     pos = 32
     for _ in range(struct.unpack_from('<I', data, 16)[0]):

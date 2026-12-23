@@ -29,6 +29,7 @@
 #include "isa_compat.h"
 #include "torch.h"
 #include "wifi.h"
+#include "network_route.h"
 #include "commpage.h"
 #include "loader.h"
 #include "log.h"
@@ -56,8 +57,8 @@ namespace {
 void usage() {
   fprintf(stderr,
           "usage: ikernel --root DIR [--log trap,missing,load,vm,path] [-e KEY=VALUE]... "
-          "[--phone-display WxH@SCALE] [--panel-port N] [--panel-socket PATH] [--audio-socket PATH] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--glass-lead US] [--adaptive-phase] [--no-frame-pace] [--serial SERIAL] [--sileo] [--tweaks] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... "
-          "[--scratch DIR] [--pacga-trap] [--battery-socket PATH] [--torch-socket PATH] [--wifi-socket PATH] "
+          "[--phone-display WxH@SCALE] [--panel-port N] [--panel-socket PATH] [--audio-socket PATH] [--panel WxH[@PPI]] [--panel-scale 2|3] [--touch-rotate DEG] [--refresh HZ] [--glass-lead US] [--adaptive-phase] [--no-frame-pace] [--serial SERIAL] [--sileo] [--tweaks] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... "
+          "[--scratch DIR] [--pacga-trap] [--battery-socket PATH] [--torch-socket PATH] [--wifi-socket PATH] [--wifi-profile-fd FD] "
           "[--gamepad SLOT VID PID FLAGS UUID NAME]... [--keyboard SLOT VID PID FLAGS UUID NAME]... [--mouse SLOT VID PID FLAGS UUID NAME]... "
           "[--avc-decoder] [--hevc-decoder] [--vp9-decoder] [--av1-decoder] "
           "/guest/program [args...]\n");
@@ -69,7 +70,7 @@ uint32_t parse_log(const char* s) {
   struct { const char* n; Log l; } kNames[] = {
       {"trap", Log::kTrap}, {"missing", Log::kMissing}, {"load", Log::kLoad},
       {"vm", Log::kVm}, {"path", Log::kPath}, {"enter", Log::kEnter}, {"caller", Log::kCaller},
-      {"frames", Log::kFrames}};
+      {"frames", Log::kFrames}, {"wifi", Log::kWifi}};
   char buf[256];
   snprintf(buf, sizeof buf, "%s", s);
   for (char* tok = strtok(buf, ","); tok; tok = strtok(nullptr, ","))
@@ -104,6 +105,7 @@ int main(int argc, char** argv) {
   const char* battery_socket = nullptr;
   const char* torch_socket = nullptr;
   const char* wifi_socket = nullptr;
+  int wifi_profile_fd = -1;
   int first_pid = -1;
   bool sileo_enabled = false;
   const char* envs[64];
@@ -163,12 +165,14 @@ int main(int argc, char** argv) {
         if (n == 3 && ppi >= 120 && ppi <= 1000) iokit::g_panel_ppi = ppi;
       }
     }
+    else if (!strcmp(argv[i], "--panel-scale") && i + 1 < argc) identity::set_display_scale(atoi(argv[++i]));
     else if (!strcmp(argv[i], "--battery-socket") && i + 1 < argc) battery_socket = argv[++i];
     else if (!strcmp(argv[i], "--touch-rotate") && i + 1 < argc) {
       const int deg = atoi(argv[++i]);
       if (deg == 0 || deg == 90 || deg == 180 || deg == 270) iokit::g_touch_rotate = deg;
     }
     else if (!strcmp(argv[i], "--torch-socket") && i + 1 < argc) torch_socket = argv[++i];
+    else if (!strcmp(argv[i], "--wifi-profile-fd") && i + 1 < argc) wifi_profile_fd = atoi(argv[++i]);
     else if (!strcmp(argv[i], "--wifi-socket") && i + 1 < argc) wifi_socket = argv[++i];
     else if ((!strcmp(argv[i], "--keyboard") || !strcmp(argv[i], "--mouse") || !strcmp(argv[i], "--gamepad")) &&
              i + 6 < argc) {
@@ -259,6 +263,7 @@ int main(int argc, char** argv) {
   // Load or generate the installation's persistent device identity once before the first fork
   // so IOKit, gethostuuid(), and network interfaces all agree.
   device_id::init();
+  device_id::load_host_bluetooth(scratch);
   if (!scratch) device_id::sync_mobilegestalt_cache(root);
   {
     // The volume link's socket, beside the root (the app's files directory): a filesystem
@@ -327,7 +332,12 @@ int main(int argc, char** argv) {
   iokit::init_panel_power();
   battery::init();  // before the first fork: every guest process reads the same report
   sensors::init();  // the same for location fixes
+  trap::init_interfaces();
   wifi::init();
+  if (wifi_profile_fd >= 0 && !wifi::load_profile(wifi_profile_fd)) {
+    fprintf(stderr, "Invalid Wi-Fi host profile\n");
+    return 1;
+  }
   torch::init();  // before the first fork: shared torch state and requests
   if (wifi_socket) wifi::enable();
   // Start host link listeners before the rest of kernel setup so Android providers
@@ -336,7 +346,6 @@ int main(int argc, char** argv) {
   if (wait_battery) battery::enable();
   const bool wait_wifi = wifi_socket && hostlink::serve_wifi(wifi_socket);
   if (torch_socket) hostlink::serve_torch(torch_socket);
-  iokit::init();
   // launchd is pid 1; other first programs (tests) get an ordinary pid, since pid 1
   // makes dyld point stdin/stdout/stderr at /dev/null.
   if (first_pid < 0) first_pid = strcmp(program, "/sbin/launchd") == 0 ? 1 : 100;
@@ -346,7 +355,6 @@ int main(int argc, char** argv) {
   fileport::init();
   memobj::init();
   iosurface::init();
-  iokit::init_input();
   // A GPU device recorded on a host: the accelerator Metal finds answers for it.
   if (gpu_host ? !gpu::use_host(gpu_host) : gpu_record && !gpu::use_record(gpu_record)) exit(2);
   // A boot: CoreVideo's rows at the alignment IOSurface's are, before cfprefsd starts.
@@ -359,6 +367,9 @@ int main(int argc, char** argv) {
     if (wait_wifi && !wifi::wait_for_report_until(deadline))
       logf("ikernel: wifi link: no initial reading");
   }
+  iokit::init();  // after the initial WiFi report so the WLAN node exists when launchd probes it
+  iokit::preload();
+  iokit::init_input();
   install_signal_handlers();
   install_seccomp();
   proc::exec_image(program, program, argv + i, envs);

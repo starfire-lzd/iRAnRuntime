@@ -539,6 +539,24 @@ const uint8_t* uuid_bytes(bool is_mac) {
 }
 uint64_t ecid() { return g_active ? g_data.ecid : 0x001A2B3C4D5E6F70ULL; }
 const uint8_t* mac_wifi() { return g_active ? g_data.mac_wifi : kFallbackMacWifi; }
+// A physical controller belongs to this boot, not the persisted virtual identity.
+void load_host_bluetooth(const char* scratch) {
+  if (!scratch || !g_active) return;
+  std::string path = std::string(scratch) + "/bluetooth-address";
+  FILE* file = fopen(path.c_str(), "r");
+  if (!file) return;
+  char line[32] = {};
+  bool read_ok = fgets(line, sizeof line, file) != nullptr;
+  fclose(file);
+  uint8_t address[6];
+  constexpr uint8_t unavailable[] = {2, 0, 0, 0, 0, 0};
+  if (read_ok && parse_mac(line, strcspn(line, "\r\n"), address) &&
+      memcmp(address, unavailable, sizeof address) != 0) {
+    memcpy(g_data.mac_bt, address, sizeof address);
+    logf("ikernel: using host Bluetooth controller address");
+  }
+}
+
 const uint8_t* mac_bt() { return g_active ? g_data.mac_bt : kFallbackMacBt; }
 const uint8_t* mac_eth() { return g_active ? g_data.mac_eth : kFallbackMacEth; }
 

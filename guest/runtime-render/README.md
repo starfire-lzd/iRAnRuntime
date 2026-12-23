@@ -6,6 +6,8 @@ QuartzCore 原生 check-in，创建 CAWindowServer 并注册名为 `iOSRuntime` 
 320×240 虚拟显示。客体通过自身的 bootstrap namespace 查询服务，直接在
 QuartzCore 的 Mach 端口上通信。
 
+以下记录适用于独立显示探针。日常运行从 [APK 首页](../../README.md#构建和安装)进入，正式多屏能力按[显示与场景设计](../../docs/display.md)验收。
+
 ## K70 复验
 
 在已准备好 iDroid shell root 的 K70 上运行

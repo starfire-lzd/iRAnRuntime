@@ -25,6 +25,20 @@ class IPAContainers(unittest.TestCase):
             if extra:
                 archive.writestr("Payload/Fixture.app/" + extra, "invalid")
 
+    def test_bundle_directories_ignore_restrictive_host_umask(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            ipa = root / "fixture.ipa"
+            self.make_ipa(ipa, "dev.iosruntime.one")
+            previous = os.umask(0o077)
+            try:
+                result = stage(root, ipa)
+            finally:
+                os.umask(previous)
+            bundle = (root / result["app"].lstrip("/")).parent
+            for directory in (bundle, bundle / "Resources"):
+                self.assertEqual(directory.stat().st_mode & 0o777, 0o755)
+
     def test_repeat_stage_keeps_data_and_separates_apps(self):
         with TemporaryDirectory() as folder:
             root = Path(folder)
@@ -40,6 +54,10 @@ class IPAContainers(unittest.TestCase):
             self.assertEqual((executable.parent / "Resources/example.txt").read_text(), "example")
             self.assertEqual(plistlib.loads((home / METADATA).read_bytes())["MCMMetadataIdentifier"],
                              "dev.iosruntime.one")
+            bundle_metadata = plistlib.loads((executable.parent.parent / METADATA).read_bytes())
+            self.assertEqual(bundle_metadata["MCMMetadataContentClass"], 1)
+            self.assertEqual(bundle_metadata["MCMMetadataOwnership"]["uid"], 33)
+            self.assertEqual(bundle_metadata["MCMMetadataCreator"], "com.apple.mobile.installd")
             document = home / "Documents" / "saved.txt"
             document.write_text("keep")
             original_executable = executable.read_bytes()

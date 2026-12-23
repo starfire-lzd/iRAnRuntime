@@ -197,3 +197,24 @@ func TestSyncWifiServiceAddIdempotentAndRemove(t *testing.T) {
 		t.Fatalf("ServiceOrder after remove = %#v, want [%s]", order, existingID)
 	}
 }
+
+func TestStandaloneWifiFirstBoot(t *testing.T) {
+	root := t.TempDir()
+	if err := wifiCmd([]string{"-root", root}); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(root, scPrefsRelPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if _, err := plist.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	set := doc["Sets"].(map[string]any)[doc["CurrentSet"].(string)[6:]].(map[string]any)
+	network := set["Network"].(map[string]any)
+	svc := doc["NetworkServices"].(map[string]any)[wifiServiceID].(map[string]any)
+	if svc["Interface"].(map[string]any)["DeviceName"] != "en0" || network["Service"].(map[string]any)[wifiServiceID] == nil || network["Global"].(map[string]any)["IPv4"].(map[string]any)["ServiceOrder"].([]any)[0] != wifiServiceID {
+		t.Fatal(doc)
+	}
+}

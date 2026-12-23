@@ -36,6 +36,20 @@ class RuntimeAssetPackaging(unittest.TestCase):
             self.assertFalse(payload.exists())
             self.assertEqual(json.loads((output / 'runtime-manifest.json').read_text()), {})
 
+    def test_upgrade_replaces_system_identities_without_resetting_user_preferences(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            sample = root / 'fixture'
+            sample.write_bytes(b'value')
+            managed = ['private/etc/passwd', 'private/etc/master.passwd', 'private/etc/group',
+                       'private/var/tmp/runtime-applications.plist']
+            preference = 'private/var/mobile/Library/Preferences/example.plist'
+            packager.package_files(dict.fromkeys(managed + [preference], sample), root)
+            entries = json.loads((root / 'runtime-manifest.json').read_text())
+            for name in managed:
+                self.assertNotIn('seed', entries[name])
+            self.assertTrue(entries[preference]['seed'])
+
     def test_symlink_is_recorded_without_copying_its_target(self):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)

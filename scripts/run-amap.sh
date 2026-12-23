@@ -52,6 +52,9 @@ fi
 cd "$repo"
 if [[ $build == 1 ]]; then
     ./gradlew :app:assembleDebug -PruntimeFirmwareRoot="$root" -PruntimeAmapIpa="$ipa"
+    if [[ $panel == --show-panel ]]; then
+        exec bash "$repo/scripts/deploy-amap-launcher.sh"
+    fi
     adb -s "$ANDROID_SERIAL" install -r "$repo/app/build/outputs/apk/debug/app-debug.apk"
     if [[ ! -x build/android/fwprep ]]; then scripts/build-fwprep.sh android; fi
 fi
