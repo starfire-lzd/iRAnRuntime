@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "proc.h"
+#include "process_execution.h"
+#include "cpu_budget.h"
+#include <time.h>
 
 #include "battery.h"
 #include "bsd_aio.h"
@@ -15,6 +18,7 @@
 #include "torch.h"
 #include "wifi.h"
 
+#include <sys/syscall.h>
 #include <dirent.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -58,6 +62,32 @@ extern char g_exe_path[1024];
 }
 
 namespace idroid::proc {
+void CpuUsageBudget::reset() {
+  wall_ = cpu_ = 0;
+  tokens_ = 0;
+  percent_ = 0;
+}
+
+bool CpuUsageBudget::sample(uint64_t wall_ns, uint64_t process_cpu_ns, uint32_t percent) {
+  if (!percent) { reset(); return false; }
+  const int64_t capacity = static_cast<int64_t>(percent) * 1000000; // 100 ms burst
+  if (percent_ != percent || !wall_ || wall_ns < wall_ || process_cpu_ns < cpu_) {
+    percent_ = percent;
+    wall_ = wall_ns;
+    cpu_ = process_cpu_ns;
+    tokens_ = capacity;
+    return false;
+  }
+  const uint64_t elapsed = wall_ns - wall_;
+  // Time asleep does not accumulate more than one burst of execution credit.
+  const int64_t credit = static_cast<int64_t>(std::min<uint64_t>(elapsed, 1000000000)) * percent / 100;
+  tokens_ = std::min(capacity, tokens_ + credit);
+  tokens_ -= static_cast<int64_t>(process_cpu_ns - cpu_);
+  wall_ = wall_ns;
+  cpu_ = process_cpu_ns;
+  return tokens_ <= 0;
+}
+
 // A knote lives in its owner's private address space. Keep its last status
 // in shared memory so collection in another process can precede delivery.
 struct ExitWatch {
@@ -152,8 +182,9 @@ struct Proc {
   int32_t host_pgid;
   int32_t task;
   int32_t status;
-  int32_t suspend_count;          // > 0: held before entering guest code
+  int32_t suspend_count;          // > 0: guest user execution is held at safe points
   std::atomic<uint32_t> suspend_seq;
+  ProcessExecution execution;
   std::atomic<uint32_t> spawn_state;  // 0: loading, 1: dyld published, 2: failed/exited
   int32_t spawn_err;                  // Darwin errno when spawn_state == 2
   bool spawn_pending;                 // START_SUSPENDED parent exclusively owns slot/reap until commit
@@ -181,6 +212,9 @@ struct Proc {
   char pending_container[512];    // issued to this pid, not inherited on fork or spawn
   char cwd[512];                  // process-wide virtual guest working directory (inherited)
   uint64_t coalition_id[2];       // resource (0) and jetsam (1) coalition ids (inherited)
+  CpuUsageBudget cpu_budget;
+  int32_t cpu_throttled;
+  runtime_resource_policy resource;
   uint64_t start_abstime;         // mach_absolute_time when this process started
   int32_t task_role;              // task_role_t, TASK_UNSPECIFIED (0) until set
   uint64_t tcp_rx_bytes, tcp_tx_bytes, tcp_rx_packets, tcp_tx_packets;
@@ -211,6 +245,7 @@ struct Table {
   std::atomic<uint32_t> events;  // bumped on every exec, fork and exit (EVFILT_PROC)
   void* slots[8];                // shared kernel objects other modules keep (by name below)
   int32_t next_pid;
+  std::atomic<uint32_t> cpu_limits;  // live quotas; zero skips observer quota scans
   std::atomic<MemoryPressure> pressure;  // shared percentage and sample validity
   std::atomic<uint32_t> sb_tweak_crashes;  // consecutive startup crashes of tweak-injected SpringBoard
   std::atomic<int64_t> sb_last_exec_ns;    // steady_clock ns of last SpringBoard exec
@@ -1453,6 +1488,13 @@ int shed_budget(long total_kb, long avail_kb, long swap_total_kb, long swap_free
 
 namespace {
 
+int resource_shed_tier(const runtime_resource_policy& policy, const char* path,
+                       long pressure, const ShedLevels& levels, uint64_t now_ns) {
+  if (!(policy.flags & RUNTIME_RESOURCE_MANAGED)) return shed_tier(path, pressure, levels);
+  if (is_protected_daemon(path) || policy.protect_until_ns > now_ns) return -1;
+  return pressure < levels.ondemand_pct ? 0 : -1;
+}
+
 void shed_under_pressure() {
   static std::atomic<int64_t> last_ns{0};
   const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -1507,23 +1549,31 @@ void shed_under_pressure() {
     int32_t pid;
     int32_t host;
     int tier;
+    int priority;
     char path[256];
   };
+  const uint64_t guest_now = commpage::ticks_to_ns_saturating(commpage::absolute_time());
   static thread_local Victim victims[kMaxProcs];
   int n = 0;
   {
     shm::Hold h(g->lock);
     for (auto& p : g->procs) {
       if (!p.used || p.exited || p.host_pid <= 0 || p.pid == 1) continue;
-      const int tier = shed_tier(p.path, pct, levels);
+      const bool managed = p.resource.flags & RUNTIME_RESOURCE_MANAGED;
+      // Managed applications enter the same pressure budget as on-demand services.
+      const int tier = resource_shed_tier(p.resource, p.path, pct, levels, guest_now);
       if (tier < 0) continue;
       victims[n].pid = p.pid;
       victims[n].host = p.host_pid;
       victims[n].tier = tier;
+      victims[n].priority = managed ? p.resource.memory_priority : 50;
       snprintf(victims[n].path, sizeof victims[n].path, "%s", p.path);
       ++n;
     }
   }
+  std::stable_sort(victims, victims + n, [](const Victim& a, const Victim& b) {
+    return a.priority < b.priority;
+  });
   // A batch a tick, lowest tier first. Shed processes come back (chronod respawns a shed
   // widget extension), so not the same path twice in 20 s: re-killing it each second is churn,
   // not relief. Capacity 512 (> 20 s * 16 severe kills/s = 320), only expired slots reused,
@@ -1867,6 +1917,7 @@ static bool poll_children(bool* exiting = nullptr) {
 }
 
 namespace {
+static bool update_cpu_budgets();
 void* reap_children(void*) {
   auto* word = &self().child_events;
   constexpr int64_t kIdleNs = 1000000000;
@@ -1875,9 +1926,11 @@ void* reap_children(void*) {
     uint32_t seq = word->load(std::memory_order_acquire);
     bool exiting = false;
     bool children = poll_children(&exiting);
+    const bool quotas = self().pid == 1 &&
+        g->cpu_limits.load(std::memory_order_acquire) && update_cpu_budgets();
     // on_exit may run just before waitid can see the status. Retry briefly
     // then back off to the normal one-second check for silent host deaths.
-    shm::wait(word, seq, !children ? -1 : exiting ? retry : kIdleNs);
+    shm::wait(word, seq, quotas ? 5000000 : !children ? -1 : exiting ? retry : kIdleNs);
     retry = exiting && children ? std::min(retry * 2, kIdleNs) : 1000000;
   }
   return nullptr;
@@ -3307,6 +3360,59 @@ static void wake_after_kill(int32_t gpid, pid_t hpid) {
   if (victim && victim->host_pid == hpid) wake_parent(*victim);
 }
 
+// The process table owns policy state, so an exit or reused slot drops all grants.
+int resource_policy(int32_t pid, bool set, runtime_resource_policy* policy) {
+  if (self_pid() != 1) return d::EPERM_;
+  if (set && policy->cpu_max_percent) {
+    if (int error = start_reaper()) return error;
+  }
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid);
+  if (!p || p->exited || p->host_pid <= 0) return d::ESRCH_;
+  if (set) {
+    if (policy->version != RUNTIME_RESOURCE_VERSION || policy->reserved ||
+        (policy->flags & ~(RUNTIME_RESOURCE_MANAGED | RUNTIME_RESOURCE_GPU_ALLOWED)) ||
+        policy->memory_priority < 0 || policy->memory_priority > 100) return d::EINVAL_;
+    if (policy->cpu_min_percent) return d::ENOTSUP_;
+    if (policy->cpu_max_percent > 100) return d::EINVAL_;
+    if (policy->start_abstime != p->start_abstime) return 70;  // Darwin ESTALE
+    const uint64_t now = commpage::ticks_to_ns_saturating(commpage::absolute_time());
+    if (policy->protect_until_ns > now && policy->protect_until_ns - now > 30000000000ULL)
+      return d::EINVAL_;
+    if (pid == 1) return d::EPERM_;
+    if (policy->cpu_max_percent) {
+      clockid_t clock;
+      const int error = clock_getcpuclockid(p->host_pid, &clock);
+      struct timespec sample;
+      if (error || clock_gettime(clock, &sample)) return d::ENOTSUP_;
+    }
+    const uint32_t previous = p->resource.cpu_max_percent;
+    if (previous != policy->cpu_max_percent) {
+      p->cpu_budget.reset();
+      __atomic_store_n(&p->cpu_throttled, 0, __ATOMIC_RELEASE);
+      shm::wake_all(&p->suspend_seq);
+      if (!previous && policy->cpu_max_percent) g->cpu_limits.fetch_add(1, std::memory_order_release);
+      if (previous && !policy->cpu_max_percent) g->cpu_limits.fetch_sub(1, std::memory_order_release);
+      // This caller is the actual PID 1, which need not occupy process slot zero.
+      self().child_events.fetch_add(1, std::memory_order_release);
+      shm::wake_all(&self().child_events);
+    }
+    p->resource = *policy;
+  } else {
+    *policy = p->resource;
+    policy->version = RUNTIME_RESOURCE_VERSION;
+    policy->start_abstime = p->start_abstime;
+  }
+  return 0;
+}
+
+bool gpu_execution_allowed() {
+  if (!g) return true;
+  shm::Hold h(g->lock);
+  const auto flags = self().resource.flags;
+  return !(flags & RUNTIME_RESOURCE_MANAGED) || (flags & RUNTIME_RESOURCE_GPU_ALLOWED);
+}
+
 // The action of XNU's proc_terminate(pid, &sig): it sends the chosen signal and its caller
 // (launchd) then waits for the process to exit; libproc takes the signal from proc_info's
 // return value. iDroid has no memorystatus dirty state, so use the clean-process SIGKILL
@@ -3514,17 +3620,135 @@ bool set_task_role_of_pid(int32_t pid, int32_t role) {
 
 trap::Sys getppid() { return trap::Sys::ok(static_cast<uint64_t>(self().ppid)); }
 
-trap::Sys suspend_resume(int32_t pid, bool suspend) {
-  shm::Hold h(g->lock);
-  Proc* p = by_pid(pid);
-  if (!p) return trap::Sys::fail(d::ESRCH_);
-  if (suspend) {
-    __atomic_add_fetch(&p->suspend_count, 1, __ATOMIC_RELEASE);
-  } else if (p->suspend_count > 0) {
-    __atomic_sub_fetch(&p->suspend_count, 1, __ATOMIC_RELEASE);
-    shm::wake_all(&p->suspend_seq);
+int32_t* process_suspend_word() { return g ? &self().suspend_count : nullptr; }
+
+bool begin_guest_execution() {
+  return !g || self().execution.enter(self().suspend_count);
+}
+
+void end_guest_execution() {
+  if (g && self().execution.leave() &&
+      __atomic_load_n(&self().suspend_count, __ATOMIC_SEQ_CST) > 0)
+    shm::wake_all(&self().suspend_seq);
+}
+
+void wait_process_resume(const ThreadHost* thread) {
+  if (!g) return;
+  uint32_t sequence = self().suspend_seq.load(std::memory_order_acquire);
+  if (__atomic_load_n(&self().suspend_count, __ATOMIC_SEQ_CST) > 0 &&
+      !__atomic_load_n(&thread->suspend_count, __ATOMIC_SEQ_CST) &&
+      !__atomic_load_n(&thread->terminating, __ATOMIC_SEQ_CST))
+    shm::wait_raw(&self().suspend_seq, sequence, -1);
+}
+
+void wake_process_suspend() {
+  if (g) shm::wake_all(&self().suspend_seq);
+}
+
+static void notify_process_suspend(pid_t host) {
+  char directory[64];
+  snprintf(directory, sizeof directory, "/proc/%d/task", host);
+  DIR* tasks = opendir(directory);
+  if (!tasks) return;
+  while (dirent* entry = readdir(tasks)) {
+    char* end;
+    long tid = strtol(entry->d_name, &end, 10);
+    if (tid > 0 && !*end) syscall(SYS_tgkill, host, tid, kSuspendSignal);
   }
-  return trap::Sys::ok();
+  closedir(tasks);
+}
+
+// No process-table lock is held while a guest thread waits for CPU credit.
+void wait_cpu_budget(ThreadHost* thread) {
+  if (!g) return;
+  while (__atomic_load_n(&self().cpu_throttled, __ATOMIC_ACQUIRE) &&
+         !__atomic_load_n(&thread->terminating, __ATOMIC_ACQUIRE) &&
+         !__atomic_load_n(&thread->suspend_count, __ATOMIC_ACQUIRE) &&
+         !guest_signal_has_pending(thread)) {
+    const uint32_t seq = self().suspend_seq.load(std::memory_order_acquire);
+    if (!__atomic_load_n(&self().cpu_throttled, __ATOMIC_ACQUIRE)) break;
+    // Finite wait lets deferred POSIX signals run even if their delivery does not wake this word.
+    shm::wait_raw(&self().suspend_seq, seq, 5000000);
+  }
+}
+
+namespace {
+static bool update_cpu_budgets() {
+  uint32_t active = 0;
+  // The quota clock is Linux's per-process CLOCK_PROCESS_CPUTIME_ID, selected by host PID.
+  const uint64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::steady_clock::now().time_since_epoch()).count();
+  pid_t notify[kMaxProcs];
+  int count = 0;
+  {
+    shm::Hold h(g->lock);
+    for (auto& p : g->procs) {
+      if (!p.used || p.exited || p.host_pid <= 0 || p.pid == 1 || !p.resource.cpu_max_percent)
+        continue;
+      clockid_t clock;
+      timespec cpu{};
+      if (clock_getcpuclockid(p.host_pid, &clock) || clock_gettime(clock, &cpu)) {
+        // A dead host or unavailable clock cannot retain a gate that nobody will release.
+        p.resource.cpu_max_percent = 0;
+        p.cpu_budget.reset();
+        __atomic_store_n(&p.cpu_throttled, 0, __ATOMIC_RELEASE);
+        shm::wake_all(&p.suspend_seq);
+        continue;
+      }
+      ++active;
+      const uint64_t cpu_ns = static_cast<uint64_t>(cpu.tv_sec) * 1000000000 + cpu.tv_nsec;
+      const bool throttle = p.cpu_budget.sample(now, cpu_ns, p.resource.cpu_max_percent);
+      const bool was = __atomic_exchange_n(&p.cpu_throttled, throttle, __ATOMIC_ACQ_REL);
+      if (!throttle && was) shm::wake_all(&p.suspend_seq);
+      // Retry while throttled to catch a thread interrupted on its way out of a host syscall.
+      if (throttle && (!was || p.execution.active() > 0)) notify[count++] = p.host_pid;
+    }
+    g->cpu_limits.store(active, std::memory_order_release);
+  }
+  for (int i = 0; i < count; ++i) notify_process_suspend(notify[i]);
+  return active != 0;
+}
+}  // namespace
+
+trap::Sys suspend_resume(int32_t pid, bool suspend) {
+  int slot;
+  pid_t host;
+  {
+    shm::Hold h(g->lock);
+    Proc* p = by_pid(pid);
+    if (!p || p->exited || p->host_pid <= 0) return trap::Sys::fail(d::ESRCH_);
+    if (!suspend) {
+      if (__atomic_load_n(&p->suspend_count, __ATOMIC_SEQ_CST) > 0) {
+        __atomic_sub_fetch(&p->suspend_count, 1, __ATOMIC_SEQ_CST);
+        shm::wake_all(&p->suspend_seq);
+      }
+      return trap::Sys::ok();
+    }
+    __atomic_add_fetch(&p->suspend_count, 1, __ATOMIC_SEQ_CST);
+    slot = static_cast<int>(p - g->procs);
+    host = p->host_pid;
+  }
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+  for (;;) {
+    uint32_t sequence;
+    {
+      shm::Hold h(g->lock);
+      Proc& p = g->procs[slot];
+      if (!p.used || p.pid != pid || p.host_pid != host || p.exited)
+        return trap::Sys::fail(d::ESRCH_);
+      if (p.execution.active() == 0) return trap::Sys::ok();
+      if (std::chrono::steady_clock::now() >= deadline) {
+        if (__atomic_load_n(&p.suspend_count, __ATOMIC_SEQ_CST) > 0)
+          __atomic_sub_fetch(&p.suspend_count, 1, __ATOMIC_SEQ_CST);
+        shm::wake_all(&p.suspend_seq);
+        return trap::Sys::fail(d::ETIMEDOUT_);
+      }
+      sequence = p.suspend_seq.load(std::memory_order_acquire);
+    }
+    // No shared kernel lock is held while asking guest threads to reach safe points.
+    notify_process_suspend(host);
+    shm::wait(&g->procs[slot].suspend_seq, sequence, 2000000);
+  }
 }
 
 int task_suspend_resume(int task, bool suspend) {

@@ -37,9 +37,7 @@ if [[ $prepared_device == 1 && $build == 1 ]]; then
     build=0
 fi
 if [[ $build == 1 ]]; then
-    ipa="$repo/local/apps/amap.ipa"
     gradle_args=(:app:assembleDebug -PruntimeFirmwareRoot="$root")
-    if [[ -f $ipa ]]; then gradle_args+=(-PruntimeAmapIpa="$ipa"); fi
     ./gradlew "${gradle_args[@]}"
     adb -s "$ANDROID_SERIAL" install -r "$repo/app/build/outputs/apk/debug/app-debug.apk"
 fi

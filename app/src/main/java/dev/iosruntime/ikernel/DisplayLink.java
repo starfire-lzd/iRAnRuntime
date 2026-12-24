@@ -27,6 +27,12 @@ final class DisplayLink {
         if (listener != null) listener.run();
     }
 
+    static native boolean supportsSecondary();
+    static native void setSplit(boolean split);
+    static native boolean setSecondarySurface(Surface surface);
+    static native void setSecondaryPanel(int left, int top, int width, int height, boolean visible);
+    static native void stop();
+    static native void beginSceneChange();
     static native void setSurface(Surface surface);
     static native void setPanel(int left, int top, int width, int height, boolean visible);
     static native void setFrameRate(float hz);

@@ -21,8 +21,9 @@ show_panel=0
 test_seconds=${IOSRUNTIME_TEST_SECONDS:-35}
 scene_host_mode=none
 workspace_mode=none
-mode=amap
+mode=app
 app_ipa=${IOSRUNTIME_TEST_IPA:-}
+probe_program=${IOSRUNTIME_PROBE_PROGRAM:-}
 for option in "$@"; do
     case "$option" in
         --network) mode=network; cmm=0; notifyd=1; copy_icu=0 ;;
@@ -96,7 +97,7 @@ if [[ $show_panel == 1 && $scene_host_mode != app ]]; then
 fi
 
 if [[ $show_panel == 1 && $mode != carplay_desktop ]]; then
-    exec bash "$repo/scripts/deploy-amap-launcher.sh"
+    exec bash "$repo/scripts/deploy-runtime.sh"
 fi
 
 device() { adb -s "$ANDROID_SERIAL" shell -T "$@"; }
@@ -128,8 +129,8 @@ printf '%s\n' "$target" > "$output/device-root"
 echo "Device root: $target"
 echo "Logs: $output"
 
-# The guest process name is inherited from ikernel across guest exec. Match
-# this invocation's unique scratch argument to clean up its isolated group.
+# Guest process names change across exec; the unique scratch argument identifies
+# every host process belonging to this isolated invocation.
 video_pid=
 cleanup_bridges() {
     if [[ -n $video_pid ]]; then
@@ -141,7 +142,7 @@ cleanup_bridges() {
     fi
 }
 cleanup() {
-    device "ps -A -o PID,NAME,ARGS | awk '\$2 == \"ikernel\" {
+    device "ps -A -o PID,NAME,ARGS | awk '{
         for (i = 3; i <= NF; ++i)
             if (\$i == \"$target/scratch\") print \$1
     }' | while read -r pid; do kill -9 \"\$pid\" 2>/dev/null || true; done"
@@ -154,6 +155,9 @@ validator_pid=
 saved_homes=()
 saved_domains=()
 cleanup_panel() {
+    if [[ $show_panel == 1 || $mode == carplay ]]; then
+        device 'am stopservice -n dev.androidruntime.ikernel/dev.iosruntime.ikernel.HostLinkProbeService' >/dev/null 2>&1 || true
+    fi
     if [[ -n $validator_pid ]]; then
         kill "$validator_pid" 2>/dev/null || true
         wait "$validator_pid" 2>/dev/null || true
@@ -170,27 +174,17 @@ if [[ -n ${RUNTIME_MANAGER:-} ]]; then
 else
     "$repo/guest/runtime-manager/build.sh" "$output/runtime-manager"
 fi
-"$repo/guest/runtime-trustd/build.sh" "$output/runtime-trustd"
+"$repo/guest/runtime-services/build.sh" "$output/runtime-services"
 if [[ $mode != network ]]; then
-    "$repo/guest/runtime-location/build.sh" "$output/libRuntimeLocation.dylib"
     "$repo/guest/runtime-carplay-touch/build.sh" "$output/libRuntimeTouch.dylib"
     "$repo/guest/runtime-carplay-app/build.sh" "$output/libRuntimeCarPlayApp.dylib"
     "$repo/guest/runtime-carplay-pairing/build.sh" "$output/libRuntimeCarPlayPairing.dylib"
     "$repo/guest/runtime-carplay-service/build.sh" "$output/libRuntimeCarPlayService.dylib"
     "$repo/guest/runtime-carplay-session/build.sh" "$output/libRuntimeCarPlaySession.dylib"
-    "$repo/guest/runtime-carplay-prompt/build.sh" "$output/runtime-carplay-prompt"
-    "$repo/guest/runtime-acc-transport/build.sh" "$output/runtime-acc-transport"
     "$repo/guest/runtime-ea-consumer/build.sh" "$output/runtime-ea-consumer"
 fi
-xcrun --sdk iphoneos clang -target arm64e-apple-ios16.0 -O1 -fblocks \
-    -framework CoreFoundation -framework SystemConfiguration \
-    "$repo/guest/dns/idroid-dns.c" -o "$output/idroid-dns"
-codesign --force --sign - --entitlements "$repo/guest/dns/idroid-dns.entitlements" "$output/idroid-dns"
-if [[ $scene_host_mode != none ]]; then
+if [[ $scene_host_mode != none || ( -z $probe_program && ( $mode == app || $mode == carplay_desktop ) ) ]]; then
     "$repo/guest/runtime-scene-host/build.sh" "$output/runtime-scene-host"
-    if [[ $scene_host_mode == app ]]; then
-        "$repo/guest/runtime-board/build.sh" "$output/runtime-board-xpc"
-    fi
 fi
 if [[ $mode == carplay ]]; then
     "$repo/guest/runtime-carplay/build.sh" "$output/runtime-carplay"
@@ -199,19 +193,19 @@ else
         "$repo/guest/runtime-carplay-desktop/build.sh" "$output/libRuntimeCarPlayDesktop.dylib"
     fi
 fi
-if [[ $mode != carplay && $mode != network && ( $scene_host_mode == none || $scene_host_mode == app ) ]]; then
+if [[ -z $probe_program && ( $mode == app || $mode == carplay_desktop ) && ( $scene_host_mode == none || $scene_host_mode == app ) ]]; then
     fixture=local-scene
     if [[ $scene_host_mode == app ]]; then
         fixture=scene
     fi
-    if [[ -z $app_ipa ]]; then
+    if [[ $mode == app && -z $app_ipa ]]; then
         "$repo/tests/ikernel/build-uikit-ipa.sh" "$fixture" "$output/UIKitProbe.ipa" >/dev/null
     fi
     mkdir -p "$output/bundle" "$output/data"
     # Keep interactive app data on this device. Only the container identifiers
     # are needed by the IPA staging tool on the build machine.
     app_data=private/var/mobile/Containers/Data/Application
-    if [[ $show_panel == 1 && -n ${IOSRUNTIME_EXTRA_IPAS:-} ]]; then
+    if [[ $show_panel == 1 && ( -n ${IOSRUNTIME_EXTRA_IPAS_JSON:-} || -n ${IOSRUNTIME_EXTRA_IPAS:-} ) ]]; then
         mkdir -p "$output/data/$app_data"
         device "mkdir -p '$baseline/app-data'"
         if device "ls '$baseline/app-data'/*/.com.apple.mobile_container_manager.metadata.plist >/dev/null 2>&1"; then
@@ -219,27 +213,34 @@ if [[ $mode != carplay && $mode != network && ( $scene_host_mode == none || $sce
                 tar -C "$output/data/$app_data" -xf -
         fi
     fi
-    python3 "$repo/tools/ikernel/ipa.py" "$output/bundle" "${app_ipa:-$output/UIKitProbe.ipa}" \
-        --data-root "$output/data" --allow-arm64e --merge-scene-domains > "$output/launch.json"
-    if [[ -n ${IOSRUNTIME_EXTRA_IPAS:-} ]]; then
-        IFS=':' read -r -a extra_ipas <<< "$IOSRUNTIME_EXTRA_IPAS"
+    if [[ $mode == carplay_desktop ]]; then
+        mkdir -p "$output/bundle/Applications"
+        cp -a "${IOSRUNTIME_CARPLAY_APP:-$repo/local/carplay/CarPlay.app}" "$output/bundle/Applications/CarPlay.app"
+        python3 - "$output/launch.json" <<'PYSYSTEM'
+import json, sys
+with open(sys.argv[1], 'w') as output:
+    json.dump({'bundle_id': 'com.apple.CarPlayApp', 'app': '/Applications/CarPlay.app/CarPlay',
+               'env': {'HOME': '/private/var/mobile'}}, output)
+PYSYSTEM
+    else
+        python3 "$repo/tools/ikernel/ipa.py" "$output/bundle" "${app_ipa:-$output/UIKitProbe.ipa}" \
+            --data-root "$output/data" --allow-arm64e --merge-scene-domains > "$output/launch.json"
+    fi
+    if [[ ( -n ${IOSRUNTIME_EXTRA_IPAS_JSON:-} || -n ${IOSRUNTIME_EXTRA_IPAS:-} ) ]]; then
+        python3 - "$output/extra-ipas" <<'PYIPAS'
+import json, os, pathlib, sys
+encoded = os.environ.get("IOSRUNTIME_EXTRA_IPAS_JSON")
+paths = json.loads(encoded) if encoded else os.environ["IOSRUNTIME_EXTRA_IPAS"].split(":")
+pathlib.Path(sys.argv[1]).write_bytes(b"".join(os.fsencode(path) + b"\0" for path in paths if path))
+PYIPAS
         extra_index=0
-        for extra_ipa in "${extra_ipas[@]}"; do
+        while IFS= read -r -d '' extra_ipa; do
             [[ -n $extra_ipa ]] || continue
             python3 "$repo/tools/ikernel/ipa.py" "$output/bundle" "$extra_ipa" \
                 --data-root "$output/data" --allow-arm64e --merge-scene-domains > "$output/extra-launch-$extra_index.json"
             extra_index=$((extra_index + 1))
-        done
+        done < "$output/extra-ipas"
     fi
-fi
-"$repo/guest/mobilegestalt-helper/build.sh" "$output/MobileGestaltHelper"
-# Read the source package's job metadata and copy only system resources.
-if [[ -n $firmware_root ]]; then
-    adb -s "$ANDROID_SERIAL" exec-out cat \
-        "$firmware_root/System/Library/xpc/launchd.plist" > "$output/launchd.plist"
-else
-    adb -s "$ANDROID_SERIAL" exec-out run-as "$source_package" cat \
-        files/root/System/Library/xpc/launchd.plist > "$output/launchd.plist"
 fi
 audio_probe_binary=
 if [[ ${IOSRUNTIME_AUDIO_PROBE:-0} == 1 ]]; then
@@ -303,6 +304,12 @@ if [ -d '$baseline/root/usr/share/langid' ]; then
 fi
 cp -R '$baseline/root/private/etc' '$target/root/private/'
 cp -p '$baseline/root/usr/sbin/cfprefsd' '$target/root/usr/sbin/'"
+if [[ -n $firmware_root ]]; then
+    device "cp -p '$firmware_root/System/Library/xpc/launchd.plist' '$target/root/System/Library/xpc/launchd.plist'"
+else
+    adb -s "$ANDROID_SERIAL" exec-out run-as "$source_package" cat files/root/System/Library/xpc/launchd.plist |
+        device "cat > '$target/root/System/Library/xpc/launchd.plist'"
+fi
 if [[ $cmm == 1 ]]; then
     device "sh -s -- '$target/root' 1" < "$repo/guest/runtime-webkit/prepare-data.sh"
 fi
@@ -350,11 +357,7 @@ if [[ -n $audio_probe_binary ]]; then
     device "mkdir -p '$target/root/usr/libexec'"
     adb -s "$ANDROID_SERIAL" push "$audio_probe_binary" "$target/root/usr/libexec/audiomxd" >/dev/null
     device "chmod 755 '$target/root/usr/libexec/audiomxd'"
-    python3 - "$output/extra-launch-0.json" <<'PYJSON'
-import json, sys
-json.dump({"app": "/usr/libexec/audiomxd", "bundle_id": "com.autonavi.amap",
-           "env": {"HOME": "/private/var/mobile"}}, open(sys.argv[1], "w"))
-PYJSON
+
 fi
 if [[ -n ${IOSRUNTIME_CARPLAY_RESOURCES:-} ]]; then
     device "test -d '$IOSRUNTIME_CARPLAY_RESOURCES/System'"
@@ -409,11 +412,11 @@ if [[ $mode == carplay || $mode == carplay_desktop ]]; then
     done
 fi
 device "mkdir -p '$target/root/private/var/run'"
-if [[ ( $mode == amap || $mode == carplay_desktop ) && ( $scene_host_mode == none || $scene_host_mode == app ) ]]; then
+if [[ -z $probe_program && ( $mode == app || $mode == carplay_desktop ) && ( $scene_host_mode == none || $scene_host_mode == app ) ]]; then
     for source in bundle data; do
         COPYFILE_DISABLE=1 tar -C "$output/$source" -cf - . | device "tar -C '$target/root' -xf -"
     done
-    if [[ $show_panel == 1 && -n ${IOSRUNTIME_EXTRA_IPAS:-} ]]; then
+    if [[ $show_panel == 1 && ( -n ${IOSRUNTIME_EXTRA_IPAS_JSON:-} || -n ${IOSRUNTIME_EXTRA_IPAS:-} ) ]]; then
         for extra in "$output"/extra-launch-*.json; do
             home=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["env"]["HOME"])' "$extra")
             [[ $home == /$app_data/* ]] || continue
@@ -512,37 +515,28 @@ if [[ -n ${IOSRUNTIME_SYSTEM_RESOURCES:-} ]]; then
 fi
 
 if device "test -x '$target/root/usr/libexec/airplayd'"; then
-    "$repo/guest/runtime-video/build.sh" "$output/libRuntimeVideo.dylib"
+    "$repo/guest/runtime-video/build.sh" "$output/H264H7.videoencoder"
     "$repo/guest/runtime-video/build-host.sh" "$output"
-    device "mkdir -p '$target/root/usr/local/lib'"
-    adb -s "$ANDROID_SERIAL" push "$output/libRuntimeVideo.dylib" "$target/root/usr/local/lib/" >/dev/null
+    device "mkdir -p '$target/root/System/Library/VideoEncoders'"
+    adb -s "$ANDROID_SERIAL" push "$output/H264H7.videoencoder" "$target/root/System/Library/VideoEncoders/" >/dev/null
     adb -s "$ANDROID_SERIAL" push "$output/video-host.jar" "$target/" >/dev/null
     video_pid=$(device "cd '$target' && chmod 444 video-host.jar
         CLASSPATH='$target/video-host.jar' nohup app_process / dev.iosruntime.ikernel.VideoEncoderHost '$target/root' >video-host.log 2>&1 </dev/null & echo \$!")
 fi
-# Copy the stock launchd argv and service reset semantics into a guest launcher.
-# ikernel's direct command line passes at most 63 arguments; execve preserves
-# the complete service catalog and keeps RuntimeManager at guest PID 1.
-launcher_mode=$mode
-if [[ $mode == carplay_desktop ]]; then launcher_mode=carplay-desktop; fi
-python3 "$repo/scripts/generate-amap-launcher.py" "$output" "$cmm" "$notifyd" "$cmm_agent_persona" "$scene_host_mode" "$workspace_mode" "$launcher_mode"
-xcrun --sdk iphoneos clang -target arm64e-apple-ios16.0 -Wall -Wextra -Werror \
-    "$output/launch.c" -o "$output/launch-backboard"
-codesign --force --sign - "$output/launch-backboard"
-if [[ -f "$output/applications.plist" ]]; then
-    adb -s "$ANDROID_SERIAL" push "$output/applications.plist" "$target/root/private/var/tmp/runtime-applications.plist" >/dev/null
-fi
-adb -s "$ANDROID_SERIAL" push "$output/MobileGestaltHelper" "$target/root/usr/libexec/MobileGestaltHelper" >/dev/null
+# Share the same firmware and supplemental providers as the installed runtime.
+device "mkdir -p '$target/root/usr/local/share/runtime'"
+adb -s "$ANDROID_SERIAL" push "${IOSRUNTIME_PROVIDERS_PLIST:-$repo/guest/runtime-manager/providers.plist}" \
+    "$target/root/usr/local/share/runtime/providers.plist" >/dev/null
+python3 "$repo/scripts/prepare-probe-catalog.py" "$output" "$output/runtime-users.json"
+adb -s "$ANDROID_SERIAL" push "$output/runtime-users.json" \
+    "$target/root/private/var/tmp/runtime-users.json" >/dev/null
 if [[ $mode != network ]]; then
     device "mkdir -p '$target/root/usr/local/lib'"
-    adb -s "$ANDROID_SERIAL" push "$output/libRuntimeLocation.dylib" "$target/root/usr/local/lib/" >/dev/null
     adb -s "$ANDROID_SERIAL" push "$output/libRuntimeTouch.dylib" "$target/root/usr/local/lib/" >/dev/null
     adb -s "$ANDROID_SERIAL" push "$output/libRuntimeCarPlayApp.dylib" "$target/root/usr/local/lib/" >/dev/null
     adb -s "$ANDROID_SERIAL" push "$output/libRuntimeCarPlayPairing.dylib" "$target/root/usr/local/lib/" >/dev/null
     adb -s "$ANDROID_SERIAL" push "$output/libRuntimeCarPlayService.dylib" "$target/root/usr/local/lib/" >/dev/null
     adb -s "$ANDROID_SERIAL" push "$output/libRuntimeCarPlaySession.dylib" "$target/root/usr/local/lib/" >/dev/null
-    adb -s "$ANDROID_SERIAL" push "$output/runtime-carplay-prompt" "$target/root/usr/local/bin/" >/dev/null
-    device "chmod 755 '$target/root/usr/local/bin/runtime-carplay-prompt'"
     device "mkdir -p '$target/root/usr/local/libexec/runtime-ea-consumer.app'"
     adb -s "$ANDROID_SERIAL" push "$output/runtime-ea-consumer" "$target/root/usr/local/libexec/runtime-ea-consumer.app/runtime-ea-consumer" >/dev/null
     adb -s "$ANDROID_SERIAL" push "$repo/guest/runtime-ea-consumer/Info.plist" "$target/root/usr/local/libexec/runtime-ea-consumer.app/Info.plist" >/dev/null
@@ -550,18 +544,18 @@ if [[ $mode != network ]]; then
         adb -s "$ANDROID_SERIAL" push "$output/libRuntimeCarPlayDesktop.dylib" "$target/root/usr/local/lib/" >/dev/null
     fi
 fi
-guest_binaries=("$output/runtime-manager" "$output/launch-backboard" "$output/runtime-trustd" "$output/idroid-dns")
-if [[ -f "$output/applications.plist" ]]; then
+if [[ -n $probe_program ]]; then
+    cp -p "$probe_program" "$output/$(basename "$probe_program")"
+fi
+guest_binaries=("$output/runtime-manager" "$output/runtime-services")
+if [[ -n $probe_program ]]; then guest_binaries+=("$output/$(basename "$probe_program")"); fi
+if [[ -s "$output/runtime-users.json" ]]; then
     "$repo/guest/runtime-manager/build-installer.sh" "$output/runtime-installer"
     guest_binaries+=("$output/runtime-installer")
 fi
-if [[ $mode != network ]]; then guest_binaries+=("$output/runtime-acc-transport"); fi
 if [[ $mode == network ]]; then guest_binaries+=("$output/network-probe"); fi
-if [[ $scene_host_mode != none ]]; then
+if [[ $scene_host_mode != none || ( -z $probe_program && ( $mode == app || $mode == carplay_desktop ) ) ]]; then
     guest_binaries+=("$output/runtime-scene-host")
-    if [[ $scene_host_mode == app ]]; then
-        guest_binaries+=("$output/runtime-board-xpc")
-    fi
 fi
 if [[ $mode == carplay ]]; then
     guest_binaries+=("$output/runtime-carplay")
@@ -569,8 +563,8 @@ fi
 adb -s "$ANDROID_SERIAL" push "${guest_binaries[@]}" "$target/root/usr/local/bin/" >/dev/null
 
 logging=trap,missing,load
-scope=runtime-trustd,idroid-dns,runtime-manager,backboardd,UIKitProbe,cfprefsd,containermanagerd,containermanagerd_system,usermanagerd,notifyd,MobileGestaltHelper
-if [[ -n $app_ipa ]]; then
+scope=runtime-services,runtime-manager,backboardd,UIKitProbe,cfprefsd,containermanagerd,containermanagerd_system,usermanagerd,notifyd
+if [[ -f "$output/launch.json" ]]; then
     logging=missing,load,trap
     app_executable=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["app"].rsplit("/", 1)[-1])' "$output/launch.json")
     scope=$scope,$app_executable
@@ -580,14 +574,14 @@ if [[ $trace_system_container == 1 ]]; then
     scope=backboardd
 fi
 
-if [[ $scene_host_mode != none ]]; then
-    scope=$scope,runtime-scene-host,runtime-board-xpc
+if [[ $scene_host_mode != none || ( -z $probe_program && ( $mode == app || $mode == carplay_desktop ) ) ]]; then
+    scope=$scope,runtime-scene-host
 fi
 if [[ $mode == carplay || $mode == carplay_desktop ]]; then
     if [[ ${IOSRUNTIME_WIRELESS_DISPLAY:-0} == 1 ]]; then
-        scope=runtime-installer,iconservicesagent,lsd,$app_executable,airplayd,runtime-board-xpc,runtime-carplay-prompt,carkitd,keybagd
+        scope=runtime-services,runtime-installer,iconservicesagent,lsd,$app_executable,airplayd,carkitd,keybagd
     else
-        scope=$scope,configd,powerd,wifid,nehelper,carkitd,accessoryd,airplayd,audiomxd,rapportd,runtime-carplay,runtime-acc-transport
+        scope=$scope,configd,powerd,wifid,nehelper,carkitd,accessoryd,airplayd,audiomxd,rapportd,runtime-carplay
     fi
 fi
 if [[ $mode == carplay || $mode == carplay_desktop ]]; then
@@ -606,7 +600,7 @@ if [[ $mode == carplay ]]; then
     if [[ $panel_port == 0 ]]; then
         panel_port=$(python3 -c 'import secrets; print(37000 + secrets.randbelow(2000))')
     fi
-    device "am start -W -n dev.androidruntime.ikernel/dev.iosruntime.ikernel.NativePanelActivity --ei panel_port '$panel_port' --ez carplay_viewer true --ez carplay_bridges_only true --es bridge_owner '$target'" \
+    device "am start -W -n dev.androidruntime.ikernel/dev.iosruntime.ikernel.HostLinkProbeActivity --ei tcp_port '$panel_port' --ez carplay_viewer true --ez carplay_bridges_only true --es bridge_owner '$target'" \
         > "$output/android-bridges.log"
 fi
 if [[ $capture_panel == 1 && $show_panel == 0 ]]; then
@@ -637,10 +631,13 @@ elif [[ $show_offscreen == 1 ]]; then
 elif [[ $scene_host_mode == app ]]; then
     fixture_env='--system-env IOSRUNTIME_EXTERNAL_SCENE_HOST=1'
 fi
+if [[ $mode == carplay_desktop ]]; then
+    fixture_env+=" --system-env IOSRUNTIME_EXTERNAL_DISPLAY=1"
+fi
 if [[ $show_panel == 1 ]]; then
     viewer_extra=
     if [[ $mode == carplay_desktop ]]; then viewer_extra="--ez carplay_viewer true --ez panel_control true"; fi
-    device "am start -W -n dev.androidruntime.ikernel/dev.iosruntime.ikernel.NativePanelActivity --ei panel_port '$panel_port' $viewer_extra" \
+    device "am start -W -n dev.androidruntime.ikernel/dev.iosruntime.ikernel.HostLinkProbeActivity --ei tcp_port '$panel_port' $viewer_extra" \
         > "$output/live-activity.log"
     if [[ -n ${IOSRUNTIME_GPU_SOCKET:-} ]]; then
         for ((attempt = 0; attempt < 50; attempt++)); do
@@ -782,11 +779,37 @@ if [[ -n ${IOSRUNTIME_WIFI_PORT:-} ]]; then
 elif [[ $mode == carplay || ( $mode == carplay_desktop && $show_panel == 1 && $panel_port -gt 0 ) ]]; then
     wifi_args=(--wifi-socket "tcp:$((panel_port + 2))")
 fi
+probe_arguments=
+if [[ -n $probe_program ]]; then
+    scope=$scope,$(basename "$probe_program")
+    probe_arguments=$(python3 - "$probe_program" <<'PYCUSTOM'
+import json, os, pathlib, shlex, sys
+program = '/usr/local/bin/' + pathlib.Path(sys.argv[1]).name
+print(shlex.join(['--probe-exec', program, *json.loads(os.environ.get('IOSRUNTIME_PROBE_ARGS_JSON', '[]'))]))
+PYCUSTOM
+)
+else
+case "$mode" in
+    network) probe_arguments="--probe-exec /usr/local/bin/network-probe" ;;
+    carplay) probe_arguments="--probe-exec /usr/local/bin/runtime-carplay" ;;
+    *)
+        if [[ $scene_host_mode == probe ]]; then
+            probe_arguments="--probe-exec /usr/local/bin/runtime-scene-host --probe"
+            if [[ ${IOSRUNTIME_DISMISS_BOOTUI:-0} == 1 ]]; then probe_arguments+=" --dismiss-bootui"; fi
+        else
+            bundle=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["bundle_id"])' "$output/launch.json")
+            probe_arguments="--probe-app '$bundle'"
+            if [[ $mode == carplay_desktop && ${IOSRUNTIME_WIRELESS_DISPLAY:-0} == 0 ]]; then
+                probe_arguments+=" /usr/local/lib/libRuntimeCarPlayDesktop.dylib"
+            fi
+        fi ;;
+esac
+fi
 status=0
 device "cd '$target' && timeout -k 4 $test_seconds ./ikernel $profile_args --pid 1 --root '$target/root' \
     --scratch '$target/scratch' --panel-port '$panel_port' $panel_args --log '$logging' \
     --only '$scope' $gpu_args ${wifi_args[*]:-} \
-    --guest-env OS_ACTIVITY_DT_MODE=1 $fixture_env /usr/local/bin/launch-backboard $profile_input >guest.log 2>&1" || status=$?
+    --guest-env OS_ACTIVITY_DT_MODE=1 $fixture_env /usr/local/bin/runtime-manager $probe_arguments $profile_input >guest.log 2>&1" || status=$?
 printf '%s\n' "$status" > "$output/status"
 cleanup
 for domain in "${saved_domains[@]:-}"; do
@@ -815,7 +838,7 @@ if [[ $scene_host_mode != none ]]; then
     device "if [ -f '$target/root/private/var/tmp/runtime-scene-host.log' ]; then cat '$target/root/private/var/tmp/runtime-scene-host.log'; fi" \
         | tee "$output/scene-host.log"
 fi
-if [[ $mode == amap && -z $app_ipa && ( $scene_host_mode == none || $scene_host_mode == app ) ]]; then
+if [[ -z $probe_program && $mode == app && -z $app_ipa && ( $scene_host_mode == none || $scene_host_mode == app ) ]]; then
     home=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["env"]["HOME"])' "$output/launch.json")
     adb -s "$ANDROID_SERIAL" exec-out cat "$target/root$home/UIKitProbe.log" > "$output/UIKitProbe.log" || true
     cat "$output/UIKitProbe.log"
@@ -824,13 +847,16 @@ panel_status=0
 if [[ -n $validator_pid ]]; then
     wait "$validator_pid" || panel_status=$?
     validator_pid=
-    cleanup_panel
     cat "$output/native-panel.log"
 fi
+cleanup_panel
 cleanup_status_bridge
 if [[ -z ${IOSRUNTIME_KEEP_DEVICE_ROOT:-} ]]; then cleanup_root; fi
 cleanup_bridges
 trap - EXIT
+if [[ -n $probe_program ]]; then
+    exit "$status"
+fi
 if [[ $mode == network ]]; then
     if [[ -n ${wifi_pid:-} ]]; then
         wait "$wifi_pid"

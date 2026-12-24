@@ -1,0 +1,185 @@
+{
+  "constants": {
+    "RC_CONTROL_MAGIC": 1413694537,
+    "RC_CONTROL_HEADER_BYTES": 16,
+    "RC_CONTROL_LAUNCH": 1,
+    "RC_CONTROL_TERMINATE": 2,
+    "RC_CONTROL_RESULT": 3,
+    "RC_CONTROL_SNAPSHOT": 4,
+    "RC_CONTROL_MAX_BYTES": 1048576,
+    "RC_CONTROL_SECONDARY": 5,
+    "RC_CONTROL_DISPLAY": 6,
+    "RC_CONTROL_EXIT": 7,
+    "RC_CONTROL_DEVICE": 8,
+    "RC_CONTROL_SHUTDOWN": 9,
+    "RC_CONTROL_CATALOG": 12,
+    "RC_CONTROL_IDLE_SLEEP": 13,
+    "RC_CONTROL_CLOSE_PRIMARY": 14
+  },
+  "messages": [
+    {
+      "name": "ControlHeader",
+      "fields": [
+        {
+          "name": "magic",
+          "type": "u32",
+          "equal": "RC_CONTROL_MAGIC"
+        },
+        {
+          "name": "op",
+          "type": "u32",
+          "min": 1,
+          "max": 14
+        },
+        {
+          "name": "requestId",
+          "type": "u32"
+        },
+        {
+          "name": "length",
+          "type": "u32",
+          "max": "RC_CONTROL_MAX_BYTES"
+        }
+      ]
+    },
+    {
+      "name": "ControlFrame",
+      "fields": [
+        {
+          "name": "magic",
+          "type": "u32",
+          "equal": "RC_CONTROL_MAGIC"
+        },
+        {
+          "name": "op",
+          "type": "u32",
+          "min": 1,
+          "max": 14
+        },
+        {
+          "name": "requestId",
+          "type": "u32"
+        },
+        {
+          "name": "length",
+          "type": "u32",
+          "max": "RC_CONTROL_MAX_BYTES"
+        },
+        {
+          "name": "payload",
+          "type": "bytes",
+          "lengthField": "length",
+          "maxLength": "RC_CONTROL_MAX_BYTES"
+        }
+      ]
+    },
+    {
+      "name": "ProcessRecord",
+      "fields": [
+        {
+          "name": "pid",
+          "type": "u32"
+        },
+        {
+          "name": "generation",
+          "type": "u32"
+        },
+        {
+          "name": "state",
+          "type": "u32"
+        },
+        {
+          "name": "bundleLength",
+          "type": "u32"
+        },
+        {
+          "name": "bundle",
+          "type": "bytes",
+          "lengthField": "bundleLength",
+          "maxLength": 1048576
+        }
+      ]
+    },
+    {
+      "name": "ControlResult",
+      "fields": [
+        {
+          "name": "error",
+          "type": "i32"
+        }
+      ]
+    },
+    {
+      "name": "SecondaryScene",
+      "fields": [
+        {
+          "name": "width",
+          "type": "u32"
+        },
+        {
+          "name": "height",
+          "type": "u32"
+        },
+        {
+          "name": "bundleLength",
+          "type": "u32"
+        },
+        {
+          "name": "bundle",
+          "type": "bytes",
+          "lengthField": "bundleLength",
+          "maxLength": 511
+        }
+      ]
+    },
+    {
+      "name": "ProcessExit",
+      "fields": [
+        {
+          "name": "pid",
+          "type": "u32"
+        },
+        {
+          "name": "generation",
+          "type": "u32"
+        },
+        {
+          "name": "waitStatus",
+          "type": "u32"
+        },
+        {
+          "name": "bundleLength",
+          "type": "u32"
+        },
+        {
+          "name": "bundle",
+          "type": "bytes",
+          "lengthField": "bundleLength",
+          "maxLength": 511
+        }
+      ]
+    },
+    {
+      "name": "DeviceState",
+      "fields": [
+        {
+          "name": "connected",
+          "type": "u8",
+          "min": 0,
+          "max": 1
+        }
+      ]
+    },
+    {
+      "name": "IdleSleepState",
+      "fields": [
+        {
+          "name": "enabled",
+          "type": "u8",
+          "min": 0,
+          "max": 1
+        }
+      ]
+    }
+  ]
+}

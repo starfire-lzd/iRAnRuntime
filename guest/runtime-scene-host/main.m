@@ -1,5 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #import <Foundation/Foundation.h>
+#import "control.h"
+#import "scene-layout.h"
+#import "scene-lifecycle.h"
+#import "scene-context.h"
+#import "scene-workspace.h"
+#import "../runtime-panel-input/foreground.h"
 #import <UIKit/UIGeometry.h>
 #import "../runtime-manager/running-board.h"
 #import <QuartzCore/QuartzCore.h>
@@ -20,6 +26,7 @@ static const char *const shellService = "com.apple.frontboard.systemappservices"
 static BOOL gDismissBootUI = NO;
 static id gDisplayConfiguration;
 static id gDisplayContext;
+static BOOL gExternalDisplayConnected;
 
 static NSString *IOSIdentityBundle(id identity, NSString *workspace) {
     if (!identity || !workspace.length) return nil;
@@ -140,6 +147,7 @@ static int dismissInterstitialOverlayForExperiment(void) {
 @property(nonatomic, readonly) NSString *workspaceIdentifier;
 @property(nonatomic, weak) id delegate;
 - (id)createSceneWithDefinition:(id)definition;
+- (void)invalidate;
 @end
 
 @interface NSObject (SceneDisplayInsets)
@@ -168,8 +176,12 @@ static int dismissInterstitialOverlayForExperiment(void) {
 - (id)specification;
 - (id)settings;
 - (id)clientSettings;
+- (id)uiClientSettings;
+- (BOOL)idleTimerDisabled;
 - (void)addObserver:(id)observer;
 - (id)layerManager;
+- (id)scene;
+- (void)removeObserver:(id)observer;
 - (NSArray *)layers;
 - (uint32_t)contextID;
 - (BOOL)isKeyboardLayer;
@@ -181,6 +193,10 @@ static int dismissInterstitialOverlayForExperiment(void) {
 - (void)setDefaultContext:(id)context;
 + (id)specification;
 - (id)initWithCADisplay:(id)display;
+- (id)currentMode;
+- (id)_copyWithOverrideSize:(CGSize)size scale:(CGFloat)scale;
+- (id)copyWithOverrideMode:(id)mode;
+- (id)copyWithUniqueIdentifier:(NSString *)identifier;
 - (void)configureParameters:(void (^)(id))block;
 - (void)setDisplay:(id)display;
 - (void)updateSettingsWithBlock:(void (^)(id))block;
@@ -197,11 +213,19 @@ static int dismissInterstitialOverlayForExperiment(void) {
 - (void)setProximityDetectionMode:(int)mode;
 - (id)requestUISensorMode:(id)mode;
 - (void)activateWithTransitionContext:(id)context;
+- (void)deactivateWithTransitionContext:(id)context;
+- (void)invalidate;
 - (NSString *)internalWorkspaceIdentifier;
 + (id)identityForInjectedEndpointToProcessIdentity:(id)identity;
 @end
 
+@protocol SceneTerminationRequest <NSObject>
++ (instancetype)requestForProcess:(id)process withLabel:(NSString *)label;
+@property(nonatomic) NSUInteger options;
+@end
+
 @protocol SceneClientProcess <NSObject>
+- (void)_terminateWithRequest:(id)request completion:(id)completion;
 - (id)identity;
 - (pid_t)pid;
 @end
@@ -224,9 +248,36 @@ static int dismissInterstitialOverlayForExperiment(void) {
 - (id)currentLayout;
 @end
 
+@interface RuntimeDisplayScene : NSObject
+@property(nonatomic, copy) NSString *displayIdentifier;
+@property(nonatomic, copy) NSString *workspaceIdentifier;
+@property(nonatomic, copy) NSString *sceneIdentifier;
+@property(nonatomic, copy) NSString *bundle;
+@property(nonatomic) RBRecord process;
+@property(nonatomic) CGSize pixelSize;
+@property(nonatomic, strong) id displayConfiguration;
+@property(nonatomic, strong) id<SceneNamedWorkspace> workspace;
+@property(nonatomic, strong) id scene;
+@property(nonatomic, strong) CALayer *layer;
+@property(nonatomic) BOOL visible;
+@property(nonatomic, copy) void (^completion)(int);
+@end
+@implementation RuntimeDisplayScene
+@end
+
 @interface RuntimeSceneHost : NSObject <FBProcessManagerObserver>
+- (void)releaseWindowForPID:(pid_t)peer selectFallback:(BOOL)selectFallback;
 @property(nonatomic, strong) id<SceneContext> context;
 @property(nonatomic, strong) CALayer *root;
+@property(nonatomic, strong) CALayer *primaryRoot;
+@property(nonatomic, copy) void (^pendingPresentation)(int);
+@property(nonatomic) pid_t presentationPID;
+@property(nonatomic) uint32_t presentationGeneration;
+@property(nonatomic, strong) RuntimeDisplayScene *secondary;
+@property(nonatomic, strong) RuntimeDisplayScene *pendingSecondary;
+@property(nonatomic, strong) RuntimeDisplayScene *carplay;
+@property(nonatomic, strong) RuntimeDisplayScene *pendingCarPlay;
+@property(nonatomic) uint32_t secondaryGeneration;
 @property(nonatomic, strong) CALayer *hostLayer;
 @property(nonatomic, strong) id systemShellService;
 @property(nonatomic, strong) id<RuntimeLayoutPublishing> continuityPublisher;
@@ -236,12 +287,13 @@ static int dismissInterstitialOverlayForExperiment(void) {
 @property(nonatomic) RBRecord foregroundApp;
 @property(nonatomic, copy) NSString *bundleIdentifier;
 @property(nonatomic, strong) id<SceneWorkspaceEndpoint> workspaceEndpoint;
-@property(nonatomic, strong) id<SceneNamedWorkspace> sceneWorkspace;
 @property(nonatomic) uint32_t lastCommit;
 @property(nonatomic, strong) id foregroundScene;
-@property(nonatomic) BOOL usesDefaultShell;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, id<SceneNamedWorkspace>> *workspaces;
 @property(nonatomic, strong) NSMutableDictionary<NSNumber *, id> *scenesByPID;
+@property(nonatomic, strong) NSMutableDictionary<NSNumber *, id> *applicationScenesByPID;
+@property(nonatomic, strong) NSMutableDictionary<NSNumber *, NSNumber *> *generationsByPID;
+@property(nonatomic, strong) NSMutableSet<NSNumber *> *terminatingPIDs;
 @property(nonatomic, strong) NSMutableDictionary<NSNumber *, CALayer *> *layersByPID;
 @property(nonatomic, strong) NSMutableDictionary<NSNumber *, id> *dashboardScenesByPID;
 @property(nonatomic, strong) NSMutableDictionary<NSNumber *, id> *clusterScenesByPID;
@@ -250,8 +302,23 @@ static int dismissInterstitialOverlayForExperiment(void) {
 @property(nonatomic, strong) NSMutableDictionary<NSNumber *, NSString *> *bundleByPID;
 @end
 
+static BOOL pendingDisplayScene(RuntimeSceneHost *host, RuntimeDisplayScene *slot) {
+    return host.pendingSecondary == slot || host.pendingCarPlay == slot;
+}
+
+static RuntimeDisplayScene *displaySceneForBundle(RuntimeSceneHost *host, NSString *bundle) {
+    for (RuntimeDisplayScene *slot in @[host.pendingSecondary ?: NSNull.null, host.secondary ?: NSNull.null,
+                                       host.pendingCarPlay ?: NSNull.null, host.carplay ?: NSNull.null])
+        if ((id)slot != NSNull.null && [slot.bundle isEqualToString:bundle]) return slot;
+    return nil;
+}
+
 static void activateForegroundScene(RuntimeSceneHost *host, pid_t pid, NSString *identifier);
-static void resolveLaunchedApp(RuntimeSceneHost *host, NSString *bundle, int attempt);
+static void attachForegroundLayer(RuntimeSceneHost *host, pid_t pid, uint32_t generation, int attempt);
+static void attachSecondaryScene(RuntimeSceneHost *host, RuntimeDisplayScene *slot, int attempt);
+static void activateForegroundSceneWithCompletion(RuntimeSceneHost *host, pid_t pid, NSString *identifier, void (^completion)(int));
+static void resolveLaunchedApp(RuntimeSceneHost *host, NSString *bundle, int attempt, void (^completion)(int));
+static void releaseProcessScenes(RuntimeSceneHost *host, pid_t pid, uint32_t generation);
 
 static NSString *contextOption(const char *symbol) {
     NSString *const __unsafe_unretained *value =
@@ -266,19 +333,92 @@ static id<SceneDisplay> nativeDisplay(void) {
 
 static id<SceneNamedWorkspace> workspaceForBundle(RuntimeSceneHost *host, NSString *bundle) {
     if (!bundle.length) return nil;
-    id<SceneNamedWorkspace> workspace = host.workspaces[bundle];
-    if (!workspace) {
-        Class<SceneNamedWorkspace> cls = (Class<SceneNamedWorkspace>)NSClassFromString(@"FBSceneWorkspace");
-        if (![cls respondsToSelector:@selector(workspaceWithIdentifier:)]) return nil;
-        workspace = [cls workspaceWithIdentifier:bundle];
-        if (workspace) {
-            workspace.delegate = host;
-            host.workspaces[bundle] = workspace;
-            sceneLog("RuntimeSceneHost native secondary workspace requested=%s actual=%s\n",
-                     bundle.UTF8String, workspace.workspaceIdentifier.UTF8String ?: "(none)");
-        }
-    }
+    Class<SceneNamedWorkspace> cls = (Class<SceneNamedWorkspace>)NSClassFromString(@"FBSceneWorkspace");
+    if (![cls respondsToSelector:@selector(workspaceWithIdentifier:)]) return nil;
+    id<SceneNamedWorkspace> workspace = runtimeGetWorkspace(host.workspaces, (Class)cls, bundle, host);
     return workspace;
+}
+
+static BOOL externalDisplay(void) {
+    return gExternalDisplayConnected;
+}
+
+static NSString *mainSceneIdentifier(NSString *bundle, uint32_t generation) {
+    return [NSString stringWithFormat:@"%@.main.%u", bundle, generation];
+}
+
+static void setApplicationScenesForeground(RuntimeSceneHost *host, pid_t pid, BOOL foreground) {
+    runtimeSetSceneForeground(host.applicationScenesByPID[@(pid)], foreground);
+    if (host.applicationScenesByPID[@(pid)] != host.scenesByPID[@(pid)])
+        runtimeSetSceneForeground(host.scenesByPID[@(pid)], foreground);
+    runtimeSetSceneForeground(host.dashboardScenesByPID[@(pid)], foreground);
+    runtimeSetSceneForeground(host.clusterScenesByPID[@(pid)], foreground);
+}
+
+static BOOL scenePreventsSleep(id scene) {
+    id settings = [scene respondsToSelector:@selector(uiClientSettings)] ?
+        [scene uiClientSettings] : [scene clientSettings];
+    return [settings respondsToSelector:@selector(idleTimerDisabled)] && [settings idleTimerDisabled];
+}
+
+static void updatePanelIdleTimer(RuntimeSceneHost *host) {
+    setSceneIdleTimerDisabled(scenePreventsSleep(host.foregroundScene) ||
+                              scenePreventsSleep(host.secondary.scene));
+}
+
+static void layoutDisplayScenes(RuntimeSceneHost *host) {
+    updatePanelIdleTimer(host);
+    if (!host.primaryRoot || !host.root) return;
+    CGRect bounds = host.root.bounds;
+    CGRect viewport = runtimePrimaryViewport(bounds, host.secondary != nil);
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    host.primaryRoot.bounds = bounds;
+    host.primaryRoot.anchorPoint = CGPointZero;
+    host.primaryRoot.position = viewport.origin;
+    host.primaryRoot.transform = CATransform3DMakeScale(viewport.size.width / bounds.size.width,
+                                                      viewport.size.height / bounds.size.height, 1);
+    if (host.secondary.layer) {
+        CALayer *layer = host.secondary.layer;
+        CGRect target = runtimeSecondaryViewport(bounds);
+        layer.anchorPoint = CGPointZero;
+        layer.position = target.origin;
+        layer.transform = CATransform3DMakeScale(target.size.width / layer.bounds.size.width,
+                                               target.size.height / layer.bounds.size.height, 1);
+    }
+    [CATransaction commit];
+    [CATransaction flush];
+}
+
+static void destroyDisplayScene(RuntimeSceneHost *host, RuntimeDisplayScene *slot, int result) {
+    if (!slot) return;
+    [slot.scene removeObserver:host];
+    [[slot.scene layerManager] removeObserver:host];
+    runtimeSetSceneForeground(slot.scene, NO);
+    runtimeDisconnectScene(slot.scene);
+    [slot.scene invalidate];
+    [slot.layer removeFromSuperlayer];
+    if (slot.visible) {
+        RBRecord record = slot.process;
+        rb_call(RB_HIDDEN, &record, MACH_PORT_NULL);
+        slot.visible = NO;
+    }
+    if (slot.workspaceIdentifier) runtimeInvalidateWorkspace(host.workspaces, slot.workspaceIdentifier);
+    slot.scene = nil;
+    slot.layer = nil;
+    slot.workspace = nil;
+    if (slot.completion) {
+        void (^complete)(int) = slot.completion;
+        slot.completion = nil;
+        complete(result);
+    }
+}
+
+static void finishPresentation(RuntimeSceneHost *host, int error) {
+    void (^complete)(int) = host.pendingPresentation;
+    if (!complete) return;
+    host.pendingPresentation = nil;
+    complete(error);
 }
 
 static void showLayerForPID(RuntimeSceneHost *host, pid_t pid) {
@@ -289,6 +429,8 @@ static void showLayerForPID(RuntimeSceneHost *host, pid_t pid) {
                 break;
             }
     }
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
     BOOL desktopForeground = pid == host.desktopPID ||
         [host.bundleByPID[@(pid)] isEqualToString:@"com.apple.CarPlayApp"];
     for (NSNumber *key in host.layersByPID) {
@@ -300,16 +442,16 @@ static void showLayerForPID(RuntimeSceneHost *host, pid_t pid) {
     if (desktopForeground) {
         if (foregroundLayer) {
             foregroundLayer.hidden = NO;
-            [host.root addSublayer:foregroundLayer];
+            [host.primaryRoot addSublayer:foregroundLayer];
         }
         host.hostLayer = foregroundLayer;
     } else {
         if (foregroundLayer) {
             foregroundLayer.hidden = NO;
-            [host.root addSublayer:foregroundLayer];
+            [host.primaryRoot addSublayer:foregroundLayer];
         }
         CALayer *desktopLayer = host.layersByPID[@(host.desktopPID)];
-        if (desktopLayer && host.desktopPID != pid) {
+        if (externalDisplay() && desktopLayer && host.desktopPID != pid) {
             [CATransaction begin];
             [CATransaction setDisableActions:YES];
             CAShapeLayer *mask = [CAShapeLayer layer];
@@ -319,7 +461,7 @@ static void showLayerForPID(RuntimeSceneHost *host, pid_t pid) {
             CGPathRelease(path);
             desktopLayer.mask = mask;
             desktopLayer.hidden = NO;
-            [host.root addSublayer:desktopLayer];
+            [host.primaryRoot addSublayer:desktopLayer];
             [CATransaction commit];
         }
         host.hostLayer = foregroundLayer;
@@ -330,7 +472,7 @@ static void showLayerForPID(RuntimeSceneHost *host, pid_t pid) {
         CALayer *clusterLayer = host.clusterLayersByPID[@(pid)];
         if (clusterLayer) {
             clusterLayer.hidden = NO;
-            [host.root addSublayer:clusterLayer];
+            [host.primaryRoot addSublayer:clusterLayer];
             host.hostLayer = clusterLayer;
         }
     } else if ([[NSFileManager defaultManager] fileExistsAtPath:@"/private/var/tmp/runtime-show-dashboard"]) {
@@ -339,23 +481,63 @@ static void showLayerForPID(RuntimeSceneHost *host, pid_t pid) {
         CALayer *dashboardLayer = host.dashboardLayersByPID[@(pid)];
         if (dashboardLayer) {
             dashboardLayer.hidden = NO;
-            [host.root addSublayer:dashboardLayer];
+            [host.primaryRoot addSublayer:dashboardLayer];
             host.hostLayer = dashboardLayer;
         }
     }
     NSString *bundle = host.bundleByPID[@(pid)] ?: @"";
-    [bundle writeToFile:@"/private/var/tmp/runtime-foreground-bundle" atomically:YES
-               encoding:NSUTF8StringEncoding error:nil];
+    publishForeground(bundle);
     host.foregroundScene = host.scenesByPID[@(pid)];
+    layoutDisplayScenes(host);
+    [CATransaction commit];
+    [CATransaction flush];
     sceneLog("RuntimeSceneHost switched foreground layer pid=%d layer=%d scene=%s\n",
              pid, host.hostLayer != nil, host.foregroundScene ? object_getClassName(host.foregroundScene) : "(nil)");
 }
 
 @implementation RuntimeSceneHost
+- (void)scene:(id)scene didUpdateClientSettings:(id)update {
+    (void)update;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (scene == self.foregroundScene || scene == self.secondary.scene)
+            updatePanelIdleTimer(self);
+    });
+}
+
+- (void)sceneLayerManagerDidUpdateLayers:(id)manager {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        id scene = [manager scene];
+        for (NSNumber *key in self.scenesByPID) {
+            if (self.scenesByPID[key] != scene || key.intValue != self.owner) continue;
+            uint32_t current = [self.layersByPID[key] contextId];
+            if (runtimeSceneContentContext(scene, current) != current)
+                attachForegroundLayer(self, key.intValue, self.foregroundApp.generation, 0);
+            break;
+        }
+        RuntimeDisplayScene *slot = self.pendingSecondary.scene == scene ? self.pendingSecondary :
+            self.secondary.scene == scene ? self.secondary :
+            self.pendingCarPlay.scene == scene ? self.pendingCarPlay :
+            self.carplay.scene == scene ? self.carplay : nil;
+        if (!slot) return;
+        if (pendingDisplayScene(self, slot)) {
+            attachSecondaryScene(self, slot, 0);
+            return;
+        }
+        uint32_t context = runtimeSceneContentContext(scene, slot.layer.contextId);
+        if (context) {
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            BOOL changed = runtimeBindSceneContext(slot.layer, context);
+            [CATransaction commit];
+            [CATransaction flush];
+            if (changed) sceneLog("RuntimeSceneHost secondary refreshed pid=%d context=%u\n", slot.process.pid, context);
+        }
+    });
+}
 - (void)processManager:(id)manager didAddProcess:(id<SceneClientProcess>)process {
     pid_t pid = process.pid;
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (self.usesDefaultShell && pid == self.owner) {
+        if (pid == self.owner) {
             sceneLog("RuntimeSceneHost native foreground process registered pid=%d\n", pid);
             activateForegroundScene(self, pid, self.bundleIdentifier);
         }
@@ -364,7 +546,21 @@ static void showLayerForPID(RuntimeSceneHost *host, pid_t pid) {
 
 - (void)processManager:(id)manager didRemoveProcess:(id<SceneClientProcess>)process {
     pid_t pid = process.pid;
-    dispatch_async(dispatch_get_main_queue(), ^{ [self releaseWindowForPID:pid]; });
+    dispatch_async(dispatch_get_main_queue(), ^{
+        RBRecord current = {.role = RB_APP, .pid = pid};
+        int error = rb_call(RB_QUERY, &current, MACH_PORT_NULL);
+        if (!error && current.state != RB_EXITED) return;
+        uint32_t generation = error ? self.generationsByPID[@(pid)].unsignedIntValue : current.generation;
+        if (!generation) {
+            for (RuntimeDisplayScene *slot in @[self.secondary ?: NSNull.null, self.pendingSecondary ?: NSNull.null,
+                                               self.carplay ?: NSNull.null, self.pendingCarPlay ?: NSNull.null])
+                if ((id)slot != NSNull.null && slot.process.pid == pid) {
+                    generation = slot.process.generation;
+                    break;
+                }
+        }
+        if (generation) releaseProcessScenes(self, pid, generation);
+    });
 }
 
 - (void)workspace:(id<SceneNamedWorkspace>)workspace didReceiveSceneRequestWithOptions:(id)options
@@ -375,16 +571,21 @@ static void showLayerForPID(RuntimeSceneHost *host, pid_t pid) {
                  caller, workspace.workspaceIdentifier.UTF8String, NSThread.isMainThread);
         int error = ENOTSUP;
         id scene = nil;
+        RuntimeDisplayScene *slot = self.pendingSecondary.workspace == workspace ? self.pendingSecondary :
+            self.secondary.workspace == workspace ? self.secondary :
+            self.pendingCarPlay.workspace == workspace ? self.pendingCarPlay :
+            self.carplay.workspace == workspace ? self.carplay : nil;
+        NSString *expectedBundle = slot.bundle ?: workspace.workspaceIdentifier;
         NSString *callerBundle = caller > 0 ? self.bundleByPID[@(caller)] : nil;
         id callerIdentity = [process respondsToSelector:@selector(identity)] ? [process identity] : nil;
         if (!callerBundle && workspace && self.workspaces[workspace.workspaceIdentifier] == workspace)
-            callerBundle = IOSIdentityBundle(callerIdentity, workspace.workspaceIdentifier);
+            callerBundle = IOSIdentityBundle(callerIdentity, expectedBundle);
         sceneLog("RuntimeSceneHost workspace caller pid=%d bundle=%s identity=%s\n", caller,
                  callerBundle.UTF8String ?: "(nil)",
                  [[callerIdentity description] UTF8String] ?: "(nil)");
         if (!NSThread.isMainThread || !workspace || self.workspaces[workspace.workspaceIdentifier] != workspace) {
             error = EINVAL;
-        } else if (caller <= 0 || !callerBundle || ![callerBundle isEqualToString:workspace.workspaceIdentifier]) {
+        } else if (caller <= 0 || !callerBundle || ![callerBundle isEqualToString:expectedBundle]) {
             error = EPERM;
         } else {
             id client = [process respondsToSelector:@selector(identity)] ? [process identity] : nil;
@@ -395,7 +596,13 @@ static void showLayerForPID(RuntimeSceneHost *host, pid_t pid) {
             if (client && specification &&
                 [identityClass respondsToSelector:@selector(identityForIdentifier:workspaceIdentifier:)] &&
                 [definitionClass respondsToSelector:@selector(definition)]) {
-                id identity = [identityClass identityForIdentifier:[callerBundle stringByAppendingString:@".main"]
+                RBRecord requester = {.role = RB_APP, .pid = caller};
+                int lookup = rb_call(RB_QUERY, &requester, MACH_PORT_NULL);
+                if (lookup) {
+                    if (completion) completion(nil, [NSError errorWithDomain:NSPOSIXErrorDomain code:lookup userInfo:nil]);
+                    return;
+                }
+                id identity = [identityClass identityForIdentifier:slot.sceneIdentifier ?: mainSceneIdentifier(callerBundle, requester.generation)
                                                 workspaceIdentifier:workspace.workspaceIdentifier];
                 id definition = [definitionClass definition];
                 if (identity && [definition respondsToSelector:@selector(setIdentity:)] &&
@@ -417,6 +624,17 @@ static void showLayerForPID(RuntimeSceneHost *host, pid_t pid) {
 }
 
 - (void)requestForegroundForBundle:(NSString *)bundle peer:(pid_t)peer reply:(xpc_object_t)reply {
+    RuntimeDisplayScene *secondary = displaySceneForBundle(self, bundle);
+    if (secondary && [secondary.bundle isEqualToString:bundle] && self.owner != peer) {
+        xpc_dictionary_set_bool(reply, "foreground", true);
+        xpc_dictionary_set_bool(reply, "accepted", false);
+        xpc_dictionary_set_int64(reply, "error", ENOTSUP);
+        xpc_dictionary_set_string(reply, "scene-id", secondary.sceneIdentifier.UTF8String);
+        xpc_dictionary_set_uint64(reply, "display-id", nativeDisplay().displayId);
+        xpc_dictionary_set_double(reply, "width", secondary.pixelSize.width);
+        xpc_dictionary_set_double(reply, "height", secondary.pixelSize.height);
+        return;
+    }
     int error = EINVAL;
     BOOL foreground = NO;
     id<SceneDisplay> display = nil;
@@ -440,8 +658,10 @@ static void showLayerForPID(RuntimeSceneHost *host, pid_t pid) {
                 CGRectIsEmpty(bounds) || CGRectIsInfinite(bounds)) {
                 error = ENODEV;
             } else {
+                if (self.owner != peer) setApplicationScenesForeground(self, self.owner, NO);
                 error = rb_call(RB_ACQUIRE, &app, MACH_PORT_NULL);
                 if (error) {
+                    setApplicationScenesForeground(self, self.owner, YES);
                     xpc_dictionary_set_int64(reply, "error", error);
                     return;
                 }
@@ -455,7 +675,7 @@ static void showLayerForPID(RuntimeSceneHost *host, pid_t pid) {
                 workspaceForBundle(self, bundle);
                 foreground = YES;
                 error = ENOTSUP;
-                NSString *sceneIdentifier = [bundle stringByAppendingString:@".main"];
+                NSString *sceneIdentifier = mainSceneIdentifier(bundle, app.generation);
                 displayID = display.displayId;
                 xpc_dictionary_set_string(reply, "scene-id", sceneIdentifier.UTF8String);
                 xpc_dictionary_set_uint64(reply, "display-id", displayID);
@@ -564,6 +784,10 @@ static void showLayerForPID(RuntimeSceneHost *host, pid_t pid) {
     self.root.contentsScale = pointScale;
     self.root.frame = (CGRect){CGPointZero,
         {bounds.size.width / pointScale, bounds.size.height / pointScale}};
+    self.primaryRoot = [CALayer layer];
+    self.primaryRoot.frame = self.root.bounds;
+    self.primaryRoot.contentsScale = pointScale;
+    [self.root addSublayer:self.primaryRoot];
     if (!bound)
         return EXDEV;
     self.context.level = 4000.0f;
@@ -638,8 +862,14 @@ static void showLayerForPID(RuntimeSceneHost *host, pid_t pid) {
         return EINVAL;
     NSMutableDictionary<NSNumber *, CALayer *> *map = cluster ? self.clusterLayersByPID : self.dashboardLayersByPID;
     CALayer *existingLayer = map[@(peer)];
-    if (existingLayer && existingLayer.contextId != child)
-        return EBUSY;
+    if (existingLayer && existingLayer.contextId != child) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        runtimeBindSceneContext(existingLayer, child);
+        [CATransaction commit];
+        [CATransaction flush];
+        sceneLog("RuntimeSceneHost rebound layer pid=%d context=%u\n", peer, child);
+    }
     BOOL preview = [[NSFileManager defaultManager] fileExistsAtPath:
         cluster ? @"/private/var/tmp/runtime-show-cluster" : @"/private/var/tmp/runtime-show-dashboard"];
     Class hostClass = NSClassFromString(@"CALayerHost");
@@ -665,21 +895,21 @@ static void showLayerForPID(RuntimeSceneHost *host, pid_t pid) {
         layer.hitTestsAsOpaque = NO;
         layer.hidden = !preview;
         map[@(peer)] = layer;
-        [self.root addSublayer:layer];
+        [self.primaryRoot addSublayer:layer];
         self.context.layer = self.root;
         [CATransaction commit];
         [CATransaction flush];
     } else {
         existingLayer.hidden = !preview;
         if (preview)
-            [self.root addSublayer:existingLayer];
+            [self.primaryRoot addSublayer:existingLayer];
     }
     if (preview) {
         for (NSNumber *key in self.layersByPID)
             self.layersByPID[key].hidden = YES;
         CALayer *layer = map[@(peer)];
         layer.hidden = NO;
-        [self.root addSublayer:layer];
+        [self.primaryRoot addSublayer:layer];
         self.hostLayer = layer;
     }
     uint32_t parentCommit = self.context.commitId;
@@ -707,8 +937,14 @@ static void showLayerForPID(RuntimeSceneHost *host, pid_t pid) {
         (display != 0 && display != self.context.displayId))
         return EINVAL;
     CALayer *existingLayer = self.layersByPID[@(peer)];
-    if (existingLayer && existingLayer.contextId != child)
-        return EBUSY;
+    if (existingLayer && existingLayer.contextId != child) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        runtimeBindSceneContext(existingLayer, child);
+        [CATransaction commit];
+        [CATransaction flush];
+        sceneLog("RuntimeSceneHost rebound layer pid=%d context=%u\n", peer, child);
+    }
     if (self.lastCommit && commit < self.lastCommit)
         return EINVAL;
 
@@ -742,7 +978,7 @@ static void showLayerForPID(RuntimeSceneHost *host, pid_t pid) {
         layer.hitTestsAsOpaque = NO;
         layer.hidden = YES;
         self.layersByPID[@(peer)] = layer;
-        [self.root addSublayer:layer];
+        [self.primaryRoot addSublayer:layer];
         self.context.layer = self.root;
         [CATransaction commit];
         [CATransaction flush];
@@ -750,7 +986,7 @@ static void showLayerForPID(RuntimeSceneHost *host, pid_t pid) {
     }
     if (peer == self.owner)
         showLayerForPID(self, peer);
-    if (self.usesDefaultShell && !self.sensorMode) {
+    if (!self.sensorMode) {
         id mode = [NSClassFromString(@"BKSHIDUISensorMode") buildModeForReason:@"RuntimeSceneHost foreground display" builder:^(id value) {
             [value setDigitizerEnabled:YES];
             [value setProximityDetectionMode:0];
@@ -768,23 +1004,48 @@ static void showLayerForPID(RuntimeSceneHost *host, pid_t pid) {
     sceneLog(
             "RuntimeSceneHost native attach pid=%d child=%u child-commit=%u parent=%u parent-commit=%u acknowledged=%d rendered=%d\n",
             peer, child, commit, self.context.contextId, parentCommit, acknowledged, rendering);
-    return acknowledged ? 0 : ETIMEDOUT;
+    if (acknowledged && rendering && self.owner == peer && self.presentationPID == peer &&
+        self.presentationGeneration == self.foregroundApp.generation && self.hostLayer == self.layersByPID[@(peer)] &&
+        !self.hostLayer.hidden && self.hostLayer.contextId == child)
+        finishPresentation(self, 0);
+    return acknowledged && rendering ? 0 : ETIMEDOUT;
 }
 
 - (void)releaseWindowForPID:(pid_t)peer {
+    [self releaseWindowForPID:peer selectFallback:YES];
+}
+
+- (void)releaseWindowForPID:(pid_t)peer selectFallback:(BOOL)selectFallback {
+    if (self.presentationPID == peer) finishPresentation(self, ESRCH);
+    setApplicationScenesForeground(self, peer, NO);
+    for (id scene in [NSSet setWithArray:@[self.applicationScenesByPID[@(peer)] ?: NSNull.null,
+                       self.scenesByPID[@(peer)] ?: NSNull.null,
+                       self.dashboardScenesByPID[@(peer)] ?: NSNull.null,
+                       self.clusterScenesByPID[@(peer)] ?: NSNull.null]])
+        if (scene != NSNull.null) {
+            [scene removeObserver:self];
+            [[scene layerManager] removeObserver:self];
+            runtimeDisconnectScene(scene);
+            [scene invalidate];
+        }
     CALayer *layer = self.layersByPID[@(peer)];
     if (layer) {
         [layer removeFromSuperlayer];
         [self.layersByPID removeObjectForKey:@(peer)];
     }
     [self.scenesByPID removeObjectForKey:@(peer)];
+    [self.applicationScenesByPID removeObjectForKey:@(peer)];
+    [self.generationsByPID removeObjectForKey:@(peer)];
+    [self.terminatingPIDs removeObject:@(peer)];
     [self.dashboardScenesByPID removeObjectForKey:@(peer)];
     [self.clusterScenesByPID removeObjectForKey:@(peer)];
     CALayer *dashLayer = self.dashboardLayersByPID[@(peer)];
     if (dashLayer) { [dashLayer removeFromSuperlayer]; [self.dashboardLayersByPID removeObjectForKey:@(peer)]; }
     CALayer *clusterLayer = self.clusterLayersByPID[@(peer)];
     if (clusterLayer) { [clusterLayer removeFromSuperlayer]; [self.clusterLayersByPID removeObjectForKey:@(peer)]; }
-    [self.bundleByPID removeObjectForKey:@(peer)];
+    if (self.secondary.process.pid != peer && self.pendingSecondary.process.pid != peer &&
+        self.carplay.process.pid != peer && self.pendingCarPlay.process.pid != peer)
+        [self.bundleByPID removeObjectForKey:@(peer)];
     if (self.owner != peer)
         return;
     RBRecord app = self.foregroundApp;
@@ -793,15 +1054,17 @@ static void showLayerForPID(RuntimeSceneHost *host, pid_t pid) {
         sceneLog("RuntimeSceneHost RuntimeBoard release pid=%d result=%d\n", peer, result);
     }
     pid_t fallback = 0;
-    for (NSNumber *key in self.layersByPID) {
+    if (selectFallback) for (NSNumber *key in self.layersByPID) {
         if (key.intValue != peer) { fallback = key.intValue; break; }
     }
     self.owner = fallback;
     self.bundleIdentifier = fallback ? self.bundleByPID[@(fallback)] : nil;
     self.foregroundApp = (RBRecord){0};
     self.foregroundScene = nil;
+    updatePanelIdleTimer(self);
     self.lastCommit = 0;
     if (fallback) {
+        setApplicationScenesForeground(self, fallback, YES);
         showLayerForPID(self, fallback);
         RBRecord next = {.role = RB_APP, .pid = fallback};
         if (!rb_call(RB_QUERY, &next, MACH_PORT_NULL))
@@ -809,8 +1072,13 @@ static void showLayerForPID(RuntimeSceneHost *host, pid_t pid) {
         self.foregroundApp = next;
         return;
     }
+    if (self.secondary || self.pendingSecondary) {
+        showLayerForPID(self, 0);
+        return;
+    }
     [self.context invalidate];
     self.context = nil;
+    self.primaryRoot = nil;
     self.root = nil;
     self.hostLayer = nil;
 }
@@ -819,33 +1087,12 @@ static void showLayerForPID(RuntimeSceneHost *host, pid_t pid) {
 
 static void attachForegroundLayer(RuntimeSceneHost *host, pid_t pid, uint32_t generation, int attempt);
 
-static void waitForDesktopReadyThenAttach(RuntimeSceneHost *host, pid_t pid, uint32_t generation, int attempt) {
-    if (host.owner != pid || host.foregroundApp.generation != generation)
-        return;
-    BOOL ready = [[NSFileManager defaultManager] fileExistsAtPath:@"/private/var/tmp/runtime-carplay-desktop.ready"];
-    if (ready || attempt >= 120) {
-        sceneLog("RuntimeSceneHost desktop ready file=%d attempt=%d\n", ready ? 1 : 0, attempt);
-        attachForegroundLayer(host, pid, generation, 0);
-        return;
-    }
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-        waitForDesktopReadyThenAttach(host, pid, generation, attempt + 1);
-    });
-}
-
 static void attachForegroundLayer(RuntimeSceneHost *host, pid_t pid, uint32_t generation, int attempt) {
-    if (host.owner != pid || host.foregroundApp.generation != generation)
+    if ([host.terminatingPIDs containsObject:@(pid)] || host.owner != pid || host.foregroundApp.generation != generation)
         return;
     id activeScene = host.scenesByPID[@(pid)];
-    for (id layer in [[activeScene layerManager] layers]) {
-        sceneLog("RuntimeSceneHost scene layer pid=%d class=%s context=%u keyboard=%d proxy=%d\n",
-                 pid, class_getName(object_getClass(layer)), [layer contextID],
-                 [layer isKeyboardLayer], [layer isKeyboardProxyLayer]);
-    }
-    for (id layer in [[activeScene layerManager] layers]) {
-        uint32_t context = [layer contextID];
-        if (!context || [layer isKeyboardLayer] || [layer isKeyboardProxyLayer])
-            continue;
+    uint32_t context = runtimeSceneContentContext(activeScene, [host.layersByPID[@(pid)] contextId]);
+    if (context) {
         Class<SceneScreen> screenClass = (Class<SceneScreen>)NSClassFromString(@"UIScreen");
         id<SceneScreen> screen = [screenClass mainScreen];
         CGFloat scale = gDisplayConfiguration ?
@@ -857,7 +1104,6 @@ static void attachForegroundLayer(RuntimeSceneHost *host, pid_t pid, uint32_t ge
                                                     contents:[NSData data] attributes:nil];
             return;
         }
-        break;
     }
     if (attempt < 30)
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
@@ -930,12 +1176,14 @@ static void createAuxiliaryCarPlayScene(RuntimeSceneHost *host, pid_t pid, uint3
             [settings setSystemMinimumMargin:[gDisplayContext systemMinimumMargin]];
         }];
     }];
+    [scene addObserver:host];
+    [[scene layerManager] addObserver:host];
     if (cluster) host.clusterScenesByPID[@(pid)] = scene;
     else host.dashboardScenesByPID[@(pid)] = scene;
     sceneLog("RuntimeSceneHost %s scene stored bundle=%s pid=%d role=%s\n",
              cluster ? "cluster" : "dashboard", bundle.UTF8String, pid, roleName.UTF8String);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 800 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-        if (host.owner != pid || host.foregroundApp.generation != generation)
+        if ([host.terminatingPIDs containsObject:@(pid)] || host.owner != pid || host.foregroundApp.generation != generation)
             return;
         id current = cluster ? host.clusterScenesByPID[@(pid)] : host.dashboardScenesByPID[@(pid)];
         if (current != scene)
@@ -948,7 +1196,7 @@ static void createAuxiliaryCarPlayScene(RuntimeSceneHost *host, pid_t pid, uint3
 
 static void attachAuxSceneLayer(RuntimeSceneHost *host, pid_t pid, uint32_t generation,
                                 id activeScene, BOOL cluster, int attempt) {
-    if (host.owner != pid || host.foregroundApp.generation != generation)
+    if ([host.terminatingPIDs containsObject:@(pid)] || host.owner != pid || host.foregroundApp.generation != generation)
         return;
     for (id layer in [[activeScene layerManager] layers]) {
         sceneLog("RuntimeSceneHost aux scene layer kind=%s pid=%d class=%s context=%u keyboard=%d proxy=%d\n",
@@ -976,18 +1224,20 @@ static void attachAuxSceneLayer(RuntimeSceneHost *host, pid_t pid, uint32_t gene
         });
 }
 
-static void resolveLaunchedApp(RuntimeSceneHost *host, NSString *bundle, int attempt) {
+static void resolveLaunchedApp(RuntimeSceneHost *host, NSString *bundle, int attempt, void (^completion)(int)) {
     if (attempt >= 100) {
         sceneLog("RuntimeSceneHost launched app resolution timeout bundle=%s\n", bundle.UTF8String);
+        completion(ETIMEDOUT);
         return;
     }
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
         RBRecord alt = {.role = RB_APP};
-        int error = rb_call(RB_QUERY_ALT, &alt, MACH_PORT_NULL);
+        snprintf(alt.bundle, sizeof alt.bundle, "%s", bundle.UTF8String);
+        int error = rb_call(RB_QUERY, &alt, MACH_PORT_NULL);
         if (attempt == 0 || attempt == 10 || attempt == 50 || attempt == 99)
-            sceneLog("RuntimeSceneHost alt query attempt=%d error=%d pid=%d\n", attempt, error, alt.pid);
+            sceneLog("RuntimeSceneHost app query attempt=%d error=%d pid=%d\n", attempt, error, alt.pid);
         if (error || !alt.pid) {
-            resolveLaunchedApp(host, bundle, attempt + 1);
+            resolveLaunchedApp(host, bundle, attempt + 1, completion);
             return;
         }
         Class<SceneProcessManager> cls = (Class)NSClassFromString(@"FBProcessManager");
@@ -995,39 +1245,93 @@ static void resolveLaunchedApp(RuntimeSceneHost *host, NSString *bundle, int att
         sceneLog("RuntimeSceneHost launched app resolved bundle=%s pid=%d generation=%u native-process=%d attempt=%d\n",
                  bundle.UTF8String, alt.pid, alt.generation, process != nil, attempt);
         if (!process) {
-            resolveLaunchedApp(host, bundle, attempt + 1);
+            resolveLaunchedApp(host, bundle, attempt + 1, completion);
             return;
         }
-        host.bundleByPID[@(alt.pid)] = bundle;
-        recordRecentApplication(bundle);
-        workspaceForBundle(host, bundle);
+        pid_t oldOwner = host.owner;
+        if (oldOwner != alt.pid) setApplicationScenesForeground(host, oldOwner, NO);
         int acquire = rb_call(RB_ACQUIRE, &alt, MACH_PORT_NULL);
         sceneLog("RuntimeSceneHost alternate foreground pid=%d bundle=%s acquire=%d\n",
                  alt.pid, bundle.UTF8String, acquire);
+        if (acquire) {
+            setApplicationScenesForeground(host, oldOwner, YES);
+            resolveLaunchedApp(host, bundle, attempt + 1, completion);
+            return;
+        }
+        RBRecord previous = host.foregroundApp;
+        pid_t previousOwner = host.owner;
+        NSString *previousBundle = host.bundleIdentifier;
+        host.bundleByPID[@(alt.pid)] = bundle;
+        workspaceForBundle(host, bundle);
         host.foregroundApp = alt;
         host.owner = alt.pid;
+        if (previousOwner != alt.pid) host.lastCommit = 0;
         host.bundleIdentifier = bundle;
-        activateForegroundScene(host, alt.pid, bundle);
+        finishPresentation(host, ECANCELED);
+        void (^activated)(int) = ^(int result) {
+            if (result && host.owner == alt.pid && host.foregroundApp.generation == alt.generation) {
+                RBRecord release = alt;
+                rb_call(RB_RELEASE, &release, MACH_PORT_NULL);
+                RBRecord restore = previous;
+                if (restore.pid) rb_call(RB_ACQUIRE, &restore, MACH_PORT_NULL);
+                host.owner = previousOwner;
+                host.bundleIdentifier = previousBundle;
+                host.foregroundApp = previous;
+                setApplicationScenesForeground(host, previousOwner, YES);
+                if (previousOwner) showLayerForPID(host, previousOwner);
+            }
+            if (!result) recordRecentApplication(bundle);
+            completion(result);
+        };
+        // A new process can be foreground before UIKit publishes a content context.
+        // Complete the phone launch only after the matching scene has rendered.
+        BOOL waitForLayer = !externalDisplay();
+        if (waitForLayer) {
+            host.presentationPID = alt.pid;
+            host.presentationGeneration = alt.generation;
+            host.pendingPresentation = activated;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                if (host.pendingPresentation == activated) finishPresentation(host, ETIMEDOUT);
+            });
+        }
+        if (host.layersByPID[@(alt.pid)]) {
+            setApplicationScenesForeground(host, alt.pid, YES);
+            attachForegroundLayer(host, alt.pid, alt.generation, 0);
+            if (!waitForLayer) activated(0);
+        } else activateForegroundSceneWithCompletion(host, alt.pid, bundle, ^(int result) {
+            if (!waitForLayer) activated(result);
+            else if (result && host.pendingPresentation == activated) finishPresentation(host, result);
+        });
     });
 }
 
 static void activateForegroundScene(RuntimeSceneHost *host, pid_t pid, NSString *identifier) {
+    activateForegroundSceneWithCompletion(host, pid, identifier, nil);
+}
+
+static void activateForegroundSceneWithCompletion(RuntimeSceneHost *host, pid_t pid, NSString *identifier,
+                                                  void (^completion)(int)) {
     uint32_t generation = host.foregroundApp.generation;
     dispatch_block_t activate = ^{
         Class<SceneProcessManager> cls = (Class)NSClassFromString(@"FBProcessManager");
         id<SceneClientProcess> process = [[cls sharedInstance] processForPID:pid];
-        if (!process || host.owner != pid || host.foregroundApp.generation != generation || host.scenesByPID[@(pid)]) {
+        if (!process || [host.terminatingPIDs containsObject:@(pid)] || host.owner != pid || host.foregroundApp.generation != generation || host.scenesByPID[@(pid)]) {
             sceneLog("RuntimeSceneHost activation skipped pid=%d native-process=%d existing-scene=%d\n",
                      pid, process != nil, host.scenesByPID[@(pid)] != nil);
-            if (host.owner == pid && host.scenesByPID[@(pid)])
-                showLayerForPID(host, pid);
+            BOOL existing = process && host.owner == pid &&
+                host.foregroundApp.generation == generation && host.scenesByPID[@(pid)];
+            if (existing) {
+                setApplicationScenesForeground(host, pid, YES);
+                attachForegroundLayer(host, pid, generation, 0);
+            }
+            if (completion) completion(existing ? 0 : ESRCH);
             return;
         }
         NSString *bundle = host.bundleByPID[@(pid)] ?: identifier;
         id<SceneNamedWorkspace> workspace = workspaceForBundle(host, bundle);
-        if (!workspace) return;
+        if (!workspace) { if (completion) completion(ENOENT); return; }
         id client = [NSClassFromString(@"FBSSceneClientIdentity") identityForInjectedEndpointToProcessIdentity:process.identity];
-        NSString *sceneIdentifier = [bundle stringByAppendingString:@".main"];
+        NSString *sceneIdentifier = mainSceneIdentifier(bundle, generation);
         id identity = [NSClassFromString(@"FBSSceneIdentity") identityForIdentifier:sceneIdentifier workspaceIdentifier:bundle];
         id definition = [NSClassFromString(@"FBSSceneDefinition") definition];
         [definition setIdentity:identity];
@@ -1036,14 +1340,13 @@ static void activateForegroundScene(RuntimeSceneHost *host, pid_t pid, NSString 
         sceneLog("RuntimeSceneHost creating scene %s\n", [definition description].UTF8String);
         id scene = [workspace createSceneWithDefinition:definition];
         sceneLog("RuntimeSceneHost created scene %s internal=%s\n", [scene description].UTF8String, [identity internalWorkspaceIdentifier].UTF8String);
-        if (!scene)
-            return;
+        if (!scene) { if (completion) completion(EIO); return; }
         id<SceneDisplay> display = nativeDisplay();
         id<SceneDisplayConfiguration> config = gDisplayConfiguration ?: [[NSClassFromString(@"FBSDisplayConfiguration") alloc] initWithCADisplay:display];
         CGFloat scale = [config pointScale];
         sceneLog("RuntimeSceneHost scene display configuration pointScale=%.2f bounds=%.0fx%.0f\n",
                  scale, display.bounds.size.width, display.bounds.size.height);
-        if (scale <= 0) return;
+        if (scale <= 0) { if (completion) completion(EINVAL); return; }
         CGRect frame = CGRectApplyAffineTransform(display.bounds, CGAffineTransformMakeScale(1/scale, 1/scale));
         [scene configureParameters:^(id parameters) {
             [parameters setDisplay:config];
@@ -1064,142 +1367,591 @@ static void activateForegroundScene(RuntimeSceneHost *host, pid_t pid, NSString 
         }];
         host.foregroundScene = scene;
         host.scenesByPID[@(pid)] = scene;
+        host.applicationScenesByPID[@(pid)] = scene;
+        [scene addObserver:host];
+        [[scene layerManager] addObserver:host];
+        host.generationsByPID[@(pid)] = @(generation);
         sceneLog("RuntimeSceneHost app bundle=%s pid=%d scene stored\n", bundle.UTF8String, pid);
 
         [scene activateWithTransitionContext:nil];
-        if (host.usesDefaultShell) {
-            // Only the local display fixture owns auxiliary scenes. External
-            // workspaces supply their own scene definitions and endpoints.
-            if (access("/usr/local/lib/libRuntimeCarPlayDesktop.dylib", F_OK) != 0) {
-                attachForegroundLayer(host, pid, generation, 0);
-            } else if ([bundle isEqualToString:host.sceneWorkspace.workspaceIdentifier]) {
-                waitForDesktopReadyThenAttach(host, pid, generation, 0);
-            } else if (templateSceneSpecificationClass()) {
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)),
-                               dispatch_get_main_queue(), ^{
-                    if (host.owner != pid || host.foregroundApp.generation != generation ||
-                        host.scenesByPID[@(pid)] != scene)
-                        return;
-                    NSString *carSceneIdentifier = [bundle stringByAppendingString:@".carplay"];
-                    id carIdentity = [NSClassFromString(@"FBSSceneIdentity") identityForIdentifier:carSceneIdentifier
-                                                                              workspaceIdentifier:bundle];
-                    id carDefinition = [NSClassFromString(@"FBSSceneDefinition") definition];
-                    [carDefinition setIdentity:carIdentity];
-                    [carDefinition setClientIdentity:client];
-                    [carDefinition setSpecification:[templateSceneSpecificationClass() specification]];
-                    sceneLog("RuntimeSceneHost creating CarPlay scene %s\n", [carDefinition description].UTF8String);
-                    id carScene = [workspace createSceneWithDefinition:carDefinition];
-                    if (!carScene) {
-                        sceneLog("RuntimeSceneHost CarPlay scene creation failed; attaching application scene\n");
-                        attachForegroundLayer(host, pid, generation, 0);
-                        return;
-                    }
-                    [carScene configureParameters:^(id parameters) {
-                        [parameters setDisplay:config];
-                        [parameters updateSettingsWithBlock:^(id settings) {
-                            [settings setFrame:frame];
-                            [settings setInterfaceOrientation:1];
-                            [settings setForeground:YES];
-                            [settings setOccluded:NO];
-                            [settings setPeripheryInsets:[gDisplayContext peripheryInsets]];
-                            [settings setSafeAreaInsetsPortrait:[gDisplayContext safeAreaInsetsPortrait]];
-                            [settings setSafeAreaInsetsLandscapeLeft:[gDisplayContext safeAreaInsetsLandscapeLeft]];
-                            [settings setSafeAreaInsetsLandscapeRight:[gDisplayContext safeAreaInsetsLandscapeRight]];
-                            [settings setSafeAreaInsetsPortraitUpsideDown:[gDisplayContext safeAreaInsetsPortraitUpsideDown]];
-                            [settings setHomeAffordanceOverlayAllowance:[gDisplayContext homeAffordanceOverlayAllowance]];
-                            [settings setSystemMinimumMargin:[gDisplayContext systemMinimumMargin]];
-                        }];
+        if (completion) completion(0);
+        // External workspaces supply their own scene definitions and endpoints.
+        if (!externalDisplay() ||
+            access("/usr/local/lib/libRuntimeCarPlayDesktop.dylib", F_OK) != 0) {
+            attachForegroundLayer(host, pid, generation, 0);
+        } else if ([bundle isEqualToString:@"com.apple.CarPlayApp"]) {
+            attachForegroundLayer(host, pid, generation, 0);
+        } else if (templateSceneSpecificationClass()) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                if (!externalDisplay() || [host.terminatingPIDs containsObject:@(pid)] || host.owner != pid || host.foregroundApp.generation != generation ||
+                    host.scenesByPID[@(pid)] != scene)
+                    return;
+                NSString *carSceneIdentifier = [bundle stringByAppendingString:@".carplay"];
+                id carIdentity = [NSClassFromString(@"FBSSceneIdentity") identityForIdentifier:carSceneIdentifier
+                                                                          workspaceIdentifier:bundle];
+                id carDefinition = [NSClassFromString(@"FBSSceneDefinition") definition];
+                [carDefinition setIdentity:carIdentity];
+                [carDefinition setClientIdentity:client];
+                [carDefinition setSpecification:[templateSceneSpecificationClass() specification]];
+                sceneLog("RuntimeSceneHost creating CarPlay scene %s\n", [carDefinition description].UTF8String);
+                id carScene = [workspace createSceneWithDefinition:carDefinition];
+                if (!carScene) {
+                    sceneLog("RuntimeSceneHost CarPlay scene creation failed; attaching application scene\n");
+                    attachForegroundLayer(host, pid, generation, 0);
+                    return;
+                }
+                [carScene configureParameters:^(id parameters) {
+                    [parameters setDisplay:config];
+                    [parameters updateSettingsWithBlock:^(id settings) {
+                        [settings setFrame:frame];
+                        [settings setInterfaceOrientation:1];
+                        [settings setForeground:YES];
+                        [settings setOccluded:NO];
+                        [settings setPeripheryInsets:[gDisplayContext peripheryInsets]];
+                        [settings setSafeAreaInsetsPortrait:[gDisplayContext safeAreaInsetsPortrait]];
+                        [settings setSafeAreaInsetsLandscapeLeft:[gDisplayContext safeAreaInsetsLandscapeLeft]];
+                        [settings setSafeAreaInsetsLandscapeRight:[gDisplayContext safeAreaInsetsLandscapeRight]];
+                        [settings setSafeAreaInsetsPortraitUpsideDown:[gDisplayContext safeAreaInsetsPortraitUpsideDown]];
+                        [settings setHomeAffordanceOverlayAllowance:[gDisplayContext homeAffordanceOverlayAllowance]];
+                        [settings setSystemMinimumMargin:[gDisplayContext systemMinimumMargin]];
                     }];
-                    host.foregroundScene = carScene;
-                    host.scenesByPID[@(pid)] = carScene;
-                    sceneLog("RuntimeSceneHost CarPlay scene stored bundle=%s pid=%d\n", bundle.UTF8String, pid);
-                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 800 * NSEC_PER_MSEC),
-                                   dispatch_get_main_queue(), ^{
-                        if (host.owner != pid || host.foregroundApp.generation != generation ||
-                            host.scenesByPID[@(pid)] != carScene)
-                            return;
-                        sceneLog("RuntimeSceneHost activating CarPlay scene pid=%d\n", pid);
-                        [carScene activateWithTransitionContext:nil];
-                        attachForegroundLayer(host, pid, generation, 0);
-                        createAuxiliaryCarPlayScene(host, pid, generation, bundle, workspace, client, config, frame,
-                            @"CPUITemplateDashboardSceneSpecification",
-                            @"CPTemplateApplicationDashboardSceneSessionRoleApplication", NO);
-                        createAuxiliaryCarPlayScene(host, pid, generation, bundle, workspace, client, config, frame,
-                            @"CPUITemplateInstrumentClusterSceneSpecification",
-                            @"CPTemplateApplicationInstrumentClusterSceneSessionRoleApplication", YES);
-                    });
+                }];
+                host.foregroundScene = carScene;
+                host.scenesByPID[@(pid)] = carScene;
+                [carScene addObserver:host];
+                [[carScene layerManager] addObserver:host];
+                sceneLog("RuntimeSceneHost CarPlay scene stored bundle=%s pid=%d\n", bundle.UTF8String, pid);
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 800 * NSEC_PER_MSEC),
+                               dispatch_get_main_queue(), ^{
+                    if (!externalDisplay() || [host.terminatingPIDs containsObject:@(pid)] || host.owner != pid || host.foregroundApp.generation != generation ||
+                        host.scenesByPID[@(pid)] != carScene)
+                        return;
+                    sceneLog("RuntimeSceneHost activating CarPlay scene pid=%d\n", pid);
+                    [carScene activateWithTransitionContext:nil];
+                    attachForegroundLayer(host, pid, generation, 0);
+                    createAuxiliaryCarPlayScene(host, pid, generation, bundle, workspace, client, config, frame,
+                        @"CPUITemplateDashboardSceneSpecification",
+                        @"CPTemplateApplicationDashboardSceneSessionRoleApplication", NO);
+                    createAuxiliaryCarPlayScene(host, pid, generation, bundle, workspace, client, config, frame,
+                        @"CPUITemplateInstrumentClusterSceneSpecification",
+                        @"CPTemplateApplicationInstrumentClusterSceneSessionRoleApplication", YES);
                 });
-            } else {
-                attachForegroundLayer(host, pid, generation, 0);
-            }
+            });
+        } else {
+            attachForegroundLayer(host, pid, generation, 0);
         }
+
         sceneLog("RuntimeSceneHost native activation requested pid=%d generation=%u scene=%s\n",
                  pid, generation, sceneIdentifier.UTF8String);
     };
-    if (host.usesDefaultShell)
-        dispatch_async(dispatch_get_main_queue(), activate);
-    else
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), activate);
+    dispatch_async(dispatch_get_main_queue(), activate);
+}
+
+static int launchRegisteredApplication(NSString *bundle) {
+    RBRecord record = {.role = RB_APP};
+    snprintf(record.bundle, sizeof record.bundle, "%s", bundle.UTF8String);
+    int error = rb_call(RB_CAN_LAUNCH, &record, MACH_PORT_NULL);
+    if (error) return error;
+    size_t size = sizeof(mach_msg_header_t) + strlen(record.bundle) + 1;
+    mach_msg_header_t *header = calloc(1, size);
+    if (!header) return ENOMEM;
+    header->msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, 0);
+    header->msgh_remote_port = bootstrap_port;
+    header->msgh_size = (mach_msg_size_t)size;
+    header->msgh_id = RB_LAUNCH_APP;
+    memcpy(header + 1, record.bundle, strlen(record.bundle) + 1);
+    kern_return_t result = mach_msg(header, MACH_SEND_MSG | MACH_SEND_TIMEOUT, header->msgh_size,
+                                    0, MACH_PORT_NULL, 1000, MACH_PORT_NULL);
+    free(header);
+    return result == KERN_SUCCESS ? 0 : EIO;
+}
+
+static void releaseProcessScenes(RuntimeSceneHost *host, pid_t pid, uint32_t generation) {
+    BOOL mainMatches = host.generationsByPID[@(pid)].unsignedIntValue == generation ||
+        (host.foregroundApp.pid == pid && host.foregroundApp.generation == generation);
+    BOOL secondaryMatches = host.secondary.process.pid == pid && host.secondary.process.generation == generation;
+    BOOL pendingMatches = host.pendingSecondary.process.pid == pid && host.pendingSecondary.process.generation == generation;
+    if (host.carplay.process.pid == pid && host.carplay.process.generation == generation) {
+        RuntimeDisplayScene *active = host.carplay;
+        host.carplay = nil;
+        destroyDisplayScene(host, active, ESRCH);
+    }
+    if (host.pendingCarPlay.process.pid == pid && host.pendingCarPlay.process.generation == generation) {
+        RuntimeDisplayScene *pending = host.pendingCarPlay;
+        host.pendingCarPlay = nil;
+        destroyDisplayScene(host, pending, ESRCH);
+    }
+    sceneLog("RuntimeSceneHost process exited pid=%d generation=%u primary=%d secondary=%d pending=%d\n",
+             pid, generation, mainMatches, secondaryMatches, pendingMatches);
+    {
+        if (secondaryMatches) {
+            RuntimeDisplayScene *active = host.secondary;
+            host.secondary = nil;
+            destroyDisplayScene(host, active, ESRCH);
+        }
+        if (pendingMatches) {
+            RuntimeDisplayScene *pending = host.pendingSecondary;
+            host.pendingSecondary = nil;
+            destroyDisplayScene(host, pending, ESRCH);
+        }
+        if (mainMatches) [host releaseWindowForPID:pid];
+        layoutDisplayScenes(host);
+    }
+}
+
+static void failSecondaryScene(RuntimeSceneHost *host, RuntimeDisplayScene *slot, int error) {
+    if (!pendingDisplayScene(host, slot)) return;
+    if (host.pendingCarPlay == slot) host.pendingCarPlay = nil;
+    else host.pendingSecondary = nil;
+    destroyDisplayScene(host, slot, error);
+}
+
+static void attachSecondaryScene(RuntimeSceneHost *host, RuntimeDisplayScene *slot, int attempt) {
+    if (!pendingDisplayScene(host, slot)) return;
+    RBRecord current = slot.process;
+    int error = rb_call(RB_QUERY, &current, MACH_PORT_NULL);
+    if (error || current.generation != slot.process.generation) {
+        failSecondaryScene(host, slot, error ?: ESRCH);
+        return;
+    }
+    uint32_t contextID = runtimeSceneContentContext(slot.scene, 0);
+    if (!contextID) {
+        if (slot == host.pendingCarPlay) {
+            // A receiver may join after device services start. The layer observer delivers its first frame.
+            if (slot.completion) {
+                void (^complete)(int) = slot.completion;
+                slot.completion = nil;
+                sceneLog("RuntimeSceneHost external workspace active pid=%d awaiting content\n", current.pid);
+                complete(0);
+            }
+            return;
+        }
+        if (attempt >= 60) { failSecondaryScene(host, slot, ETIMEDOUT); return; }
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            attachSecondaryScene(host, slot, attempt + 1);
+        });
+        return;
+    }
+    BOOL carplay = [slot.displayIdentifier isEqualToString:@"runtime.carplay"];
+    if (!carplay && !host.context) {
+        error = [host connectDisplay];
+        if (error) { failSecondaryScene(host, slot, error); return; }
+    }
+    CGFloat scale = [(id<SceneDisplayConfiguration>)slot.displayConfiguration pointScale];
+    Class hostClass = NSClassFromString(@"CALayerHost");
+    CALayer *layer = [hostClass layer];
+    if (!layer) { failSecondaryScene(host, slot, ENOTSUP); return; }
+    layer.bounds = CGRectMake(0, 0, slot.pixelSize.width / scale, slot.pixelSize.height / scale);
+    layer.contextId = contextID;
+    layer.hitTestsAsOpaque = NO;
+    slot.layer = layer;
+    RuntimeDisplayScene *previous;
+    if (carplay) {
+        previous = host.carplay;
+        host.carplay = slot;
+        host.pendingCarPlay = nil;
+    } else {
+        previous = host.secondary;
+        host.secondary = slot;
+        host.pendingSecondary = nil;
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        [host.root addSublayer:layer];
+        host.context.layer = host.root;
+        layoutDisplayScenes(host);
+        [CATransaction commit];
+        [CATransaction flush];
+    }
+    destroyDisplayScene(host, previous, 0);
+    sceneLog("RuntimeSceneHost secondary attached display=%s workspace=%s scene=%s pid=%d generation=%u size=%.0fx%.0f context=%u\n",
+             slot.displayIdentifier.UTF8String, slot.workspaceIdentifier.UTF8String,
+             slot.sceneIdentifier.UTF8String, slot.process.pid, slot.process.generation,
+             slot.pixelSize.width, slot.pixelSize.height, contextID);
+    if (slot.completion) {
+        void (^complete)(int) = slot.completion;
+        slot.completion = nil;
+        complete(0);
+    }
+}
+
+static void resolveSecondaryScene(RuntimeSceneHost *host, RuntimeDisplayScene *slot, int attempt) {
+    if (!pendingDisplayScene(host, slot)) return;
+    RBRecord record = {.role = RB_APP};
+    snprintf(record.bundle, sizeof record.bundle, "%s", slot.bundle.UTF8String);
+    int error = rb_call(RB_QUERY, &record, MACH_PORT_NULL);
+    Class<SceneProcessManager> manager = (Class)NSClassFromString(@"FBProcessManager");
+    id<SceneClientProcess> process = error ? nil : [[manager sharedInstance] processForPID:record.pid];
+    if (!process) {
+        if (attempt >= 100) { failSecondaryScene(host, slot, error ?: ETIMEDOUT); return; }
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            resolveSecondaryScene(host, slot, attempt + 1);
+        });
+        return;
+    }
+    slot.process = record;
+    error = rb_call(RB_VISIBLE, &record, MACH_PORT_NULL);
+    if (error) { failSecondaryScene(host, slot, error); return; }
+    slot.visible = YES;
+    host.bundleByPID[@(record.pid)] = slot.bundle;
+    id configuration = gDisplayConfiguration ?: [[NSClassFromString(@"FBSDisplayConfiguration") alloc] initWithCADisplay:nativeDisplay()];
+    CGFloat scale = [(id<SceneDisplayConfiguration>)configuration pointScale];
+    if (scale <= 0) { failSecondaryScene(host, slot, EINVAL); return; }
+    CGSize logicalSize = CGSizeMake(slot.pixelSize.width / scale, slot.pixelSize.height / scale);
+    id mode = [[configuration currentMode] _copyWithOverrideSize:logicalSize scale:scale];
+    id namedDisplay = [configuration copyWithUniqueIdentifier:slot.displayIdentifier];
+    slot.displayConfiguration = [namedDisplay copyWithOverrideMode:mode];
+    if (!slot.displayConfiguration) { failSecondaryScene(host, slot, ENODEV); return; }
+    Class<SceneNamedWorkspace> workspaceClass = (Class)NSClassFromString(@"FBSceneWorkspace");
+    slot.workspace = runtimeGetWorkspace(host.workspaces, (Class)workspaceClass, slot.workspaceIdentifier, host);
+    if (!slot.workspace) { failSecondaryScene(host, slot, ENOENT); return; }
+    id client = [NSClassFromString(@"FBSSceneClientIdentity") identityForInjectedEndpointToProcessIdentity:process.identity];
+    id identity = [NSClassFromString(@"FBSSceneIdentity") identityForIdentifier:slot.sceneIdentifier
+                                                                 workspaceIdentifier:slot.workspaceIdentifier];
+    id definition = [NSClassFromString(@"FBSSceneDefinition") definition];
+    [definition setIdentity:identity];
+    [definition setClientIdentity:client];
+    [definition setSpecification:[NSClassFromString(@"UIApplicationSceneSpecification") specification]];
+    slot.scene = [slot.workspace createSceneWithDefinition:definition];
+    if (!slot.scene) { failSecondaryScene(host, slot, EIO); return; }
+    [slot.scene configureParameters:^(id parameters) {
+        [parameters setDisplay:slot.displayConfiguration];
+        [parameters updateSettingsWithBlock:^(id settings) {
+            [settings setFrame:(CGRect){CGPointZero, logicalSize}];
+            [settings setInterfaceOrientation:1];
+            [settings setForeground:YES];
+            [settings setOccluded:NO];
+        }];
+    }];
+    [slot.scene addObserver:host];
+    [[slot.scene layerManager] addObserver:host];
+    [slot.scene ui_setHitTestsAsOpaque:YES];
+    [slot.scene activateWithTransitionContext:nil];
+    attachSecondaryScene(host, slot, 0);
+}
+
+static void setSecondaryDisplay(RuntimeSceneHost *host, NSString *request, void (^completion)(int)) {
+    NSArray<NSString *> *fields = [request componentsSeparatedByString:@","];
+    NSString *bundle = fields.count == 3 ? fields[2] : request.length ? nil : @"";
+    if (!bundle) { completion(EINVAL); return; }
+    if (!bundle.length) {
+        RuntimeDisplayScene *pending = host.pendingSecondary;
+        RuntimeDisplayScene *active = host.secondary;
+        host.pendingSecondary = nil;
+        host.secondary = nil;
+        destroyDisplayScene(host, pending, ECANCELED);
+        destroyDisplayScene(host, active, 0);
+        layoutDisplayScenes(host);
+        completion(0);
+        return;
+    }
+    NSInteger width = fields[0].integerValue, height = fields[1].integerValue;
+    if (width <= 0 || height <= 0 || width > 8192 || height > 8192 ||
+        strlen(bundle.UTF8String) >= sizeof(((RBRecord *)0)->bundle)) {
+        completion(EINVAL);
+        return;
+    }
+    RuntimeDisplayScene *previous = host.pendingSecondary;
+    host.pendingSecondary = nil;
+    destroyDisplayScene(host, previous, ECANCELED);
+    RuntimeDisplayScene *active = host.secondary;
+    if ([active.bundle isEqualToString:bundle]) {
+        CGSize pixels = CGSizeMake(width, height);
+        if (!CGSizeEqualToSize(active.pixelSize, pixels)) {
+            CGFloat scale = [(id<SceneDisplayConfiguration>)active.displayConfiguration pointScale];
+            CGRect frame = CGRectMake(0, 0, width / scale, height / scale);
+            [active.scene updateSettingsWithBlock:^(id settings) { [settings setFrame:frame]; }];
+            active.pixelSize = pixels;
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            active.layer.bounds = frame;
+            layoutDisplayScenes(host);
+            [CATransaction commit];
+            [CATransaction flush];
+        }
+        completion(0);
+        return;
+    }
+    RuntimeDisplayScene *slot = [RuntimeDisplayScene new];
+    slot.bundle = bundle;
+    slot.displayIdentifier = @"runtime.secondary";
+    slot.workspaceIdentifier = [NSString stringWithFormat:@"%@.runtime.secondary.%u", bundle, ++host.secondaryGeneration];
+    slot.sceneIdentifier = [slot.workspaceIdentifier stringByAppendingString:@".scene"];
+    slot.pixelSize = CGSizeMake(width, height);
+    slot.completion = completion;
+    host.pendingSecondary = slot;
+    RBRecord record = {.role = RB_APP};
+    snprintf(record.bundle, sizeof record.bundle, "%s", bundle.UTF8String);
+    int error = rb_call(RB_QUERY, &record, MACH_PORT_NULL);
+    if (error) error = launchRegisteredApplication(bundle);
+    if (error) { failSecondaryScene(host, slot, error); return; }
+    resolveSecondaryScene(host, slot, 0);
+}
+
+static void startCarPlayDesktop(RuntimeSceneHost *host, void (^completion)(int)) {
+    if (host.carplay) { completion(0); return; }
+    if (host.pendingCarPlay) {
+        void (^previous)(int) = host.pendingCarPlay.completion;
+        if (!previous) { completion(0); return; }
+        host.pendingCarPlay.completion = ^(int error) {
+            if (previous) previous(error);
+            completion(error);
+        };
+        return;
+    }
+    RuntimeDisplayScene *slot = [RuntimeDisplayScene new];
+    slot.bundle = @"com.apple.CarPlayApp";
+    slot.displayIdentifier = @"runtime.carplay";
+    slot.workspaceIdentifier = [NSString stringWithFormat:@"%@.runtime.carplay.%u", slot.bundle, ++host.secondaryGeneration];
+    slot.sceneIdentifier = [slot.workspaceIdentifier stringByAppendingString:@".scene"];
+    slot.pixelSize = nativeDisplay().bounds.size;
+    slot.completion = completion;
+    host.pendingCarPlay = slot;
+    RBRecord record = {.role = RB_APP};
+    snprintf(record.bundle, sizeof record.bundle, "%s", slot.bundle.UTF8String);
+    int error = rb_call(RB_QUERY, &record, MACH_PORT_NULL);
+    if (error) error = launchRegisteredApplication(slot.bundle);
+    if (error) { failSecondaryScene(host, slot, error); return; }
+    resolveSecondaryScene(host, slot, 0);
+}
+
+static void disconnectCarPlayScenes(RuntimeSceneHost *host) {
+    RuntimeDisplayScene *pending = host.pendingCarPlay, *active = host.carplay;
+    host.pendingCarPlay = nil;
+    host.carplay = nil;
+    destroyDisplayScene(host, pending, ECANCELED);
+    destroyDisplayScene(host, active, 0);
+    for (NSNumber *key in [host.scenesByPID.allKeys copy]) {
+        id application = host.applicationScenesByPID[key];
+        id current = host.scenesByPID[key];
+        if (application && current != application) {
+            [current removeObserver:host];
+            [[current layerManager] removeObserver:host];
+            runtimeSetSceneForeground(current, NO);
+            runtimeDisconnectScene(current);
+            [current invalidate];
+            host.scenesByPID[key] = application;
+        }
+    }
+    NSArray *sceneMaps = @[host.dashboardScenesByPID, host.clusterScenesByPID];
+    NSArray *layerMaps = @[host.dashboardLayersByPID, host.clusterLayersByPID];
+    for (NSMutableDictionary *map in sceneMaps) {
+        for (id scene in map.allValues) {
+            [scene removeObserver:host];
+            [[scene layerManager] removeObserver:host];
+            runtimeSetSceneForeground(scene, NO);
+            runtimeDisconnectScene(scene);
+            [scene invalidate];
+        }
+        [map removeAllObjects];
+    }
+    for (NSMutableDictionary *map in layerMaps) {
+        for (CALayer *layer in map.allValues) [layer removeFromSuperlayer];
+        [map removeAllObjects];
+    }
+    if (host.owner) {
+        setApplicationScenesForeground(host, host.owner, YES);
+        attachForegroundLayer(host, host.owner, host.foregroundApp.generation, 0);
+    }
+}
+
+static void requestGracefulTermination(pid_t pid, uint32_t generation) {
+    RBRecord current = {.role = RB_APP, .pid = pid};
+    if (rb_call(RB_QUERY, &current, MACH_PORT_NULL) || current.generation != generation ||
+            current.state != RB_TERMINATING) return;
+    Class<SceneProcessManager> manager = (Class)NSClassFromString(@"FBProcessManager");
+    id<SceneClientProcess> process = [[manager sharedInstance] processForPID:pid];
+    Class<SceneTerminationRequest> cls = (Class)NSClassFromString(@"FBSProcessTerminationRequest");
+    if (!process || !cls) {
+        sceneLog("RuntimeSceneHost termination unavailable pid=%d generation=%u\n", pid, generation);
+        return;
+    }
+    id<SceneTerminationRequest> request = [cls requestForProcess:process withLabel:@"Application exit"];
+    request.options = 1; // FrontBoard graceful termination
+    sceneLog("RuntimeSceneHost graceful termination pid=%d generation=%u\n", pid, generation);
+    [process _terminateWithRequest:request completion:nil];
+}
+
+static void performApplicationOperation(RuntimeSceneHost *host, NSString *op, NSString *bundle,
+                                         void (^completion)(int)) {
+    if ([op isEqualToString:@"device-state"]) {
+        if (![bundle isEqualToString:@"0"] && ![bundle isEqualToString:@"1"]) { completion(EINVAL); return; }
+        BOOL connected = [bundle isEqualToString:@"1"];
+        RBRecord record = {.role = RB_HOST, .state = connected};
+        int error = rb_call(RB_DEVICE, &record, MACH_PORT_NULL);
+        if (!error) {
+            gExternalDisplayConnected = connected;
+            sceneLog("RuntimeSceneHost device connected=%d owner=%d\n", connected, host.owner);
+            if (connected) {
+                startCarPlayDesktop(host, ^(int result) {
+                    if (result && gExternalDisplayConnected) {
+                        RBRecord disconnected = {.role = RB_HOST, .state = 0};
+                        int rollback = rb_call(RB_DEVICE, &disconnected, MACH_PORT_NULL);
+                        sceneLog("RuntimeSceneHost desktop failed=%d disconnect=%d\n", result, rollback);
+                        gExternalDisplayConnected = NO;
+                        disconnectCarPlayScenes(host);
+                    }
+                    completion(result);
+                });
+                return;
+            }
+            disconnectCarPlayScenes(host);
+        }
+        completion(error);
+        return;
+    }
+    if ([op isEqualToString:@"shutdown"]) {
+        for (NSNumber *key in host.scenesByPID) {
+            [host.terminatingPIDs addObject:key];
+            setApplicationScenesForeground(host, key.intValue, NO);
+        }
+        runtimeSetSceneForeground(host.secondary.scene, NO);
+        runtimeSetSceneForeground(host.carplay.scene, NO);
+        RuntimeDisplayScene *pendingCarPlay = host.pendingCarPlay;
+        host.pendingCarPlay = nil;
+        destroyDisplayScene(host, pendingCarPlay, ECANCELED);
+        RuntimeDisplayScene *pending = host.pendingSecondary;
+        host.pendingSecondary = nil;
+        destroyDisplayScene(host, pending, ECANCELED);
+        RBRecord record = {.role = RB_HOST};
+        int error = rb_call(RB_SHUTDOWN, &record, MACH_PORT_NULL);
+        sceneLog("RuntimeSceneHost shutdown result=%d\n", error);
+        completion(error);
+        return;
+    }
+    if ([op isEqualToString:@"process-exited"]) {
+        NSArray<NSString *> *fields = [bundle componentsSeparatedByString:@","];
+        if (fields.count != 2) { completion(EINVAL); return; }
+        pid_t pid = (pid_t)fields[0].intValue;
+        uint32_t generation = (uint32_t)fields[1].longLongValue;
+        if (pid <= 0 || !generation) { completion(EINVAL); return; }
+        releaseProcessScenes(host, pid, generation);
+        completion(0);
+        return;
+    }
+    if ([op isEqualToString:@"close-primary"]) {
+        if (!host.secondary || externalDisplay()) { completion(ENOTSUP); return; }
+        if (!host.owner || ![host.bundleIdentifier isEqualToString:bundle]) { completion(ESTALE); return; }
+        if ([host.terminatingPIDs containsObject:@(host.owner)]) { completion(EBUSY); return; }
+        [host releaseWindowForPID:host.owner selectFallback:NO];
+        completion(0);
+        return;
+    }
+    if ([op isEqualToString:@"set-secondary"]) {
+        setSecondaryDisplay(host, bundle ?: @"", completion);
+        return;
+    }
+    const char *identifier = bundle.UTF8String;
+    if (!bundle.length || strlen(identifier) >= RB_LAUNCH_PAYLOAD_MAX) {
+        completion(EINVAL);
+        return;
+    }
+    RBRecord record = {.role = RB_APP};
+    snprintf(record.bundle, sizeof record.bundle, "%s", identifier);
+    if ([op isEqualToString:@"terminate-app"]) {
+        int error = rb_call(RB_QUERY, &record, MACH_PORT_NULL);
+        if (!error) {
+            [host.terminatingPIDs addObject:@(record.pid)];
+            setApplicationScenesForeground(host, record.pid, NO);
+            if (host.pendingSecondary.process.pid == record.pid) {
+                RuntimeDisplayScene *pending = host.pendingSecondary;
+                host.pendingSecondary = nil;
+                destroyDisplayScene(host, pending, ECANCELED);
+            }
+            RuntimeDisplayScene *secondary = host.secondary.process.pid == record.pid ? host.secondary : nil;
+            RuntimeDisplayScene *carplay = host.carplay.process.pid == record.pid ? host.carplay : nil;
+            runtimeSetSceneForeground(secondary.scene, NO);
+            runtimeSetSceneForeground(carplay.scene, NO);
+            error = rb_call(RB_TERMINATE, &record, MACH_PORT_NULL);
+            if (error) {
+                [host.terminatingPIDs removeObject:@(record.pid)];
+                if (host.owner == record.pid) setApplicationScenesForeground(host, record.pid, YES);
+                runtimeSetSceneForeground(secondary.scene, YES);
+                runtimeSetSceneForeground(carplay.scene, YES);
+            } else if (secondary) {
+                host.secondary = nil;
+                destroyDisplayScene(host, secondary, 0);
+                layoutDisplayScenes(host);
+            }
+            if (!error && carplay) {
+                host.carplay = nil;
+                destroyDisplayScene(host, carplay, 0);
+            }
+        }
+        completion(error);
+        return;
+    }
+    if (![op isEqualToString:@"launch-app"]) {
+        completion(EINVAL);
+        return;
+    }
+    int error = rb_call(RB_CAN_LAUNCH, &record, MACH_PORT_NULL);
+    if (error) {
+        completion(error);
+        return;
+    }
+    if (!rb_call(RB_QUERY, &record, MACH_PORT_NULL)) {
+        resolveLaunchedApp(host, bundle, 0, completion);
+        return;
+    }
+    if (!workspaceForBundle(host, bundle)) {
+        completion(ENOENT);
+        return;
+    }
+    size_t size = sizeof(mach_msg_header_t) + strlen(identifier) + 1;
+    mach_msg_header_t *header = calloc(1, size);
+    if (!header) {
+        completion(ENOMEM);
+        return;
+    }
+    header->msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, 0);
+    header->msgh_remote_port = bootstrap_port;
+    header->msgh_size = (mach_msg_size_t)size;
+    header->msgh_id = RB_LAUNCH_APP;
+    memcpy(header + 1, identifier, strlen(identifier) + 1);
+    kern_return_t kr = mach_msg(header, MACH_SEND_MSG | MACH_SEND_TIMEOUT, header->msgh_size,
+                                0, MACH_PORT_NULL, 1000, MACH_PORT_NULL);
+    free(header);
+    if (kr != KERN_SUCCESS) {
+        completion(EIO);
+        return;
+    }
+    resolveLaunchedApp(host, bundle, 0, completion);
 }
 
 static void handleMessage(RuntimeSceneHost *host, xpc_connection_t peer,
                           pid_t pid, xpc_object_t message) {
-    if (xpc_get_type(message) == XPC_TYPE_ERROR) {
-        if (message == XPC_ERROR_CONNECTION_INVALID)
-            [host releaseWindowForPID:pid];
-        return;
-    }
     if (xpc_get_type(message) != XPC_TYPE_DICTIONARY)
         return;
     xpc_object_t reply = xpc_dictionary_create_reply(message);
     const char *op = xpc_dictionary_get_string(message, "op");
-    if (op && !strcmp(op, "launch-app")) {
+    if (op && !strcmp(op, "input-target")) {
+        if (!peer || !reply) return;
+        pid_t target = (pid_t)xpc_dictionary_get_uint64(message, "pid");
+        uint32_t generation = (uint32_t)xpc_dictionary_get_uint64(message, "generation");
+        const char *identifier = xpc_dictionary_get_string(message, "scene-id");
+        NSString *scene = identifier ? @(identifier) : nil;
+        BOOL secondary = [scene isEqualToString:host.secondary.sceneIdentifier];
+        RBRecord process = secondary ? host.secondary.process : host.foregroundApp;
+        BOOL allowed = target > 0 && process.pid == target && process.generation == generation &&
+            ![host.terminatingPIDs containsObject:@(target)] &&
+            (secondary || (host.owner == target &&
+             [scene isEqualToString:mainSceneIdentifier(host.bundleByPID[@(target)], generation)]));
+        xpc_dictionary_set_bool(reply, "allowed", allowed);
+        xpc_dictionary_set_uint64(reply, "display", secondary ? 1 : 0);
+        xpc_connection_send_message(peer, reply);
+        return;
+    }
+    if (op && (!strcmp(op, "launch-app") || !strcmp(op, "terminate-app"))) {
         const char *bundle = xpc_dictionary_get_string(message, "bundle-id");
-        int error = EINVAL;
-        NSString *requestedBundle = bundle ? [NSString stringWithUTF8String:bundle] : nil;
-        for (NSNumber *key in host.bundleByPID) {
-            if (![host.bundleByPID[key] isEqualToString:requestedBundle]) continue;
-            pid_t existing = key.intValue;
-            RBRecord record = {.role = RB_APP, .pid = existing};
-            if (rb_call(RB_QUERY, &record, MACH_PORT_NULL)) continue;
-            host.owner = existing;
-            host.bundleIdentifier = requestedBundle;
-            host.foregroundApp = record;
-            recordRecentApplication(requestedBundle);
-            showLayerForPID(host, existing);
-            sceneLog("RuntimeSceneHost launch-app reused existing bundle=%s pid=%d\n",
-                     bundle, existing);
-            if (reply) {
-                xpc_dictionary_set_bool(reply, "accepted", true);
-                xpc_dictionary_set_int64(reply, "error", 0);
+        NSString *identifier = bundle ? [NSString stringWithUTF8String:bundle] : nil;
+        performApplicationOperation(host, @(op), identifier, ^(int error) {
+            if (peer && reply) {
+                xpc_dictionary_set_bool(reply, "accepted", error == 0);
+                xpc_dictionary_set_int64(reply, "error", error);
                 xpc_connection_send_message(peer, reply);
             }
-            return;
-        }
-        if (bundle && strlen(bundle) < RB_LAUNCH_PAYLOAD_MAX) {
-            workspaceForBundle(host, [NSString stringWithUTF8String:bundle]);
-            size_t size = sizeof(mach_msg_header_t) + strlen(bundle) + 1;
-            mach_msg_header_t *header = calloc(1, size);
-            if (header) {
-                header->msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, 0);
-                header->msgh_remote_port = bootstrap_port;
-                header->msgh_size = (mach_msg_size_t)size;
-                header->msgh_id = RB_LAUNCH_APP;
-                memcpy(header + 1, bundle, strlen(bundle) + 1);
-                kern_return_t kr = mach_msg(header, MACH_SEND_MSG | MACH_SEND_TIMEOUT, header->msgh_size,
-                                            0, MACH_PORT_NULL, 1000, MACH_PORT_NULL);
-                error = kr == KERN_SUCCESS ? 0 : EIO;
-                free(header);
-            }
-        }
-        sceneLog("RuntimeSceneHost launch-app bundle=%s error=%d\n", bundle ?: "(nil)", error);
-        if (!error && bundle)
-            resolveLaunchedApp(host, [NSString stringWithUTF8String:bundle], 0);
-        if (reply) {
-            xpc_dictionary_set_bool(reply, "accepted", error == 0);
-            xpc_dictionary_set_int64(reply, "error", error);
-            xpc_connection_send_message(peer, reply);
-        }
+        });
         return;
     }
     if (op && !strcmp(op, "activate-app")) {
@@ -1212,13 +1964,18 @@ static void handleMessage(RuntimeSceneHost *host, xpc_connection_t peer,
         if (target) {
             RBRecord record = {.role = RB_APP, .pid = target};
             error = rb_call(RB_QUERY, &record, MACH_PORT_NULL);
-            if (!error) error = rb_call(RB_ACQUIRE, &record, MACH_PORT_NULL);
+            if (!error) {
+                if (host.owner != target) setApplicationScenesForeground(host, host.owner, NO);
+                error = rb_call(RB_ACQUIRE, &record, MACH_PORT_NULL);
+                if (error) setApplicationScenesForeground(host, host.owner, YES);
+            }
             if (!error) {
                 host.owner = target;
                 host.bundleIdentifier = identifier;
                 host.foregroundApp = record;
                 recordRecentApplication(identifier);
-                showLayerForPID(host, target);
+                setApplicationScenesForeground(host, target, YES);
+                attachForegroundLayer(host, target, record.generation, 0);
                 error = 0;
             }
         }
@@ -1237,7 +1994,9 @@ static void handleMessage(RuntimeSceneHost *host, xpc_connection_t peer,
         NSString *identifier = bundle ? [NSString stringWithUTF8String:bundle] : nil;
         if (identifier.length) host.bundleByPID[@(pid)] = identifier;
         [host requestForegroundForBundle:identifier peer:pid reply:reply];
-        activateForegroundScene(host, pid, identifier);
+        RuntimeDisplayScene *secondary = displaySceneForBundle(host, identifier);
+        if (!secondary || ![secondary.bundle isEqualToString:identifier] || host.owner == pid)
+            activateForegroundScene(host, pid, identifier);
         xpc_connection_send_message(peer, reply);
         return;
     }
@@ -1275,23 +2034,6 @@ static BOOL loadFrontBoardFrameworks(void) {
         }
     }
     return YES;
-}
-
-static id startNativeWorkspace(void) {
-    if (!loadFrontBoardFrameworks())
-        return nil;
-    Class<SceneWorkspaceDomain> cls =
-        (Class<SceneWorkspaceDomain>)NSClassFromString(@"FBWorkspaceDomain");
-    if (![cls respondsToSelector:@selector(startWorkspaceDomainListener)]) {
-        sceneLog("RuntimeSceneHost FBWorkspaceDomain listener method unavailable\n");
-        return nil;
-    }
-
-    sceneLog("RuntimeSceneHost starting native FBWorkspaceDomain listener\n");
-    id domain = [cls startWorkspaceDomainListener];
-    sceneLog("RuntimeSceneHost native workspace domain result=%s\n",
-             domain ? object_getClassName(domain) : "(nil)");
-    return domain;
 }
 
 @interface NSObject (RuntimeDisplayConfiguration)
@@ -1338,10 +2080,8 @@ static BOOL configureDisplayScale(void) {
 static id initializeNativeWorkspace(RuntimeSceneHost *host) {
     if (!loadFrontBoardFrameworks())
         return nil;
-    if (host.usesDefaultShell) {
-        if (!configureDisplayScale()) return nil;
-        setenv("XPC_SERVICE_NAME", serviceName, 1);
-    }
+    if (!configureDisplayScale()) return nil;
+    setenv("XPC_SERVICE_NAME", serviceName, 1);
     // FrontBoard decodes the application's native UIKit scene specification by class name.
     const char *uikit = "/System/Library/Frameworks/UIKit.framework/UIKit";
     if (!dlopen(uikit, RTLD_NOW | RTLD_LOCAL) ||
@@ -1374,55 +2114,53 @@ static id initializeNativeWorkspace(RuntimeSceneHost *host) {
              workspace ? object_getClassName(workspace) : "(nil)");
     if (!workspace)
         return nil;
-    if (host.usesDefaultShell) {
-        // SpringBoard normally publishes the setup assistant's startup decision
-        // for this boot. Let SetupAssistant evaluate the mobile user's settings.
-        void *setup = dlopen("/System/Library/PrivateFrameworks/SetupAssistant.framework/SetupAssistant",
-                             RTLD_LAZY | RTLD_LOCAL);
-        void (*prepare)(void) = setup ? dlsym(setup, "BYSetupAssistantPrepareLaunchSentinel") : NULL;
-        bool (*needsSetup)(void) = setup ? dlsym(setup, "BYSetupAssistantNeedsToRun") : NULL;
-        if (prepare && needsSetup) {
-            prepare();
-            sceneLog("RuntimeSceneHost setup assistant required=%d\n", needsSetup());
-        }
-        id support = [NSClassFromString(@"UISApplicationSupportService") sharedInstance];
-        id baseContext = [NSClassFromString(@"UISApplicationInitializationContext") defaultContext];
-        id edges = [NSClassFromString(@"UISApplicationSupportDisplayEdgeInfo")
-            defaultDisplayEdgeInfoForceInsets:YES];
-        id displayContext = gDisplayContext = [[NSClassFromString(@"UISDisplayContext") alloc]
-            initWithDisplayConfiguration:gDisplayConfiguration displayEdgeInfo:edges];
-        sceneLog("RuntimeSceneHost application display edges=%s\n", [edges description].UTF8String);
-        id appContext = [[NSClassFromString(@"UISApplicationInitializationContext") alloc]
-            initWithMainDisplayContext:displayContext launchDisplayContext:displayContext
-            deviceContext:[baseContext deviceContext]
-            persistedSceneIdentifiers:[baseContext persistedSceneIdentifiers]
-            supportAppSceneRequests:[baseContext supportAppSceneRequests]];
-        sceneLog("RuntimeSceneHost application initialization display=%p context=%p\n",
-                 (__bridge void *)displayContext, (__bridge void *)appContext);
-        [support setDefaultContext:appContext];
-        [support start];
-        sceneLog("RuntimeSceneHost native application support started before display initialization\n");
-        id (*initializeShell)(void (^)(id)) = dlsym(RTLD_DEFAULT, "FBSystemShellInitialize");
-        if (!initializeShell)
-            return nil;
-        sceneLog("RuntimeSceneHost initializing native FrontBoard system shell\n");
-        host.systemShellService = initializeShell(^(id options) {
-            sceneLog("RuntimeSceneHost native shell options class=%s\n", object_getClassName(options));
-            [options setInitializeReadyForInteraction:YES];
-            [options setInitializeDisplayManager:YES];
-            [options setShouldWaitForMigrator:NO];
-            [options setResetDarkBootState:YES];
-        });
-        // Clients subscribe before a continuity display is attached. Publish the initial empty layout.
-        Class<RuntimeLayoutPublishing> configurationClass = (Class)NSClassFromString(@"FBSDisplayLayoutPublisherConfiguration");
-        Class<RuntimeLayoutPublishing> publisherClass = (Class)NSClassFromString(@"FBSDisplayLayoutPublisher");
-        id configuration = [configurationClass configurationForContinuityDisplay];
-        host.continuityPublisher = [publisherClass publisherWithConfiguration:configuration];
-        [host.continuityPublisher activate];
-        [host.continuityPublisher flush];
-        sceneLog("RuntimeSceneHost continuity layout=%s\n", [[host.continuityPublisher.currentLayout description] UTF8String]);
-        sceneLog("RuntimeSceneHost native FrontBoard system shell=%s\n", [[host.systemShellService description] UTF8String]);
+    // SpringBoard normally publishes the setup assistant's startup decision
+    // for this boot. Let SetupAssistant evaluate the mobile user's settings.
+    void *setup = dlopen("/System/Library/PrivateFrameworks/SetupAssistant.framework/SetupAssistant",
+                         RTLD_LAZY | RTLD_LOCAL);
+    void (*prepare)(void) = setup ? dlsym(setup, "BYSetupAssistantPrepareLaunchSentinel") : NULL;
+    bool (*needsSetup)(void) = setup ? dlsym(setup, "BYSetupAssistantNeedsToRun") : NULL;
+    if (prepare && needsSetup) {
+        prepare();
+        sceneLog("RuntimeSceneHost setup assistant required=%d\n", needsSetup());
     }
+    id support = [NSClassFromString(@"UISApplicationSupportService") sharedInstance];
+    id baseContext = [NSClassFromString(@"UISApplicationInitializationContext") defaultContext];
+    id edges = [NSClassFromString(@"UISApplicationSupportDisplayEdgeInfo")
+        defaultDisplayEdgeInfoForceInsets:YES];
+    id displayContext = gDisplayContext = [[NSClassFromString(@"UISDisplayContext") alloc]
+        initWithDisplayConfiguration:gDisplayConfiguration displayEdgeInfo:edges];
+    sceneLog("RuntimeSceneHost application display edges=%s\n", [edges description].UTF8String);
+    id appContext = [[NSClassFromString(@"UISApplicationInitializationContext") alloc]
+        initWithMainDisplayContext:displayContext launchDisplayContext:displayContext
+        deviceContext:[baseContext deviceContext]
+        persistedSceneIdentifiers:[baseContext persistedSceneIdentifiers]
+        supportAppSceneRequests:[baseContext supportAppSceneRequests]];
+    sceneLog("RuntimeSceneHost application initialization display=%p context=%p\n",
+             (__bridge void *)displayContext, (__bridge void *)appContext);
+    [support setDefaultContext:appContext];
+    [support start];
+    sceneLog("RuntimeSceneHost native application support started before display initialization\n");
+    id (*initializeShell)(void (^)(id)) = dlsym(RTLD_DEFAULT, "FBSystemShellInitialize");
+    if (!initializeShell)
+        return nil;
+    sceneLog("RuntimeSceneHost initializing native FrontBoard system shell\n");
+    host.systemShellService = initializeShell(^(id options) {
+        sceneLog("RuntimeSceneHost native shell options class=%s\n", object_getClassName(options));
+        [options setInitializeReadyForInteraction:YES];
+        [options setInitializeDisplayManager:YES];
+        [options setShouldWaitForMigrator:NO];
+        [options setResetDarkBootState:YES];
+    });
+    // Clients subscribe before a continuity display is attached. Publish the initial empty layout.
+    Class<RuntimeLayoutPublishing> configurationClass = (Class)NSClassFromString(@"FBSDisplayLayoutPublisherConfiguration");
+    Class<RuntimeLayoutPublishing> publisherClass = (Class)NSClassFromString(@"FBSDisplayLayoutPublisher");
+    id configuration = [configurationClass configurationForContinuityDisplay];
+    host.continuityPublisher = [publisherClass publisherWithConfiguration:configuration];
+    [host.continuityPublisher activate];
+    [host.continuityPublisher flush];
+    sceneLog("RuntimeSceneHost continuity layout=%s\n", [[host.continuityPublisher.currentLayout description] UTF8String]);
+    sceneLog("RuntimeSceneHost native FrontBoard system shell=%s\n", [[host.systemShellService description] UTF8String]);
 
     Class<SceneProcessManager> managerClass =
         (Class<SceneProcessManager>)NSClassFromString(@"FBProcessManager");
@@ -1441,14 +2179,25 @@ static id initializeNativeWorkspace(RuntimeSceneHost *host) {
     return workspace;
 }
 
-static BOOL configureDefaultShell(RuntimeSceneHost *host, NSString *bundle) {
+@interface NSObject (RuntimeKeyboard)
++ (id)mainQueue;
+- (instancetype)initWithLink:(id)link queue:(id)queue;
+@end
+
+static BOOL configureSystemShell(void) {
     // FrontBoard's native workspace and UIKit application support share this BoardServices domain.
     NSDictionary *domains = @{@"com.apple.frontboard": @{
         @"MachName": @(shellService),
         @"Start": @"Automatic",
         @"Multiplexing": @"Default",
         @"Services": @{
-            @"com.apple.frontboard.workspace-service": @{},
+            @"com.apple.UIKit.KeyboardManagement.hosted": @{},
+            @"com.apple.frontboard.workspace-service": @{
+                @"Options": @{
+                    @"RegisterWorkspaces": @[@"com.apple.InputUI.keyboard"],
+                    @"ReconnectShmemIdentifier": @"RuntimeSceneHost"
+                }
+            },
             @"com.apple.frontboard.layout-monitor": @{},
             @"com.apple.frontboard.system-service": @{},
             @"com.apple.uis.applicationSupportService": @{}
@@ -1460,22 +2209,6 @@ static BOOL configureDefaultShell(RuntimeSceneHost *host, NSString *bundle) {
     if (!configuration || setenv("BSServiceDomains", configuration.UTF8String, 1))
         return NO;
 
-    RBRecord app = {.role = RB_APP};
-    int error = rb_call(RB_QUERY, &app, MACH_PORT_NULL);
-    if (!error)
-        error = rb_call(RB_ACQUIRE, &app, MACH_PORT_NULL);
-    if (error) {
-        sceneLog("RuntimeSceneHost shell foreground reservation failed errno=%d\n", error);
-        return NO;
-    }
-    host.usesDefaultShell = YES;
-    host.owner = app.pid;
-    host.desktopPID = app.pid;
-    host.foregroundApp = app;
-    host.bundleIdentifier = bundle;
-    host.bundleByPID[@(app.pid)] = bundle;
-    sceneLog("RuntimeSceneHost RuntimeBoard foreground pid=%d generation=%u state=%d\n",
-             app.pid, app.generation, app.state);
     return YES;
 }
 
@@ -1484,6 +2217,9 @@ int main(int argc, char **argv) {
         RuntimeSceneHost *host = [RuntimeSceneHost new];
         host.workspaces = [NSMutableDictionary dictionary];
         host.scenesByPID = [NSMutableDictionary dictionary];
+        host.applicationScenesByPID = [NSMutableDictionary dictionary];
+        host.generationsByPID = [NSMutableDictionary dictionary];
+        host.terminatingPIDs = [NSMutableSet set];
         host.layersByPID = [NSMutableDictionary dictionary];
         host.dashboardScenesByPID = [NSMutableDictionary dictionary];
         host.clusterScenesByPID = [NSMutableDictionary dictionary];
@@ -1498,13 +2234,11 @@ int main(int argc, char **argv) {
             sceneLog("RuntimeSceneHost display probe result=%d\n", result);
             return result ? 1 : 0;
         }
-        BOOL workspace = argc == 2 && !strcmp(argv[1], "--native-workspace");
-        BOOL shell = argc == 3 && !strcmp(argv[1], "--default-shell");
-        BOOL initialize = shell || ((argc == 2 || argc == 3) && !strcmp(argv[1], "--initialize-workspace"));
-        if (argc != 1 && !workspace && !initialize) {
-            fprintf(stderr, "usage: %s [--probe | --native-workspace | --initialize-workspace [bundle-id] | --default-shell bundle-id]\n", argv[0]);
+        if (argc != 1) {
+            fprintf(stderr, "usage: %s [--probe [--dismiss-bootui]]\n", argv[0]);
             return 2;
         }
+        if (!configureSystemShell()) return 1;
         xpc_connection_t (*createNamed)(const char *, dispatch_queue_t, uint64_t) =
             dlsym(RTLD_DEFAULT, "xpc_connection_create_mach_service");
         pid_t (*peerPID)(xpc_connection_t) =
@@ -1538,42 +2272,35 @@ int main(int argc, char **argv) {
         });
         xpc_connection_activate(listener);
         sceneLog("RuntimeSceneHost listening on %s\n", serviceName);
-        __attribute__((objc_precise_lifetime)) id domain = nil;
-        if (workspace)
-            domain = startNativeWorkspace();
-        if (shell && !configureDefaultShell(host, [NSString stringWithUTF8String:argv[2]]))
-            return 1;
-        if (initialize)
-            domain = initializeNativeWorkspace(host);
-        if (domain && initialize && argc == 3) {
-            NSString *bundle = [NSString stringWithUTF8String:argv[2]];
-            Class<SceneNamedWorkspace> cls =
-                (Class<SceneNamedWorkspace>)NSClassFromString(@"FBSceneWorkspace");
-            if (bundle.length && [cls respondsToSelector:@selector(workspaceWithIdentifier:)]) {
-                host.sceneWorkspace = [cls workspaceWithIdentifier:bundle];
-                if (host.sceneWorkspace) host.workspaces[bundle] = host.sceneWorkspace;
-            }
-            sceneLog("RuntimeSceneHost native scene workspace requested=%s actual=%s main=%d\n",
-                     argv[2], host.sceneWorkspace.workspaceIdentifier.UTF8String ?: "(none)",
-                     NSThread.isMainThread);
-            if (!host.sceneWorkspace)
-                return 1;
-            host.sceneWorkspace.delegate = host;
-            sceneLog("RuntimeSceneHost native workspace delegate installed main=%d\n", NSThread.isMainThread);
-            if (shell) {
-                id support = [NSClassFromString(@"UISApplicationSupportService") sharedInstance];
-                id context = [NSClassFromString(@"UISApplicationInitializationContext") defaultContext];
-                if (!support || !context)
-                    return 1;
-                Class<SceneProcessManager> managerClass = (Class)NSClassFromString(@"FBProcessManager");
-                [[managerClass sharedInstance] addObserver:host];
-                sceneLog("RuntimeSceneHost UIKit application support on %s\n", shellService);
-                activateForegroundScene(host, host.owner, bundle);
-            }
-            CFRunLoopRun();
-            return 0;
-        }
-        (void)domain;
-        dispatch_main();
+        __block BOOL ready = NO;
+        NSMutableArray<dispatch_block_t> *pendingOperations = [NSMutableArray array];
+        startSceneControl(^(NSString *op, NSString *identifier, void (^complete)(int)) {
+            dispatch_block_t operation = ^{ performApplicationOperation(host, op, identifier, complete); };
+            if (ready) operation();
+            else [pendingOperations addObject:operation];
+        }, ^(pid_t pid, uint32_t generation) {
+            requestGracefulTermination(pid, generation);
+        });
+        __attribute__((objc_precise_lifetime)) id domain = initializeNativeWorkspace(host);
+        if (!domain) return 1;
+        dlopen("/System/Library/PrivateFrameworks/KeyboardArbiter.framework/KeyboardArbiter", RTLD_NOW);
+        // UIKit owns the keyboard workspace and pairs it with the application scene.
+        id keyboardWorkspace = [NSClassFromString(@"_UIKeyboardInputSceneWorkspace") sharedInstance];
+        id queue = [NSClassFromString(@"BSServiceDispatchQueue") mainQueue];
+        __attribute__((objc_precise_lifetime)) id arbiter = [[NSClassFromString(@"_UIKeyboardArbiter") alloc] initWithLink:nil queue:queue];
+        [arbiter resume];
+        sceneLog("RuntimeSceneHost keyboard arbiter=%s workspace=%s\n",
+                 object_getClassName(arbiter), object_getClassName(keyboardWorkspace));
+        id support = [NSClassFromString(@"UISApplicationSupportService") sharedInstance];
+        id context = [NSClassFromString(@"UISApplicationInitializationContext") defaultContext];
+        if (!support || !context) return 1;
+        Class<SceneProcessManager> managerClass = (Class)NSClassFromString(@"FBProcessManager");
+        [[managerClass sharedInstance] addObserver:host];
+        ready = YES;
+        sceneLog("RuntimeSceneHost ready owner=%d control=runtime-control.sock\n", host.owner);
+        for (dispatch_block_t operation in [pendingOperations copy]) operation();
+        [pendingOperations removeAllObjects];
+        CFRunLoopRun();
+        return 0;
     }
 }

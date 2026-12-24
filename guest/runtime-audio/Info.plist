@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleExecutable</key>
+	<string>RuntimeAudio</string>
+	<key>CFBundleIdentifier</key>
+	<string>dev.iosruntime.audio</string>
+	<key>CFBundleName</key>
+	<string>RuntimeAudio</string>
+	<key>CFBundlePackageType</key>
+	<string>BNDL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>1.0</string>
+	<key>CFBundleSupportedPlatforms</key>
+	<array>
+		<string>iPhoneOS</string>
+	</array>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<key>CFPlugInFactories</key>
+	<dict>
+		<key>61C495CB-0F94-4ACF-88D6-8C2AA8C1596A</key>
+		<string>RuntimeAudioFactory</string>
+	</dict>
+	<key>CFPlugInTypes</key>
+	<dict>
+		<key>443ABAB8-E7B3-491A-B985-BEB9187030DB</key>
+		<array>
+			<string>61C495CB-0F94-4ACF-88D6-8C2AA8C1596A</string>
+		</array>
+	</dict>
+	<key>MinimumOSVersion</key>
+	<string>16.0</string>
+</dict>
+</plist>

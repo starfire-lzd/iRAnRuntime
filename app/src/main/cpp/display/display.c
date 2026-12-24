@@ -9,6 +9,8 @@
 // is copied: not into this process, not into a bitmap.
 //
 // Java (DisplayLink) supplies the SurfaceView and its panel rectangle; a thread serves the link.
+#include "../ipc/unix.h"
+#include "../ipc/descriptor.h"
 #include <android/choreographer.h>
 #include <android/looper.h>
 #include <android/data_space.h>
@@ -85,6 +87,10 @@ static ANativeWindow* g_window;      // the host window of g_parent (null when g
 static ASurfaceControl* g_parent;    // what the layer lies on
 static int g_parent_owned;           // g_parent is ours (a window host layer), not the view's
 static struct Layer* g_layer;
+static ASurfaceControl *g_secondary_parent, *g_secondary_control;
+static ANativeWindow* g_secondary_window;
+static int g_secondary_left, g_secondary_top, g_secondary_width, g_secondary_height;
+static int g_secondary_shown, g_split;
 static int g_left, g_top, g_width, g_height;  // the panel's rectangle on the surface
 static int32_t g_transform = ANATIVEWINDOW_TRANSFORM_IDENTITY;
 static int g_shown = 1;                       // the panel is on
@@ -102,6 +108,8 @@ static uint32_t g_frame_width, g_frame_height;  // of the frame on the screen
 static int g_size_changed;                     // the frames' size is not the one last told
 static struct Buffer g_buffers[kBuffers];
 static int g_started;
+static int g_listener = -1;
+static pthread_t g_listener_thread;
 static float g_rate;      // the pictures a second the layer gets at most (0: not said)
 static float g_rate_set;  // what the layer was last told
 static ASurfaceControl* g_cursor_control;
@@ -203,15 +211,8 @@ static int send_released(int fd, uint32_t seq, int fence) {
   struct iovec iov = {&p, sizeof p};
   struct msghdr msg = {.msg_iov = &iov, .msg_iovlen = 1};
   _Alignas(struct cmsghdr) char control[CMSG_SPACE(sizeof(int))] = {0};
-  if (fence >= 0) {
-    msg.msg_control = control;
-    msg.msg_controllen = sizeof control;
-    struct cmsghdr* c = CMSG_FIRSTHDR(&msg);
-    c->cmsg_level = SOL_SOCKET;
-    c->cmsg_type = SCM_RIGHTS;
-    c->cmsg_len = CMSG_LEN(sizeof(int));
-    memcpy(CMSG_DATA(c), &fence, sizeof fence);
-  }
+  if (fence >= 0)
+    idroid_ipc_fds_attach(&msg, control, sizeof control, &fence, 1);
   ssize_t sent;
   do sent = sendmsg(fd, &msg, MSG_NOSIGNAL | MSG_DONTWAIT);
   while (sent < 0 && errno == EINTR);
@@ -279,7 +280,28 @@ struct FrameRelease {
   uint32_t generation, seq;
   int forward_fence;
   int fence;
+  int pending, retained, failed;
 };
+static pthread_mutex_t g_frame_release_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct FrameRelease* g_current_release;
+static AHardwareBuffer* g_current_buffer;
+static int g_current_acquire = -1;
+static int g_current_ready;
+
+static void drop_current_frame(void) {  // g_lock held
+  pthread_mutex_lock(&g_frame_release_lock);
+  if (g_current_release) {
+    g_current_release->retained = 0;
+    if (!g_current_release->pending) free(g_current_release);
+    g_current_release = NULL;
+  }
+  pthread_mutex_unlock(&g_frame_release_lock);
+  if (g_current_buffer) AHardwareBuffer_release(g_current_buffer);
+  g_current_buffer = NULL;
+  if (g_current_acquire >= 0) close(g_current_acquire);
+  g_current_acquire = -1;
+  g_current_ready = 0;
+}
 
 // The generation check also covers a worker completing after the socket has been replaced.
 static int acknowledge(const struct FrameRelease* frame, int fence) {
@@ -430,13 +452,39 @@ static void on_buffer_release(void* context, int fence) {
     if (fence >= 0) close(fence);
     return;
   }
-  frame->fence = fence;
-  if (release_now(frame)) {
-    if (fence >= 0) close(fence);
-  } else {
-    defer_release(frame);
+  pthread_mutex_lock(&g_frame_release_lock);
+  if (frame->fence >= 0 && fence >= 0) {
+    struct sync_merge_data merge = {.fd2 = fence, .fence = -1};
+    memcpy(merge.name, "runtime-dual-release", sizeof "runtime-dual-release");
+    if (ioctl(frame->fence, SYNC_IOC_MERGE, &merge) == 0) {
+      close(frame->fence);
+      frame->fence = merge.fence;
+    } else {
+      frame->failed = 1;
+    }
+    close(fence);
+  } else if (fence >= 0) {
+    frame->fence = fence;
   }
-  free(frame);
+  if (--frame->pending) {
+    pthread_mutex_unlock(&g_frame_release_lock);
+    return;
+  }
+  struct FrameRelease ready = *frame;
+  frame->fence = -1;
+  int retained = frame->retained;
+  pthread_mutex_unlock(&g_frame_release_lock);
+  if (ready.failed) {
+    // A failed merge cannot authorize reuse while either display may still read the buffer.
+    pthread_mutex_lock(&g_client_lock);
+    if (ready.generation == g_generation && g_client >= 0) shutdown(g_client, SHUT_RDWR);
+    pthread_mutex_unlock(&g_client_lock);
+  } else if (!release_now(&ready)) {
+    defer_release(&ready);
+    ready.fence = -1;
+  }
+  if (ready.fence >= 0) close(ready.fence);
+  if (!retained) free(frame);
 }
 
 // A skipped frame or a legacy transaction already has its fence.
@@ -872,7 +920,9 @@ static void look_now(struct Look* look) {
   if (look->visible) look->alpha = g_alpha;
   if (g_on_screen && g_width > 0 && g_height > 0) {
     look->placed = 1;
-    look->source = (ARect){0, 0, (int32_t)g_frame_width, (int32_t)g_frame_height};
+    look->source = g_split
+        ? (ARect){0, (int32_t)g_frame_height / 4, (int32_t)g_frame_width / 2, (int32_t)g_frame_height * 3 / 4}
+        : (ARect){0, 0, (int32_t)g_frame_width, (int32_t)g_frame_height};
     look->dest = (ARect){g_left, g_top, g_left + g_width, g_top + g_height};
     look->transform = g_transform;
   }
@@ -897,6 +947,21 @@ static void set_look(ASurfaceTransaction* t) {
   set_cursor_state(t);
   g_layer->told = look;
   g_layer->told_any = 1;
+}
+
+static void set_secondary_look(ASurfaceTransaction* t) {
+  if (!g_secondary_control) return;
+  ARect source = {(int32_t)g_frame_width / 2, (int32_t)g_frame_height / 4,
+                  (int32_t)g_frame_width, (int32_t)g_frame_height * 3 / 4};
+  ARect dest = {g_secondary_left, g_secondary_top, g_secondary_left + g_secondary_width,
+                g_secondary_top + g_secondary_height};
+  if (g_frame_width && g_frame_height && g_secondary_width > 0 && g_secondary_height > 0)
+    ASurfaceTransaction_setGeometry(t, g_secondary_control, &source, &dest, ANATIVEWINDOW_TRANSFORM_IDENTITY);
+  ASurfaceTransaction_setVisibility(t, g_secondary_control,
+      g_split && g_secondary_shown && g_on_screen ? ASURFACE_TRANSACTION_VISIBILITY_SHOW : ASURFACE_TRANSACTION_VISIBILITY_HIDE);
+  ASurfaceTransaction_setBufferTransparency(t, g_secondary_control, ASURFACE_TRANSACTION_TRANSPARENCY_OPAQUE);
+  ASurfaceTransaction_setBufferDataSpace(t, g_secondary_control, ADATASPACE_SRGB);
+  ASurfaceTransaction_setZOrder(t, g_secondary_control, 1);
 }
 
 // Places the layer and shows or hides it (g_lock held). With a buffer, a frame of it, which
@@ -929,10 +994,25 @@ static void apply(AHardwareBuffer* buffer, uint32_t width, uint32_t height, int 
       if (fence < 0 || timing.acquire >= 0) timing.submitted = mono_ns();
     }
     if (set) {
-      struct FrameRelease* frame = malloc(sizeof *frame);
+      int secondary_fence = g_secondary_control && g_split && fence >= 0 ? fcntl(fence, F_DUPFD_CLOEXEC, 0) : -1;
+      int dual = g_secondary_control && g_split && (fence < 0 || secondary_fence >= 0);
+      if (g_secondary_control && g_split && fence >= 0 && secondary_fence < 0) {
+        pthread_mutex_lock(&g_client_lock);
+        if (g_client >= 0) shutdown(g_client, SHUT_RDWR);
+        pthread_mutex_unlock(&g_client_lock);
+      }
+      drop_current_frame();
+      struct FrameRelease* frame = calloc(1, sizeof *frame);
       *frame = (struct FrameRelease){.generation = g_generation, .seq = seq,
-                                     .forward_fence = (flags & kDisplayReleaseFences) != 0};
+          .forward_fence = (flags & kDisplayReleaseFences) != 0, .fence = -1,
+          .pending = dual ? 2 : 1, .retained = 1};
+      g_current_release = frame;
+      g_current_buffer = buffer;
+      AHardwareBuffer_acquire(buffer);
+      g_current_acquire = fence >= 0 ? fcntl(fence, F_DUPFD_CLOEXEC, 0) : -1;
+      g_current_ready = fence < 0 || g_current_acquire >= 0;
       set(t, g_layer->control, buffer, fence, frame, on_buffer_release);
+      if (dual) set(t, g_secondary_control, buffer, secondary_fence, frame, on_buffer_release);
       // The first frame, or the first since the host hid the layer; and any the host asks the
       // time of.
       if (!g_on_screen || g_hidden || timed) {
@@ -978,11 +1058,13 @@ static void apply(AHardwareBuffer* buffer, uint32_t width, uint32_t height, int 
   look_now(&look);
   if (!g_layer->told_any || memcmp(&look, &g_layer->told, sizeof look) != 0) set_look(t);
   set_rate(t);
+  set_secondary_look(t);
   ASurfaceTransaction_apply(t);
   ASurfaceTransaction_delete(t);
 }
 
 static void forget_buffers(void) {
+  drop_current_frame();
   for (int i = 0; i < kBuffers; ++i) {
     if (g_buffers[i].buffer) AHardwareBuffer_release(g_buffers[i].buffer);
     g_buffers[i].buffer = NULL;
@@ -991,6 +1073,11 @@ static void forget_buffers(void) {
 
 static void serve(int fd) {
   pthread_mutex_lock(&g_lock);
+  if (!g_started) {
+    pthread_mutex_unlock(&g_lock);
+    close(fd);
+    return;
+  }
   pthread_mutex_lock(&g_client_lock);
   g_client = fd;
   ++g_generation;
@@ -1022,17 +1109,7 @@ static void serve(int fd) {
     if (n < 0 && errno == EINTR) continue;
     if (n <= 0) break;
     int fence = -1;
-    size_t descriptors = 0;
-    for (struct cmsghdr* c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
-      if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) continue;
-      int count = (int)((c->cmsg_len - CMSG_LEN(0)) / sizeof(int));
-      descriptors += count;
-      for (int i = 0; i < count; ++i) {
-        int got;
-        memcpy(&got, CMSG_DATA(c) + i * sizeof(int), sizeof got);
-        if (fence < 0) fence = got; else close(got);
-      }
-    }
+    size_t descriptors = idroid_ipc_fds_take(&msg, &fence, 1);
     if (n != (ssize_t)sizeof p || (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC))) {
       if (fence >= 0) close(fence);
       break;
@@ -1155,6 +1232,7 @@ static void serve(int fd) {
     if (set) {
       ASurfaceTransaction* t = ASurfaceTransaction_create();
       set(t, g_layer->control, NULL, -1, NULL, on_buffer_release);
+      if (g_secondary_control) set(t, g_secondary_control, NULL, -1, NULL, on_buffer_release);
       ASurfaceTransaction_apply(t);
       ASurfaceTransaction_delete(t);
     }
@@ -1236,19 +1314,20 @@ static void* listen_main(void* arg) {
   setpriority(PRIO_PROCESS, 0, -8);
   pin_to_perf_cores();
   pthread_mutex_lock(&g_lock);
-  hint_init_for_tid((int32_t)syscall(SYS_gettid));
-  pthread_mutex_unlock(&g_lock);
-  struct sockaddr_un sa = {0};
-  sa.sun_family = AF_UNIX;
-  const size_t n = strlen(IDROID_DISPLAY_LINK_NAME);
-  memcpy(sa.sun_path + 1, IDROID_DISPLAY_LINK_NAME, n);
-  int ls = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
-  if (ls < 0 || bind(ls, (struct sockaddr*)&sa, (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + n)) != 0 ||
-      listen(ls, 1) != 0) {
-    LOGI("display link: cannot listen: %s", strerror(errno));
-    if (ls >= 0) close(ls);
+  if (!g_started) {
+    pthread_mutex_unlock(&g_lock);
     return NULL;
   }
+  int ls = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+  if (ls < 0 || idroid_ipc_unix_listen(ls, "@" IDROID_DISPLAY_LINK_NAME, 1) != 0) {
+    LOGI("display link: cannot listen: %s", strerror(errno));
+    if (ls >= 0) close(ls);
+    pthread_mutex_unlock(&g_lock);
+    return NULL;
+  }
+  g_listener = ls;
+  hint_init_for_tid((int32_t)syscall(SYS_gettid));
+  pthread_mutex_unlock(&g_lock);
   for (;;) {
     int fd = accept4(ls, NULL, NULL, SOCK_CLOEXEC);
     if (fd < 0) {
@@ -1257,11 +1336,127 @@ static void* listen_main(void* arg) {
     }
     serve(fd);
   }
+  pthread_mutex_lock(&g_lock);
+  g_listener = -1;
   close(ls);
+  if (g_hint_session) {
+    void (*end)(APerformanceHintSession*) = dlsym(RTLD_DEFAULT, "APerformanceHint_closeSession");
+    if (end) end(g_hint_session);
+    g_hint_session = NULL;
+  }
+  pthread_mutex_unlock(&g_lock);
   return NULL;
 }
 
+// A paused Surface keeps the session. Only its owner ending the workspace stops it.
+JNIEXPORT void JNICALL Java_dev_iosruntime_ikernel_DisplayLink_stop(JNIEnv* env, jclass cls) {
+  (void)env;
+  (void)cls;
+  pthread_mutex_lock(&g_lock);
+  if (!g_started) {
+    pthread_mutex_unlock(&g_lock);
+    return;
+  }
+  g_started = 0;
+  if (g_listener >= 0) shutdown(g_listener, SHUT_RDWR);
+  if (g_client >= 0) shutdown(g_client, SHUT_RDWR);
+  pthread_t listener = g_listener_thread;
+  pthread_mutex_unlock(&g_lock);
+  pthread_join(listener, NULL);
+}
+
+JNIEXPORT jboolean JNICALL Java_dev_iosruntime_ikernel_DisplayLink_supportsSecondary(JNIEnv* env, jclass cls) {
+  (void)env; (void)cls;
+  pthread_mutex_lock(&g_lock);
+  int supported = buffer_release_api() != NULL;
+  pthread_mutex_unlock(&g_lock);
+  return supported ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL Java_dev_iosruntime_ikernel_DisplayLink_setSplit(JNIEnv* env, jclass cls, jboolean split) {
+  (void)env; (void)cls;
+  pthread_mutex_lock(&g_lock);
+  g_split = split;
+  ASurfaceTransaction* t = ASurfaceTransaction_create();
+  if (g_layer) set_look(t);
+  set_secondary_look(t);
+  ASurfaceTransaction_apply(t);
+  ASurfaceTransaction_delete(t);
+  pthread_mutex_unlock(&g_lock);
+}
+
+JNIEXPORT void JNICALL Java_dev_iosruntime_ikernel_DisplayLink_setSecondaryPanel(JNIEnv* env, jclass cls,
+    jint left, jint top, jint width, jint height, jboolean shown) {
+  (void)env; (void)cls;
+  pthread_mutex_lock(&g_lock);
+  g_secondary_left = left; g_secondary_top = top;
+  g_secondary_width = width; g_secondary_height = height; g_secondary_shown = shown;
+  ASurfaceTransaction* t = ASurfaceTransaction_create();
+  set_secondary_look(t);
+  ASurfaceTransaction_apply(t);
+  ASurfaceTransaction_delete(t);
+  pthread_mutex_unlock(&g_lock);
+}
+
+JNIEXPORT jboolean JNICALL Java_dev_iosruntime_ikernel_DisplayLink_setSecondarySurface(JNIEnv* env, jclass cls, jobject surface) {
+  (void)cls;
+  pthread_mutex_lock(&g_lock);
+  SetBufferWithRelease set = buffer_release_api();
+  if (!set) { pthread_mutex_unlock(&g_lock); return JNI_FALSE; }
+  ASurfaceTransaction* t = ASurfaceTransaction_create();
+  if (g_secondary_control) {
+    set(t, g_secondary_control, NULL, -1, NULL, on_buffer_release);
+    ASurfaceTransaction_reparent(t, g_secondary_control, NULL);
+    ASurfaceControl_release(g_secondary_control);
+    g_secondary_control = NULL;
+  }
+  if (g_secondary_parent) {
+    ASurfaceTransaction_reparent(t, g_secondary_parent, NULL);
+    ASurfaceControl_release(g_secondary_parent);
+    g_secondary_parent = NULL;
+  }
+  if (g_secondary_window) { ANativeWindow_release(g_secondary_window); g_secondary_window = NULL; }
+  if (surface) {
+    g_secondary_window = ANativeWindow_fromSurface(env, surface);
+    if (g_secondary_window) g_secondary_parent = ASurfaceControl_createFromWindow(g_secondary_window, "AndroidRuntime secondary host");
+    if (g_secondary_parent) g_secondary_control = ASurfaceControl_create(g_secondary_parent, "AndroidRuntime secondary");
+    if (g_secondary_control) {
+      ASurfaceTransaction_setVisibility(t, g_secondary_parent, ASURFACE_TRANSACTION_VISIBILITY_SHOW);
+      ASurfaceTransaction_setZOrder(t, g_secondary_parent, 1);
+      struct FrameRelease* frame = NULL;
+      int fence = -1;
+      pthread_mutex_lock(&g_frame_release_lock);
+      if (g_current_release && g_current_release->pending && !g_current_release->failed && g_current_ready) {
+        fence = g_current_acquire >= 0 ? fcntl(g_current_acquire, F_DUPFD_CLOEXEC, 0) : -1;
+        if (g_current_acquire < 0 || fence >= 0) {
+          frame = g_current_release;
+          ++frame->pending;
+        }
+      }
+      pthread_mutex_unlock(&g_frame_release_lock);
+      if (frame) set(t, g_secondary_control, g_current_buffer, fence, frame, on_buffer_release);
+      set_secondary_look(t);
+    }
+  }
+  ASurfaceTransaction_apply(t);
+  ASurfaceTransaction_delete(t);
+  int ok = !surface || g_secondary_control != NULL;
+  pthread_mutex_unlock(&g_lock);
+  return ok ? JNI_TRUE : JNI_FALSE;
+}
+
 // The surface the layer lies on (null: none), from the panel's view.
+// Keep release fences attached to the old buffer, but never show it on a new task.
+JNIEXPORT void JNICALL Java_dev_iosruntime_ikernel_DisplayLink_beginSceneChange(JNIEnv* env, jclass cls) {
+  (void)env;
+  (void)cls;
+  pthread_mutex_lock(&g_lock);
+  g_hidden = 1;
+  g_layer_shown = 0;
+  apply(NULL, 0, 0, -1, 0, 0, 0);
+  pthread_mutex_unlock(&g_lock);
+}
+
 JNIEXPORT void JNICALL Java_dev_iosruntime_ikernel_DisplayLink_setSurface(JNIEnv* env, jclass cls, jobject surface) {
   if (g_vm == NULL) (*env)->GetJavaVM(env, &g_vm);
   if (g_display_link == NULL) g_display_link = (jclass)(*env)->NewGlobalRef(env, cls);
@@ -1397,16 +1592,10 @@ JNIEXPORT void JNICALL Java_dev_iosruntime_ikernel_DisplayLink_setSurface(JNIEnv
   g_has_surface = (surface != NULL);
   pace(0, 0, 0);
   send_showing();
-  if (!g_started) {
+  if (surface && !g_started) {
     timeline_init();
     g_on_commit = dlsym(RTLD_DEFAULT, "ASurfaceTransaction_setOnCommit");
-    g_started = 1;
-    pthread_t t;
-    pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    pthread_create(&t, &attr, listen_main, NULL);
-    pthread_attr_destroy(&attr);
+    g_started = pthread_create(&g_listener_thread, NULL, listen_main, NULL) == 0;
   }
   pthread_mutex_unlock(&g_lock);
 }
@@ -1589,22 +1778,22 @@ JNIEXPORT void JNICALL Java_dev_iosruntime_ikernel_DisplayLink_setCursorPos(
 JNIEXPORT jboolean JNICALL Java_dev_iosruntime_ikernel_DisplayLink_listeningNative(JNIEnv* env, jclass cls,
                                                                             jstring path) {
   (void)cls;
-  struct sockaddr_un addr = {.sun_family = AF_UNIX};
   const char* chars = (*env)->GetStringUTFChars(env, path, NULL);
   if (!chars) return JNI_FALSE;
-  const size_t n = strlen(chars);
-  const int fits = n < sizeof addr.sun_path;
-  if (fits) memcpy(addr.sun_path, chars, n + 1);
-  (*env)->ReleaseStringUTFChars(env, path, chars);
-  if (!fits) return JNI_FALSE;
   int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-  if (fd < 0) return JNI_FALSE;
+  if (fd < 0) {
+    (*env)->ReleaseStringUTFChars(env, path, chars);
+    return JNI_FALSE;
+  }
+  int connected = idroid_ipc_unix_connect(fd, chars);
+  int connect_error = errno;
+  (*env)->ReleaseStringUTFChars(env, path, chars);
   jboolean answers = JNI_FALSE;
-  if (connect(fd, (struct sockaddr*)&addr, sizeof addr) == 0) {
+  if (connected == 0) {
     struct ucred peer;
     socklen_t len = sizeof peer;
     if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) == 0 && peer.uid == getuid()) answers = JNI_TRUE;
-  } else if (errno == EAGAIN) {
+  } else if (connect_error == EAGAIN) {
     answers = JNI_TRUE;
   }
   close(fd);

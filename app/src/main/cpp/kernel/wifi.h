@@ -6,6 +6,7 @@
 // scan requests; ikernel keeps the latest snapshot in the shared arena so
 // wifid, configd, and SpringBoard observe the same state.
 #pragma once
+#include "hostlink/protocol.h"
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -16,14 +17,14 @@
 
 namespace idroid::wifi {
 
-inline constexpr uint32_t kReportMagic = 0x46574449;   // 'IDWF'
-inline constexpr uint32_t kScanMagic = 0x53574449;     // 'IDWS'
-inline constexpr uint32_t kTimedScanMagic = 0x54574449; // 'IDWT'
+inline constexpr uint32_t kReportMagic = HL_WIFI_REPORT_MAGIC;   // 'IDWF'
+inline constexpr uint32_t kScanMagic = HL_WIFI_SCAN_MAGIC;     // 'IDWS'
+inline constexpr uint32_t kTimedScanMagic = HL_WIFI_TIMED_SCAN_MAGIC; // 'IDWT'
 inline constexpr size_t kLegacyScanEntrySize = 564;
 inline constexpr size_t kTimedScanEntrySize = 580;
-inline constexpr uint32_t kCommandMagic = 0x43574449;  // 'IDWC'
-inline constexpr uint32_t kDiscoveryMagic = 0x44574449; // 'IDWD'
-inline constexpr uint32_t kP2pMagic = 0x50574449;       // 'IDWP'
+inline constexpr uint32_t kCommandMagic = HL_WIFI_COMMAND_MAGIC;  // 'IDWC'
+inline constexpr uint32_t kDiscoveryMagic = HL_WIFI_DISCOVERY_MAGIC; // 'IDWD'
+inline constexpr uint32_t kP2pMagic = HL_WIFI_P2P_MAGIC;       // 'IDWP'
 
 inline constexpr size_t kMaxScanResults = 64;
 inline constexpr size_t kMaxScanIeBytes = 512;
@@ -114,7 +115,7 @@ struct AssociationWait {
 };
 void association_tick();
 void join_result(uint32_t seq, uint32_t status);
-inline constexpr uint32_t kJoinResultMagic = 0x4a574449;  // IDWJ
+inline constexpr uint32_t kJoinResultMagic = HL_WIFI_JOIN_RESULT_MAGIC;  // IDWJ
 
 // The first 564 bytes are the legacy wire entry. IDWT appends two unaligned u64s:
 // observation boot microseconds and Java sampled boot nanoseconds. Internal times
@@ -306,7 +307,7 @@ bool wait_for_report();
 bool wait_for_report_until(std::chrono::steady_clock::time_point deadline);
 
 // Updates the shared Wi-Fi state and emits Darwin kernel events on transitions.
-inline constexpr uint32_t kNetworkMagic = 0x4e574449;  // IDWN
+inline constexpr uint32_t kNetworkMagic = HL_WIFI_NETWORK_MAGIC;  // IDWN
 struct DefaultRoute {
   uint32_t addr, mask, gateway, flags;
 };

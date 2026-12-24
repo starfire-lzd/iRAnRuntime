@@ -23,6 +23,7 @@
 #include <sys/time.h>
 #include <sys/select.h>
 #include <dns_sd.h>
+#include "../runtime-panel-input/panel-input.h"
 
 
 
@@ -180,33 +181,51 @@ static void installIconLayerHook(void) {
 @end
 
 
-static BOOL IOSAppSceneManifestFlag(NSString *bundle, NSString *key) {
-    static NSMutableDictionary<NSString *, NSDictionary *> *sManifests;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        sManifests = [NSMutableDictionary dictionary];
-        NSFileManager *fm = [NSFileManager defaultManager];
-        for (NSString *base in @[@"/private/var/containers/Bundle/Application", @"/Applications"]) {
-            for (NSString *sub in [fm contentsOfDirectoryAtPath:base error:nil]) {
-                NSString *dir = [base stringByAppendingPathComponent:sub];
-                NSArray *items = [fm contentsOfDirectoryAtPath:dir error:nil];
-                for (NSString *item in items) {
-                    if (![item hasSuffix:@".app"]) continue;
-                    NSString *infoPath = [[dir stringByAppendingPathComponent:item] stringByAppendingPathComponent:@"Info.plist"];
-                    NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:infoPath];
-                    NSString *bid = info[@"CFBundleIdentifier"];
-                    if (![bid isKindOfClass:NSString.class] || !bid.length) continue;
-                    NSDictionary *manifest = info[@"UIApplicationSceneManifest"];
-                    if ([manifest isKindOfClass:NSDictionary.class])
-                        sManifests[bid] = manifest;
-                }
+static NSDictionary<NSString *, NSDictionary *> *IOSApplicationsInDirectories(NSArray<NSString *> *directories) {
+    NSMutableDictionary *applications = [NSMutableDictionary dictionary];
+    NSFileManager *files = NSFileManager.defaultManager;
+    for (NSString *base in directories) {
+        for (NSString *name in [files contentsOfDirectoryAtPath:base error:nil]) {
+            NSString *container = [base stringByAppendingPathComponent:name];
+            NSArray *bundles = [name.pathExtension isEqual:@"app"] ? @[container] : nil;
+            if (!bundles) {
+                NSMutableArray *nested = [NSMutableArray array];
+                for (NSString *item in [files contentsOfDirectoryAtPath:container error:nil])
+                    if ([item.pathExtension isEqual:@"app"]) [nested addObject:[container stringByAppendingPathComponent:item]];
+                bundles = nested;
+            }
+            for (NSString *path in bundles) {
+                NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:[path stringByAppendingPathComponent:@"Info.plist"]];
+                NSString *identifier = info[@"CFBundleIdentifier"];
+                if (![identifier isKindOfClass:NSString.class] || !identifier.length) continue;
+                NSMutableDictionary *entry = [info mutableCopy];
+                entry[@"RuntimeBundlePath"] = path;
+                applications[identifier] = entry;
             }
         }
-        report([NSString stringWithFormat:@"appinfo.sceneManifests count=%lu", (unsigned long)sManifests.count]);
+    }
+    return applications;
+}
+
+static NSDictionary<NSString *, NSDictionary *> *IOSInstalledApplications(void) {
+    static NSDictionary *applications;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        applications = IOSApplicationsInDirectories(@[@"/Applications", @"/private/var/containers/Bundle/Application"]);
     });
-    NSDictionary *manifest = sManifests[bundle];
+    return applications;
+}
+
+static BOOL IOSAppSceneManifestFlag(NSString *bundle, NSString *key) {
+    NSDictionary *manifest = IOSInstalledApplications()[bundle][@"UIApplicationSceneManifest"];
     id value = manifest[key];
     return [value isKindOfClass:NSNumber.class] ? [value boolValue] : NO;
+}
+
+static BOOL IOSAppSupportsCarPlay(NSDictionary *info) {
+    NSDictionary *configurations = info[@"UIApplicationSceneManifest"][@"UISceneConfigurations"];
+    NSArray *declarations = configurations[@"CPTemplateApplicationSceneSessionRoleApplication"];
+    return [declarations isKindOfClass:NSArray.class] && declarations.count > 0;
 }
 
 @interface IOSCarPlayAppInfo : NSObject
@@ -221,7 +240,7 @@ static BOOL IOSAppSceneManifestFlag(NSString *bundle, NSString *key) {
 - (BOOL)isSessionDependentPolicy { return NO; }
 - (BOOL)isHidden { return NO; }
 - (BOOL)isRestricted { return NO; }
-- (BOOL)isFirstParty { return YES; }
+- (BOOL)isFirstParty { return [self.bundleIdentifier hasPrefix:@"com.apple."]; }
 - (BOOL)isInternal { return NO; }
 - (BOOL)isCarInternal { return NO; }
 - (BOOL)isCertificationApp { return NO; }
@@ -238,7 +257,7 @@ static BOOL IOSAppSceneManifestFlag(NSString *bundle, NSString *key) {
 - (BOOL)launchUsingTemplateUI { return NO; }
 - (BOOL)launchesUsingTemplateUI { return NO; }
 - (BOOL)isLaunchable { return YES; }
-- (BOOL)isSystemApplication { return YES; }
+- (BOOL)isSystemApplication { return [self isFirstParty]; }
 - (BOOL)isBeta { return NO; }
 - (BOOL)isPlaceholder { return NO; }
 - (id)processIdentity {
@@ -382,7 +401,22 @@ static UIImage *IOSLoadAppIcon(NSString *identifier, NSUInteger index) {
         stringByAppendingPathComponent:[identifier stringByAppendingPathExtension:@"png"]];
     UIImage *image = [UIImage imageWithContentsOfFile:path];
     if (image) return IOSMaskCarPlayIcon(image);
-    return IOSMakePlaceholderIcon(identifier, index);
+    NSDictionary *metadata = IOSInstalledApplications()[identifier];
+    NSString *bundlePath = metadata[@"RuntimeBundlePath"];
+    NSBundle *bundle = bundlePath ? [NSBundle bundleWithPath:bundlePath] : nil;
+    NSDictionary *primary = metadata[@"CFBundleIcons"][@"CFBundlePrimaryIcon"];
+    NSString *asset = primary[@"CFBundleIconName"];
+    if (asset.length && bundle) image = [UIImage imageNamed:asset inBundle:bundle compatibleWithTraitCollection:nil];
+    NSArray *files = primary[@"CFBundleIconFiles"] ?: metadata[@"CFBundleIconFiles"];
+    for (NSString *file in files.reverseObjectEnumerator) {
+        if (image) break;
+        NSString *stem = file.stringByDeletingPathExtension;
+        for (NSString *suffix in @[@"@3x.png", @"@2x.png", @".png"]) {
+            image = [UIImage imageWithContentsOfFile:[bundlePath stringByAppendingPathComponent:[stem stringByAppendingString:suffix]]];
+            if (image) break;
+        }
+    }
+    return image ? IOSMaskCarPlayIcon(image) : IOSMakePlaceholderIcon(identifier, index);
 }
 
 - (void)buildApplicationCatalogWithConfiguration:(id)config {
@@ -416,13 +450,11 @@ static UIImage *IOSLoadAppIcon(NSString *identifier, NSUInteger index) {
         @"com.apple.news": @"新闻",
         @"com.apple.mobilecal": @"日历",
         @"com.apple.CarPlaySettings": @"设置",
-        @"com.autonavi.amap": @"高德地图",
     };
     NSMutableArray<NSString *> *list = [identifiers mutableCopy] ?: [NSMutableArray array];
-    NSString *amapIcon = @"/System/Library/PrivateFrameworks/CarPlayUIServices.framework/Icons/com.autonavi.amap.png";
-    if (!getenv("RUNTIME_CARPLAY_NO_AMAP") && ![list containsObject:@"com.autonavi.amap"] &&
-        [[NSFileManager defaultManager] fileExistsAtPath:amapIcon])
-        [list addObject:@"com.autonavi.amap"];
+    NSDictionary<NSString *, NSDictionary *> *installed = IOSInstalledApplications();
+    for (NSString *identifier in [installed.allKeys sortedArrayUsingSelector:@selector(compare:)])
+        if (IOSAppSupportsCarPlay(installed[identifier]) && ![list containsObject:identifier]) [list addObject:identifier];
     if (!gInstalledIcons) gInstalledIcons = [NSMutableDictionary dictionary];
     id controller = [controllerClass performSelector:@selector(sharedInstance)];
     NSMutableDictionary *applications = nil;
@@ -440,9 +472,14 @@ static UIImage *IOSLoadAppIcon(NSString *identifier, NSUInteger index) {
         NSString *identifier = value;
         if ([identifier isEqualToString:@"com.apple.campo"] ||
             [identifier isEqualToString:@"com.apple.cardisplay.OEM"]) continue;
-        NSString *displayName = names[identifier] ?: identifier;
+        NSDictionary *metadata = installed[identifier];
+        if (![identifier hasPrefix:@"com.apple."] && !IOSAppSupportsCarPlay(metadata)) continue;
+        NSString *displayName = metadata[@"CFBundleDisplayName"] ?: metadata[@"CFBundleName"] ?: names[identifier] ?: identifier;
         IOSCarPlayAppInfo *info = [[IOSCarPlayAppInfo alloc] init];
-        info.entry = @{@"CFBundleIdentifier": identifier, @"CFBundleDisplayName": displayName};
+        NSMutableDictionary *entry = [metadata mutableCopy] ?: [NSMutableDictionary dictionary];
+        entry[@"CFBundleIdentifier"] = identifier;
+        entry[@"CFBundleDisplayName"] = displayName;
+        info.entry = entry;
         id application = [(id)[applicationClass alloc] initWithApplicationInfo:info];
         @try { [application setValue:info forKey:@"appPolicy"]; } @catch (__unused NSException *e) {}
         if (application) applications[identifier] = application;
@@ -739,9 +776,7 @@ static void IOSCarPlayActivateApplication(NSString *bundleIdentifier) {
 }
 
 static NSString *IOSForegroundBundle(void) {
-    NSString *value = [NSString stringWithContentsOfFile:@"/private/var/tmp/runtime-foreground-bundle"
-                                                encoding:NSUTF8StringEncoding error:nil];
-    return [value stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    return runtimePanelForeground;
 }
 
 static void IOSCarPlayHandleIconTap(UIView *view, CGPoint start, CGPoint point) {
@@ -810,7 +845,7 @@ static void IOSRefreshRecentTapTree(UIView *view, IOSCarPlaySidebarActions *acti
 
 
 // The CarPlay desktop has no SpringBoard foreground scene to route HID touches.
-// The kernel mirrors panel touches into this guest file; synthesize UIKit events
+// The panel subscription delivers touches; synthesize UIKit events
 // through the application's own touches event so native controls/gestures work.
 @interface UIApplication (IOSCarPlayTouch)
 - (UIEvent *)_touchesEventForWindow:(UIWindow *)window;
@@ -833,14 +868,11 @@ static void IOSRefreshRecentTapTree(UIView *view, IOSCarPlaySidebarActions *acti
 - (void)_setIsFirstTouchForView:(BOOL)first;
 @end
 
-static const char *const kRuntimePanelTouchPath = "/private/var/tmp/runtime-panel-touch";
 static UIWindow *gTouchWindow;
 static UIEvent *gTouchEvent;
 static UITouch *gTouch;
 static CGPoint gTouchStartPoint;
 static NSString *gTouchRecentIdentifier;
-static uint64_t gTouchOffset;
-static dispatch_source_t gTouchTimer;
 static char kSidebarActionsKey;
 static char kSidebarRecentContainerKey;
 static char kSidebarDockProviderKey;
@@ -980,30 +1012,18 @@ static void IOSCarPlayInjectTouch(uint32_t phase, uint32_t finger, float nx, flo
 
 static void IOSCarPlayTouchStart(UIWindow *window) {
     gTouchWindow = window;
-    int fd = open(kRuntimePanelTouchPath, O_CREAT | O_TRUNC | O_RDWR, 0644);
-    if (fd >= 0) close(fd);
-    gTouchOffset = 0;
-    if (gTouchTimer) return;
-    gTouchTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
-    dispatch_source_set_timer(gTouchTimer, dispatch_time(DISPATCH_TIME_NOW, 0), 16 * NSEC_PER_MSEC, 4 * NSEC_PER_MSEC);
-    dispatch_source_set_event_handler(gTouchTimer, ^{
-        int tfd = open(kRuntimePanelTouchPath, O_RDONLY);
-        if (tfd < 0) return;
-        struct stat st;
-        if (fstat(tfd, &st) != 0 || st.st_size <= 0) { close(tfd); return; }
-        if ((uint64_t)st.st_size < gTouchOffset) gTouchOffset = 0;
-        while (gTouchOffset + 16 <= (uint64_t)st.st_size) {
-            struct __attribute__((packed)) { uint32_t finger, phase; float x, y; } record;
-            ssize_t got = pread(tfd, &record, sizeof record, (off_t)gTouchOffset);
-            if (got != (ssize_t)sizeof record) break;
-            gTouchOffset += sizeof record;
-            if (record.finger < 5 && record.phase <= 3) {
-                IOSCarPlayInjectTouch(record.phase, record.finger, record.x, record.y, 0);
-            }
+    runtimePanelStart(^(uint32_t phase, uint32_t finger, float x, float y) {
+        IOSCarPlayInjectTouch(phase, finger, x, y, 0);
+    }, ^{
+        if (gTouch && gTouchEvent) {
+            [gTouch setPhase:UITouchPhaseCancelled];
+            [UIApplication.sharedApplication sendEvent:gTouchEvent];
+            [gTouchEvent _removeTouch:gTouch];
         }
-        close(tfd);
+        gTouch = nil;
+        gTouchEvent = nil;
+        gTouchRecentIdentifier = nil;
     });
-    dispatch_resume(gTouchTimer);
 }
 
 static void IOSPopulateRecentButtons(UIView *recentContainer, IOSCarPlayDockIconProvider *provider,
@@ -1805,6 +1825,7 @@ static double CRMapLatFromY(double y, double n) {
 @property (nonatomic, strong) UILabel *statusLabel;
 @property (nonatomic, strong) UILabel *creditLabel;
 @property (nonatomic, assign) BOOL loadedAnyTile;
+@property (nonatomic, copy) NSString *tileURLTemplate;
 @end
 
 @implementation CRMapTileView
@@ -1840,7 +1861,10 @@ static double CRMapLatFromY(double y, double n) {
         _statusLabel.layer.masksToBounds = YES;
         [self addSubview:_statusLabel];
         _creditLabel = [[UILabel alloc] initWithFrame:CGRectZero];
-        _creditLabel.text = @"高德地图";
+        NSDictionary *source = [NSDictionary dictionaryWithContentsOfFile:
+            @"/private/var/mobile/Library/Preferences/dev.iosruntime.carplay-map.plist"];
+        _tileURLTemplate = [source[@"TileURLTemplate"] isKindOfClass:NSString.class] ? source[@"TileURLTemplate"] : nil;
+        _creditLabel.text = [source[@"Attribution"] isKindOfClass:NSString.class] ? source[@"Attribution"] : @"";
         _creditLabel.font = [UIFont systemFontOfSize:9 weight:UIFontWeightMedium];
         _creditLabel.textColor = [UIColor colorWithWhite:0.2 alpha:0.75];
         _creditLabel.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.55];
@@ -1862,7 +1886,9 @@ static double CRMapLatFromY(double y, double n) {
     [super layoutSubviews];
     self.statusLabel.frame = CGRectMake((self.bounds.size.width - 96) / 2.0,
                                         (self.bounds.size.height - 26) / 2.0, 96, 26);
-    self.creditLabel.frame = CGRectMake(8, self.bounds.size.height - 22, 46, 14);
+    CGFloat creditWidth = MIN(MAX(46, [self.creditLabel sizeThatFits:CGSizeMake(CGFLOAT_MAX, 14)].width + 8),
+                              MAX(0, self.bounds.size.width - 16));
+    self.creditLabel.frame = CGRectMake(8, self.bounds.size.height - 22, creditWidth, 14);
     [self updateTileLayout];
 }
 - (void)setUserLocation:(CLLocation *)location {
@@ -1881,6 +1907,11 @@ static double CRMapLatFromY(double y, double n) {
     if (width <= 1 || height <= 1) return;
     if (!CLLocationCoordinate2DIsValid(self.centerCoordinate) || (self.centerCoordinate.latitude == 0 && self.centerCoordinate.longitude == 0)) {
         self.locationMarker.hidden = YES;
+        return;
+    }
+    if (!self.tileURLTemplate.length) {
+        self.locationMarker.hidden = self.userLocation == nil;
+        self.locationMarker.center = CGPointMake(width / 2.0, height / 2.0);
         return;
     }
     double n = pow(2.0, (double)[self tileZoom]);
@@ -1914,9 +1945,13 @@ static double CRMapLatFromY(double y, double n) {
                 if ([self.loadingTiles containsObject:key]) continue;
                 if (failed && [now timeIntervalSinceDate:failed] < 8.0) continue;
                 [self.loadingTiles addObject:key];
-                NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:
-                    @"https://webrd0%d.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=1&style=8&x=%ld&y=%ld&z=%ld",
-                    1 + (int)((wrappedX + ty) % 4), (long)wrappedX, (long)ty, (long)[self tileZoom]]];
+                NSString *address = [self.tileURLTemplate stringByReplacingOccurrencesOfString:@"{x}"
+                    withString:[NSString stringWithFormat:@"%ld", (long)wrappedX]];
+                address = [address stringByReplacingOccurrencesOfString:@"{y}"
+                    withString:[NSString stringWithFormat:@"%ld", (long)ty]];
+                address = [address stringByReplacingOccurrencesOfString:@"{z}"
+                    withString:[NSString stringWithFormat:@"%ld", (long)[self tileZoom]]];
+                NSURL *url = [NSURL URLWithString:address];
                 if (!url) { [self.loadingTiles removeObject:key]; continue; }
                 __weak CRMapTileView *weakSelf = self;
                 [[self.session dataTaskWithURL:url completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
@@ -1931,7 +1966,7 @@ static double CRMapLatFromY(double y, double n) {
                             strong.failedTiles[key] = nil;
                             if (!strong.loadedAnyTile) {
                                 strong.loadedAnyTile = YES;
-                                strong.creditLabel.hidden = NO;
+                                strong.creditLabel.hidden = !strong.creditLabel.text.length;
                                 report(@"widget.map.tile.loaded");
                             }
                             UIImageView *tileView = strong.tileViews[key];
@@ -2412,9 +2447,7 @@ static void IOSInstallCarPlayWidgets(UIViewController *root) {
             bottomContainer.bounds.size.width, bottomContainer.bounds.size.height]);
 }
 
-static NSString *const kIOSDesktopReadyPath = @"/private/var/tmp/runtime-carplay-desktop.ready";
 static void IOSMarkDesktopReady(void) {
-    [[NSFileManager defaultManager] createFileAtPath:kIOSDesktopReadyPath contents:[NSData data] attributes:nil];
     report(@"desktop.ready");
 }
 
@@ -2733,7 +2766,6 @@ static void attachDashboard(UIWindowScene *scene) {
     static BOOL attached;
     if (attached) return;
     attached = YES;
-    [[NSFileManager defaultManager] removeItemAtPath:kIOSDesktopReadyPath error:NULL];
     @try {
         void *handle = dlopen("/System/Library/PrivateFrameworks/DashBoard.framework/DashBoard", RTLD_NOW | RTLD_GLOBAL);
         if (!handle) {

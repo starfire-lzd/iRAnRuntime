@@ -13,6 +13,7 @@ void init_input();
 
 // Built-in panel geometry reported by IOMobileFramebufferShim and touch rim detection
 // (defaults to iPhone14,7: 1170 x 2532 at 460 ppi; overridable with --panel WxH[@PPI]).
+extern bool g_barometer;
 extern uint32_t g_panel_width;
 extern uint32_t g_panel_height;
 extern uint32_t g_panel_ppi;

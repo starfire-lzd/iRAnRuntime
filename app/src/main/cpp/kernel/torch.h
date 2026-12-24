@@ -6,14 +6,15 @@
 // Guest processes open /dev/idroid-torch to read status updates (16-byte 'IDTS' records) and
 // write on/off + brightness requests (12-byte 'IDTR' records).
 #pragma once
+#include "hostlink/protocol.h"
 #include <atomic>
 #include <cstdint>
 
 namespace idroid::torch {
 
 inline constexpr char kDevice[] = "/dev/idroid-torch";
-inline constexpr uint32_t kRequestMagic = 0x52544449;  // 'IDTR'
-inline constexpr uint32_t kStatusMagic = 0x53544449;   // 'IDTS'
+inline constexpr uint32_t kRequestMagic = HL_TORCH_REQUEST_MAGIC;  // 'IDTR'
+inline constexpr uint32_t kStatusMagic = HL_TORCH_STATUS_MAGIC;   // 'IDTS'
 
 inline constexpr uint32_t kRequestOff = 0;      // explicit guest off
 inline constexpr uint32_t kRequestOn = 1;       // turn on at level

@@ -1,0 +1,161 @@
+{
+  "constants": {},
+  "messages": [
+    {
+      "name": "BatteryReport",
+      "fields": [
+        {
+          "name": "magic",
+          "type": "u32",
+          "equal": "HL_BATTERY_MAGIC"
+        },
+        {
+          "name": "percent",
+          "type": "i32"
+        },
+        {
+          "name": "status",
+          "type": "i32"
+        },
+        {
+          "name": "plugged",
+          "type": "i32"
+        },
+        {
+          "name": "present",
+          "type": "i32"
+        },
+        {
+          "name": "temperature",
+          "type": "i32"
+        },
+        {
+          "name": "voltage",
+          "type": "i32"
+        },
+        {
+          "name": "current",
+          "type": "i32"
+        },
+        {
+          "name": "charge",
+          "type": "i32"
+        },
+        {
+          "name": "cycles",
+          "type": "i32"
+        }
+      ]
+    },
+    {
+      "name": "LocationReport",
+      "fields": [
+        {
+          "name": "magic",
+          "type": "u32",
+          "equal": "HL_LOCATION_MAGIC"
+        },
+        {
+          "name": "latitude",
+          "type": "f64"
+        },
+        {
+          "name": "longitude",
+          "type": "f64"
+        },
+        {
+          "name": "altitude",
+          "type": "f32"
+        },
+        {
+          "name": "horizontalAccuracy",
+          "type": "f32"
+        },
+        {
+          "name": "verticalAccuracy",
+          "type": "f32"
+        },
+        {
+          "name": "speed",
+          "type": "f32"
+        },
+        {
+          "name": "course",
+          "type": "f32"
+        },
+        {
+          "name": "bootTimeNanos",
+          "type": "u64"
+        }
+      ]
+    },
+    {
+      "name": "TorchRequest",
+      "fields": [
+        {
+          "name": "magic",
+          "type": "u32",
+          "equal": "HL_TORCH_REQUEST_MAGIC"
+        },
+        {
+          "name": "operation",
+          "type": "u32"
+        },
+        {
+          "name": "level",
+          "type": "f32"
+        }
+      ]
+    },
+    {
+      "name": "TorchStatus",
+      "fields": [
+        {
+          "name": "magic",
+          "type": "u32",
+          "equal": "HL_TORCH_STATUS_MAGIC"
+        },
+        {
+          "name": "flags",
+          "type": "u32"
+        },
+        {
+          "name": "maxStrength",
+          "type": "u32"
+        },
+        {
+          "name": "level",
+          "type": "f32"
+        }
+      ]
+    },
+    {
+      "name": "Volume",
+      "fields": [
+        {
+          "name": "magic",
+          "type": "u32",
+          "equal": "HL_VOLUME_MAGIC"
+        },
+        {
+          "name": "level",
+          "type": "f32"
+        }
+      ]
+    },
+    {
+      "name": "VolumeReplay",
+      "fields": [
+        {
+          "name": "magic",
+          "type": "u32",
+          "equal": "HL_VOLUME_REPLAY_MAGIC"
+        },
+        {
+          "name": "level",
+          "type": "f32"
+        }
+      ]
+    }
+  ]
+}

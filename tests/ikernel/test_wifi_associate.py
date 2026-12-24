@@ -185,7 +185,7 @@ int main(){
             body += enqueue + '\nSys associate(const Req& req){switch(20){\n' + handler
             body += 'return Sys::ok();\n}}return Sys::fail(99);}\n' + '\nSys unknown_set(const Req& req){switch(999){' + unknown + '}return Sys::fail(99); }\n' + checks
             (root / 'check.cpp').write_text(body)
-            subprocess.run(['c++', '-std=c++17', '-pthread', str(root / 'check.cpp'), '-o', str(root / 'check')], check=True)
+            subprocess.run(['c++', '-std=c++17', '-I', str(KERNEL), '-pthread', str(root / 'check.cpp'), '-o', str(root / 'check')], check=True)
             subprocess.run([str(root / 'check')], check=True)
 
 

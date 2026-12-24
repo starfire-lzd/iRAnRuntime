@@ -8,6 +8,8 @@
 //
 // (the app's package carries it as lib/arm64-v8a/libdisplayrelay.so, a file any user may run).
 // It connects to the app's socket and ends when either side does.
+#include "../ipc/unix.h"
+#include "../ipc/descriptor.h"
 #include <errno.h>
 #include <poll.h>
 #include <stddef.h>
@@ -29,12 +31,8 @@ static ssize_t retry_release(int from, int to, char* data, ssize_t size, struct 
   struct DisplayPacket packet;
   memcpy(&packet, data, sizeof packet);
   if (packet.magic != kDisplayReleased || packet.b != kDisplayReleaseFence) return -1;
-  struct cmsghdr* c = CMSG_FIRSTHDR(msg);
-  if (!c || c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS ||
-      c->cmsg_len != CMSG_LEN(sizeof(int)) || CMSG_NXTHDR(msg, c))
-    return -1;
   int fence;
-  memcpy(&fence, CMSG_DATA(c), sizeof fence);
+  if (!idroid_ipc_fds_single(msg, &fence)) return -1;
   // Closing either connection must wake the relay even if the fence never signals.
   struct pollfd wait[] = {{fence, POLLIN, 0}, {to, POLLRDHUP, 0}, {from, POLLRDHUP, 0}};
   int ready;
@@ -71,15 +69,7 @@ static int carry(int from, int to) {
     while (sent < 0 && errno == EINTR);
     if (sent < 0) sent = retry_release(from, to, data, n, &msg);
   }
-  for (struct cmsghdr* c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
-    if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) continue;
-    int count = (int)((c->cmsg_len - CMSG_LEN(0)) / sizeof(int));
-    for (int i = 0; i < count; ++i) {
-      int fd;
-      memcpy(&fd, CMSG_DATA(c) + i * sizeof(int), sizeof fd);
-      close(fd);
-    }
-  }
+  idroid_ipc_fds_close(&msg);
   return sent == n;
 }
 
@@ -89,15 +79,10 @@ int main(int argc, char** argv) {
     return 2;
   }
   int host = atoi(argv[1]);
-  struct sockaddr_un sa = {0};
-  sa.sun_family = AF_UNIX;
-  const size_t n = strlen(IDROID_DISPLAY_LINK_NAME);
-  memcpy(sa.sun_path + 1, IDROID_DISPLAY_LINK_NAME, n);
-  const socklen_t length = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + n);
   for (;;) {  // until the app is there, for as long as the host is
     int app = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
     if (app < 0) return 1;
-    if (connect(app, (struct sockaddr*)&sa, length) == 0) {
+    if (idroid_ipc_unix_connect(app, "@" IDROID_DISPLAY_LINK_NAME) == 0) {
       struct pollfd p[2] = {{host, POLLIN, 0}, {app, POLLIN, 0}};
       int up = 1;
       while (up) {

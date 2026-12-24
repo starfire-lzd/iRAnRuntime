@@ -16,11 +16,12 @@ RVG_COMMITTED_METALLIBS=1 ANDROID_NDK="$sdk/ndk/$ndk" IDROID_GPU_SRC="$sources" 
 runtime="$repo/tools/gpu/build/gpu/dist"
 compiler="$sdk/ndk/$ndk/toolchains/llvm/prebuilt/darwin-x86_64/bin/aarch64-linux-android33-clang++"
 mkdir -p "$output"
+rm -f "$output"/*.so
 "$compiler" -std=c++17 -O2 -g -Wall -Wextra -Werror -Wno-unused-parameter \
     -I "$sources/reims-vgpu/crates/reims-vgpu-c/include" \
     -I "$sources/reims-vgpu/crates/reims-vgpu-graphics/include" \
     -I "$sources/reims-vgpu/guest/kext/src" -I "$repo/tools/gpu/kernel" \
-    "$repo/tools/gpu/gpu/host/gpu-host.cpp" -o "$output/libamapgpu.so" \
+    "$repo/tools/gpu/gpu/host/gpu-host.cpp" -o "$output/libruntimegpu.so" \
     -L "$runtime/lib" -lreims_vgpu -lmediandk -lnativewindow -landroid -static-libstdc++ \
     -Wl,-rpath,'$ORIGIN'
 cp "$runtime/lib/libreims_vgpu.so" "$output/"

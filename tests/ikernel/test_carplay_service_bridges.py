@@ -16,18 +16,36 @@ class CarplayServiceBridgesTest(unittest.TestCase):
         self.assertIn('elif [[ $mode == carplay ||', script)
 
     def test_headless_lifecycle(self):
-        java = (ROOT / 'app/src/debug/java/dev/iosruntime/ikernel/NativePanelActivity.java').read_text()
+        java = (ROOT / 'app/src/main/java/dev/iosruntime/ikernel/NativePanelActivity.java').read_text()
         self.assertLess(java.index('if (getIntent().getBooleanExtra("carplay_bridges_only"'), java.index('panel = new PanelView()'))
         self.assertIn('previousBridges != intent.getBooleanExtra', java)
         self.assertIn('unregisterReceiver(bridgeStop)', java)
-        self.assertIn('bridge.close()', java)
-        self.assertIn('bt.close()', java)
+        self.assertIn('private final HostDevices devices = new HostDevices()', java)
+        self.assertIn('wirelessDevices.start(wifiBridge)', java)
+        self.assertIn('wirelessDevices.start(bluetoothBridge)', java)
+        self.assertIn('devices.start(panelLink)', java)
+        self.assertIn('devices.close()', java)
+        self.assertIn('wirelessDevices.close()', java)
+        self.assertIn('devices.start(locationBridge)', java)
+        self.assertIn('locationBridge.resume(this)', java)
+        self.assertIn('locationBridge.pause(this)', java)
+        wireless = java.split('private void startCarplayBridges()')[1].split('@Override')[0]
+        self.assertIn('new HostDevices()', wireless)
+        self.assertNotIn('new AudioLink(', wireless)
+        self.assertIn('if (!bundled) devices.start(new AudioLink(endpoints.path("audio")))', java)
+        service = (ROOT / 'app/src/main/java/dev/iosruntime/ikernel/RuntimeService.java').read_text()
+        self.assertEqual(service.count('new AudioLink('), 1)
+        self.assertIn('devices.start(new AudioLink(endpoints.path("audio")));', service)
+        self.assertLess(service.index('new AudioLink('), service.index('guest.waitFor()'))
+        self.assertIn('Manifest.permission.BLUETOOTH_CONNECT', wireless)
+        self.assertIn('android.permission.NEARBY_WIFI_DEVICES', wireless)
+        self.assertIn('Manifest.permission.ACCESS_FINE_LOCATION', wireless)
 
     def test_location_foreground_bridge_lifetime(self):
-        java = (ROOT / 'app/src/debug/java/dev/iosruntime/ikernel/NativePanelActivity.java').read_text()
+        java = (ROOT / 'app/src/main/java/dev/iosruntime/ikernel/NativePanelActivity.java').read_text()
         create = java.split('public void onCreate(Bundle state)')[1].split('private void startCarplayBridges')[0]
         headless = create.split('if (getIntent().getBooleanExtra("carplay_bridges_only", false))')[1].split('getWindow()')[0]
-        self.assertNotIn('startCarplayBridges(port)', headless)
+        self.assertNotIn('startCarplayBridges()', headless)
         self.assertNotIn('moveTaskToBack', headless)
         resume = java.split('@Override protected void onResume()')[1].split('@Override protected void onPause()')[0]
         self.assertIn('ACCESS_FINE_LOCATION', resume)
@@ -37,12 +55,17 @@ class CarplayServiceBridgesTest(unittest.TestCase):
         self.assertLess(connected.index('.isReady()'), connected.index('startCarplayBridges('))
         self.assertLess(connected.index('startCarplayBridges('), connected.index('moveTaskToBack(true)'))
         destroy = java.split('@Override protected void onDestroy()')[1]
-        self.assertLess(destroy.index('bridge.close()'), destroy.index('unbindService(bridgeLocationConnection)'))
-        self.assertLess(destroy.index('bt.close()'), destroy.index('unbindService(bridgeLocationConnection)'))
+        self.assertLess(destroy.index('stopped = true'), destroy.index('devices.close()'))
+        self.assertLess(destroy.index('devices.close()'), destroy.index('unbindService(bridgeLocationConnection)'))
+        self.assertLess(destroy.index('devices.close()'), destroy.index('bluetoothBridge = null'))
+        permission = java.split('public void onRequestPermissionsResult(')[1].split('@Override protected void onDestroy()')[0]
+        self.assertIn('bridge.hasConnectPermission()', permission)
+        self.assertIn('wirelessDevices.start(bridge)', permission)
+        self.assertNotIn('bridge.start()', permission)
 
     def test_location_service_is_debug_scoped_and_separate(self):
         manifest = (ROOT / 'app/src/debug/AndroidManifest.xml').read_text()
-        service = (ROOT / 'app/src/debug/java/dev/iosruntime/ikernel/CarplayBridgeLocationService.java').read_text()
+        service = (ROOT / 'app/src/main/java/dev/iosruntime/ikernel/CarplayBridgeLocationService.java').read_text()
         self.assertIn('android.permission.FOREGROUND_SERVICE_LOCATION', manifest)
         self.assertNotIn('android.permission.POST_NOTIFICATIONS', manifest)
         self.assertNotIn('manager.areNotificationsEnabled()', service)
@@ -51,7 +74,7 @@ class CarplayServiceBridgesTest(unittest.TestCase):
         self.assertIn('ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION', service)
         self.assertIn('startForeground(2,', service)
         self.assertIn('stopForeground(STOP_FOREGROUND_REMOVE)', service)
-        self.assertNotIn('AmapRuntimeService', service)
+        self.assertNotIn('RuntimeService', service)
         self.assertNotIn('PendingIntent', service)
         self.assertNotIn('ACCESS_BACKGROUND_LOCATION', manifest)
         self.assertNotIn('CarplayBridgeLocationService', (ROOT / 'app/src/main/AndroidManifest.xml').read_text())

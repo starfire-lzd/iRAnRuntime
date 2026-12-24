@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include "../ipc/unix.h"
+#include "../ipc/descriptor.h"
 #include "gpu.h"
+#include "proc.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -21,6 +24,7 @@
 #include <map>
 #include <mutex>
 #include <new>
+#include <vector>
 
 #include "fileport.h"
 #include "gpu_link.h"
@@ -101,8 +105,7 @@ bool g_present = false;
 constexpr int kMaxKept = 16;
 char g_kept[kMaxKept][64];
 int g_nkept = 0;
-const char* g_allowed[kMaxKept];
-int g_nallowed = 0;
+std::vector<const char*> g_allowed;
 Record g_record;
 std::vector<uint8_t> g_info;  // the device info, then the video caps
 
@@ -273,13 +276,7 @@ void note_call(uint32_t selector, int32_t result, uint64_t now_us, uint64_t us) 
 }
 
 bool connect_host(int fd) {
-  sockaddr_un addr{};
-  addr.sun_family = AF_UNIX;
-  const size_t len = g_host.size();
-  memcpy(addr.sun_path, g_host.data(), len);
-  if (g_host[0] == '@') addr.sun_path[0] = 0;  // the abstract namespace
-  return connect(fd, reinterpret_cast<sockaddr*>(&addr),
-                 static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + len)) == 0;
+  return idroid_ipc_unix_connect(fd, g_host.c_str()) == 0;
 }
 
 int dial() {
@@ -326,8 +323,7 @@ bool exchange(int fd, const gpulink::Request& rq, const void* struct_in, gpulink
   while (n < 0 && errno == EINTR);
   if (n < 0) return false;  // No control message was received.
   int got = -1;
-  for (cmsghdr* cm = CMSG_FIRSTHDR(&reply); cm; cm = CMSG_NXTHDR(&reply, cm))
-    if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS) memcpy(&got, CMSG_DATA(cm), sizeof got);
+  idroid_ipc_fds_take(&reply, &got, 1);
   bool ok = n >= static_cast<ssize_t>(sizeof rp) && (reply.msg_flags & MSG_TRUNC) == 0;
   if (ok) {
     memcpy(&rp, recv_buf, sizeof rp);
@@ -663,7 +659,9 @@ bool use_record(const char* host_path) {
 
 bool use_host(const char* socket_path) {
   g_host = socket_path;
-  if (g_host.empty() || g_host.size() >= sizeof(sockaddr_un{}.sun_path)) {
+  sockaddr_un address{};
+  socklen_t address_length;
+  if (idroid_ipc_unix_address(socket_path, &address, &address_length) != 0) {
     logf("ikernel: --gpu %s: not a socket's name", socket_path);
     g_host.clear();
     return false;
@@ -759,16 +757,16 @@ void keep_from(const char* program) {
 }
 
 void allow_only(const char* program) {
-  if (g_nallowed < kMaxKept) g_allowed[g_nallowed++] = program;
+  g_allowed.push_back(program);
 }
 
-bool restricted() { return g_nallowed != 0; }
+bool restricted() { return !g_allowed.empty(); }
 
 bool kept_from(const char* program) {
   for (int i = 0; i < g_nkept; ++i)
     if (strcmp(g_kept[i], program) == 0) return true;
-  for (int i = 0; i < g_nallowed; ++i)
-    if (strcmp(g_allowed[i], program) == 0) return false;
+  for (const char* allowed : g_allowed)
+    if (strcmp(allowed, program) == 0) return false;
   return restricted();
 }
 
@@ -778,6 +776,7 @@ bool kept_from_here() {
 }
 
 int32_t open(uint32_t type) {
+  if (!proc::gpu_execution_allowed()) return static_cast<int32_t>(0xe00002e2);
   if (!g_present) return kIOReturnUnsupported;
   if (type == kRgfxClient) {
     std::lock_guard<std::mutex> hold(g_lock);
@@ -875,6 +874,10 @@ int32_t method(uint32_t type, uint32_t selector, std::span<const uint64_t> in,
                const std::string& struct_in, uint64_t struct_out_max, std::span<uint64_t> out,
                std::vector<uint8_t>& struct_out) {
   struct_out.clear();
+  if (type == kRgfxClient && selector != kRgfxSelFree &&
+      selector != kRgfxSelWaitCompletions && selector != kRgfxSelFeatures &&
+      selector != kRgfxSelDeviceInfo && !proc::gpu_execution_allowed())
+    return static_cast<int32_t>(0xe00002e2);
   if (!g_present) return kIOReturnUnsupported;
 
   if (type != kRgfxClient) {

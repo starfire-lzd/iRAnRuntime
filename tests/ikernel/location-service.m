@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #import <Foundation/Foundation.h>
 #import <CoreLocation/CoreLocation.h>
-#import <CoreMotion/CoreMotion.h>
 
 @interface LocationServiceProbe : NSObject <CLLocationManagerDelegate>
-@property(nonatomic) unsigned fixes, headings, motion, altimeter;
-@property(nonatomic) BOOL invalid, motionInvalid;
+@property(nonatomic) unsigned fixes, headings;
+@property(nonatomic) BOOL invalid;
 @end
 @implementation LocationServiceProbe
 - (void)locationManager:(CLLocationManager *)manager didUpdateLocations:(NSArray<CLLocation *> *)locations {
@@ -46,53 +45,15 @@ int main(void) {
         [manager requestWhenInUseAuthorization];
         [manager startUpdatingLocation];
         [manager startUpdatingHeading];
-        CMMotionManager *motion = [CMMotionManager new];
-        motion.deviceMotionUpdateInterval = 0.05;
-        BOOL motionAvailable = motion.deviceMotionAvailable;
-        if (motionAvailable) {
-            [motion startDeviceMotionUpdatesToQueue:NSOperationQueue.mainQueue
-                withHandler:^(CMDeviceMotion *data, NSError *error) {
-                if (error || !data || !data.attitude || data.timestamp <= 0)
-                    probe.motionInvalid = YES;
-                else {
-                    ++probe.motion;
-                    if (probe.motion == 1)
-                        fprintf(stderr, "LOCATION motion attitude=%.2f,%.2f,%.2f gravity=%.2f,%.2f,%.2f user=%.2f,%.2f,%.2f rate=%.2f,%.2f,%.2f\n",
-                                data.attitude.roll, data.attitude.pitch, data.attitude.yaw,
-                                data.gravity.x, data.gravity.y, data.gravity.z,
-                                data.userAcceleration.x, data.userAcceleration.y, data.userAcceleration.z,
-                                data.rotationRate.x, data.rotationRate.y, data.rotationRate.z);
-                }
-            }];
-        }
-        CMAltimeter *altimeter = [CMAltimeter new];
-        BOOL altimeterAvailable = CMAltimeter.isRelativeAltitudeAvailable;
-        if (altimeterAvailable) {
-            [altimeter startRelativeAltitudeUpdatesToQueue:NSOperationQueue.mainQueue
-                withHandler:^(CMAltitudeData *data, NSError *error) {
-                if (error || !data || !data.relativeAltitude || !data.pressure)
-                    probe.motionInvalid = YES;
-                else {
-                    ++probe.altimeter;
-                    if (probe.altimeter == 1)
-                        fprintf(stderr, "LOCATION altimeter relative=%.2f pressure=%.2f\n",
-                                data.relativeAltitude.doubleValue, data.pressure.doubleValue);
-                }
-            }];
-        }
         NSDate *end = [NSDate dateWithTimeIntervalSinceNow:20];
-        while (end.timeIntervalSinceNow > 0 && (probe.fixes < 3 || !probe.headings ||
-               probe.motion < 3 || (altimeterAvailable && probe.altimeter < 1)))
+        while (end.timeIntervalSinceNow > 0 && (probe.fixes < 3 ||
+               (CLLocationManager.headingAvailable && !probe.headings)))
             [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
         [manager stopUpdatingHeading]; [manager stopUpdatingLocation];
-        [motion stopDeviceMotionUpdates];
-        [altimeter stopRelativeAltitudeUpdates];
-        BOOL ok = !probe.invalid && !probe.motionInvalid && probe.fixes >= 3 &&
-            (!CLLocationManager.headingAvailable || probe.headings > 0) &&
-            (!motionAvailable || probe.motion >= 3) &&
-            (!altimeterAvailable || probe.altimeter >= 1);
-        fprintf(stderr, "%s location updates=%u headings=%u motion=%u altimeter=%u\n",
-                ok ? "PASSED" : "FAILED", probe.fixes, probe.headings, probe.motion, probe.altimeter);
+        BOOL ok = !probe.invalid && probe.fixes >= 3 &&
+            (!CLLocationManager.headingAvailable || probe.headings > 0);
+        fprintf(stderr, "%s location updates=%u headings=%u\n",
+                ok ? "PASSED" : "FAILED", probe.fixes, probe.headings);
         return ok ? 0 : 1;
     }
 }

@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "running-board.h"
+#include "resource-policy.h"
+#include "catalog.h"
+#include "firmware.h"
+#include "../xpc/bootstrap.h"
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -13,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 #include <xpc/xpc.h>
 extern xpc_object_t xpc_create_from_plist(const void *, size_t);
@@ -47,13 +52,6 @@ typedef struct {
     Message message;
     mach_msg_max_trailer_t trailer;
 } Envelope;
-
-static bool trace_services(void) {
-    static int trace = -1;
-    if (trace < 0)
-        trace = getenv("RUNTIME_CARPLAY_TRACE_SERVICES") != NULL;
-    return trace == 1;
-}
 
 static void release(mach_port_t port) {
     if (MACH_PORT_VALID(port))
@@ -183,7 +181,7 @@ static int client(void) {
     return error ? 1 : 0;
 }
 
-static int spawn_managed(pid_t *pid, char **args, char **env, mach_port_t manager,
+static int spawn_program(pid_t *pid, const char *path, char **args, char **env, mach_port_t manager,
                          const Persona *persona) {
     posix_spawnattr_t attributes;
     int error = posix_spawnattr_init(&attributes);
@@ -199,11 +197,15 @@ static int spawn_managed(pid_t *pid, char **args, char **env, mach_port_t manage
             error = posix_spawnattr_set_persona_gid_np(&attributes, persona->gid);
     }
     if (!error)
-        error = posix_spawn(pid, args[0], NULL, &attributes, args, env);
+        error = posix_spawn(pid, path, NULL, &attributes, args, env);
     posix_spawnattr_destroy(&attributes);
     if (error)
         fprintf(stderr, "RuntimeManager spawn %s: %s\n", args[0], strerror(error));
     return error;
+}
+
+static int spawn_managed(pid_t *pid, char **args, char **env, mach_port_t manager, const Persona *persona) {
+    return spawn_program(pid, args[0], args, env, manager, persona);
 }
 
 static int spawn_role(pid_t *pid, char *path, char *role, mach_port_t manager) {
@@ -223,12 +225,11 @@ static bool succeeded(int status) {
     return WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
-static void stop_child(pid_t pid) {
-    if (pid > 0) {
-        kill(pid, SIGKILL);
-        int status;
-        wait_child(pid, &status, 0);
-    }
+static int stop_child(pid_t pid) {
+    if (pid <= 0) return 0;
+    kill(pid, SIGKILL);
+    int status;
+    return wait_child(pid, &status, 0) == pid ? status : 1 << 8;
 }
 
 static int run_probe(char *path, mach_port_t manager) {
@@ -410,421 +411,302 @@ static int bootstrap_probe(const char *symbol) {
     return error != 0;
 }
 
-enum {
-    BOOTSTRAP_CHECK_IN = 0x400000ce,
-    BOOTSTRAP_LOOK_UP = 0x400000cf,
-    XPC_SERVICE_INFO = 0x400002ce,
-    XPC_EVENT_SNAPSHOT = 0x40000193,
-    XPC_EVENT_WATCH = 0x10000196,
-    XPC_SERVICE_LOOK_UP = 0x40000324,
-    XPC_SERVICE_CHECK_IN = 0x40000325,
-    XPC_REPLY = 0x20000000,
-    XPC_MAGIC = 0x40585043,
-    XPC_VERSION = 5,
-    XPC_DICTIONARY = 0xf000,
-    XPC_ARRAY = 0xe000,
-    XPC_BOOL = 0x2000,
-    XPC_UINT64 = 0x4000,
-    XPC_INT64 = 0x3000,
-    XPC_STRING = 0x9000,
-    XPC_UUID = 0xa000,
-    XPC_MACH_SEND = 0xd000,
-    XPC_MACH_RECEIVE = 0x15000,
-    BOOTSTRAP_NAME_IN_USE = 1101,
-    BOOTSTRAP_UNKNOWN_SERVICE = 1102,
-};
-
-typedef struct {
-    mach_msg_header_t header;
-    mach_msg_body_t body;
-    mach_msg_port_descriptor_t port;
-    unsigned char data[8192];
-} NativeMessage;
-
-static uint32_t wire_u32(const unsigned char *bytes) {
-    uint32_t value;
-    memcpy(&value, bytes, sizeof value);
-    return value;
+static const FirmwareJob *service_job(const Service *service) {
+    return service->provider;
 }
 
-static bool matches_field(const NativeMessage *message, const char *field, uint32_t kind, const void *expected) {
-    size_t offset = sizeof message->header;
-    if (message->header.msgh_bits & MACH_MSGH_BITS_COMPLEX) {
-        if (message->body.msgh_descriptor_count != 1 || message->port.type != MACH_MSG_PORT_DESCRIPTOR)
-            return false;
-        offset += sizeof message->body + sizeof message->port;
-    }
-    if (message->header.msgh_size < offset + 20)
-        return false;
-    const unsigned char *cursor = (const unsigned char *)message + offset;
-    const unsigned char *end = (const unsigned char *)message + message->header.msgh_size;
-    if (wire_u32(cursor) != XPC_MAGIC || wire_u32(cursor + 4) != XPC_VERSION ||
-        wire_u32(cursor + 8) != XPC_DICTIONARY || wire_u32(cursor + 12) != (size_t)(end - cursor - 16))
-        return false;
-    uint32_t count = wire_u32(cursor + 16);
-    cursor += 20;
-    for (uint32_t i = 0; i < count && cursor < end; ++i) {
-        const unsigned char *zero = memchr(cursor, 0, end - cursor);
-        if (!zero)
-            return false;
-        const char *key = (const char *)cursor;
-        size_t width = ((size_t)(zero - cursor) + 4) & ~(size_t)3;
-        if ((size_t)(end - cursor) < width + 4)
-            return false;
-        cursor += width;
-        uint32_t type = wire_u32(cursor);
-        cursor += 4;
-        switch (type) {
-        case XPC_BOOL:
-        case XPC_UINT64:
-        case XPC_INT64:
-            width = type == XPC_BOOL ? 4 : 8;
-            if (type == kind && !strcmp(key, field))
-                return width <= (size_t)(end - cursor) && !memcmp(cursor, expected, width);
-            break;
-        case XPC_UUID:
-            width = 16;
-            break;
-        case XPC_MACH_SEND:
-        case XPC_MACH_RECEIVE:
-            width = 0;
-            break;
-        case XPC_STRING: {
-            if (end - cursor < 4)
-                return false;
-            size_t length = wire_u32(cursor);
-            cursor += 4;
-            width = (length + 3) & ~(size_t)3;
-            if (kind == XPC_STRING && !strcmp(key, field))
-                return width <= (size_t)(end - cursor) && length == strlen(expected) + 1 &&
-                       memcmp(cursor, expected, length) == 0;
-            break;
-        }
-        default:
-            return false;
-        }
-        if (width > (size_t)(end - cursor))
-            return false;
-        cursor += width;
-    }
-    return false;
-}
-
-static bool matches_string(const NativeMessage *message, const char *field, const char *expected) {
-    return matches_field(message, field, XPC_STRING, expected);
-}
-
-static unsigned char *xpc_field(unsigned char *out, const char *key, uint32_t type) {
-    size_t length = strlen(key) + 1;
-    memcpy(out, key, length);
-    out += (length + 3) & ~(size_t)3;
-    memcpy(out, &type, sizeof type);
-    return out + sizeof type;
-}
-
-static unsigned char *xpc_number(unsigned char *out, const char *key, uint32_t type, uint64_t value) {
-    out = xpc_field(out, key, type);
-    memcpy(out, &value, sizeof value);
-    return out + sizeof value;
-}
-
-static kern_return_t send_native_reply(NativeMessage *message, unsigned char *data,
-                                        const unsigned char *out, uint32_t count) {
-    uint32_t dictionary_size = (uint32_t)(out - data) - 16;
-    const uint32_t dictionary[] = {XPC_MAGIC, XPC_VERSION, XPC_DICTIONARY, dictionary_size, count};
-    memcpy(data, dictionary, sizeof dictionary);
-    message->header.msgh_size = (mach_msg_size_t)(out - (unsigned char *)message);
-    kern_return_t result_code = mach_msg(&message->header, MACH_SEND_MSG | MACH_SEND_TIMEOUT,
-                                         message->header.msgh_size, 0, MACH_PORT_NULL,
-                                         RPC_TIMEOUT_MS, MACH_PORT_NULL);
-    if (result_code != KERN_SUCCESS)
-        release(message->header.msgh_remote_port);
-    return result_code;
-}
-
-static kern_return_t native_reply(mach_port_t destination, int error, mach_port_t port, bool check_in, const mach_msg_audit_trailer_t *audit) {
-    NativeMessage message = {0};
-    message.header.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0);
-    message.header.msgh_remote_port = destination;
-    message.header.msgh_id = XPC_REPLY;
-    size_t offset = sizeof message.header;
-    if (port) {
-        message.header.msgh_bits |= MACH_MSGH_BITS_COMPLEX;
-        message.body.msgh_descriptor_count = 1;
-        message.port.name = port;
-        message.port.type = MACH_MSG_PORT_DESCRIPTOR;
-        message.port.disposition = check_in ? MACH_MSG_TYPE_MOVE_RECEIVE : MACH_MSG_TYPE_COPY_SEND;
-        offset += sizeof message.body + sizeof message.port;
-    }
-    unsigned char *data = (unsigned char *)&message + offset;
-    unsigned char *out = xpc_number(data + 20, "error", XPC_INT64, (uint64_t)error);
-    uint32_t count = 1;
-    if (port) {
-        out = xpc_field(out, "port", check_in ? XPC_MACH_RECEIVE : XPC_MACH_SEND);
-        ++count;
-    }
-    if (port && audit) {
-        out = xpc_number(out, "req_pid", XPC_UINT64, audit->msgh_audit.val[5]);
-        out = xpc_number(out, "rec_execcnt", XPC_UINT64, audit->msgh_audit.val[7]);
-        count += 2;
-    }
-    return send_native_reply(&message, data, out, count);
-}
-
-static unsigned char *put_string(unsigned char *out, const char *key, const char *value) {
-    out = xpc_field(out, key, XPC_STRING);
-    uint32_t size = (uint32_t)strlen(value) + 1;
-    memcpy(out, &size, sizeof size);
-    memcpy(out + 4, value, size);
-    return out + 4 + ((size + 3) & ~3u);
-}
-
-// libxpc asks launchd for its own embedded service configuration before check-in.
-static bool send_service_info(mach_port_t destination, const char *executable) {
-    const char *slash = strrchr(executable, '/');
-    if (!slash || slash - executable < 4 || strncmp(slash - 4, ".xpc", 4))
-        return false;
-    char path[PATH_MAX];
-    if (snprintf(path, sizeof path, "%.*s/Info.plist", (int)(slash - executable), executable) >= (int)sizeof path)
-        return false;
-    FILE *file = fopen(path, "rb");
-    if (!file) return false;
-    unsigned char bytes[16384];
-    size_t length = fread(bytes, 1, sizeof bytes, file);
-    fclose(file);
-    xpc_object_t plist = xpc_create_from_plist(bytes, length);
-    if (!plist) return false;
-    const char *identifier = xpc_dictionary_get_string(plist, "CFBundleIdentifier");
-    xpc_object_t config = xpc_dictionary_get_value(plist, "XPCService");
-    const char *type = config ? xpc_dictionary_get_string(config, "ServiceType") : NULL;
-    bool supported = identifier && type && strlen(identifier) + strlen(type) < 8000;
-    if (supported) {
-        NativeMessage reply = {0};
-        reply.header.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0);
-        reply.header.msgh_remote_port = destination;
-        reply.header.msgh_id = XPC_REPLY;
-        unsigned char *data = (unsigned char *)&reply + sizeof reply.header;
-        unsigned char *out = put_string(data + 20, "identifier", identifier);
-        unsigned char *nested = xpc_field(out, "xpcservice-dict", XPC_DICTIONARY);
-        out = put_string(nested + 8, "ServiceType", type);
-        uint32_t header[] = {(uint32_t)(out - nested - 4), 1};
-        memcpy(nested, header, sizeof header);
-        send_native_reply(&reply, data, out, 2);
-    }
-    xpc_release(plist);
-    return supported;
-}
-
-static kern_return_t send_event_snapshot(mach_port_t destination) {
-    NativeMessage message = {0};
-    message.header.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0);
-    message.header.msgh_remote_port = destination;
-    message.header.msgh_id = XPC_REPLY;
-    unsigned char *data = (unsigned char *)&message + sizeof message.header;
-    unsigned char *out = xpc_field(data + 20, "events", XPC_ARRAY);
-    const uint32_t empty_array[] = {sizeof(uint32_t), 0};
-    memcpy(out, empty_array, sizeof empty_array);
-    out = xpc_field(out + sizeof empty_array, "initial-load-completed", XPC_BOOL);
-    const uint32_t completed = 1;
-    memcpy(out, &completed, sizeof completed);
-    return send_native_reply(&message, data, out + sizeof completed, 2);
-}
-
-typedef struct PendingLookup {
-    mach_port_t sender;
-    mach_msg_audit_trailer_t audit;
-    struct PendingLookup *next;
-} PendingLookup;
-
-typedef struct {
-    char *name;
-    char *executable;
-    bool no_arguments;
-    bool autostart;
-    char **arguments;
-    size_t argument_count;
-    Persona persona;
-    pid_t pid;
-    mach_port_t port;
-    bool checked_in;
-    bool reset_at_close;
-    PendingLookup *pending;
-    mach_port_t notify_watch;
-    char *env[16];
-    size_t env_count;
-} Service;
+static Service *registry;
+static size_t registry_count;
+static bool stopping;
+static bool connected;
 
 static char **application_environment(const char *home, char *home_env, char *fixed_env, char *tmp_env,
                                       char **extra, size_t extra_count);
+static char **application_runtime_environment(const char *executable, const char *home,
+        char *home_env, char *fixed_env, char *tmp_env, char **extra, size_t extra_count, char **owned);
 
-static Service *find_service(Service *services, size_t count, const NativeMessage *message) {
-    for (size_t i = 0; i < count; ++i)
-        if (matches_string(message, "name", services[i].name))
-            return &services[i];
-    return NULL;
-}
-
-static void complete_lookups(Service *service, int error) {
-    while (service->pending) {
-        PendingLookup *lookup = service->pending;
-        service->pending = lookup->next;
-        native_reply(lookup->sender, error, error ? MACH_PORT_NULL : service->port,
-                     false, &lookup->audit);
-        free(lookup);
-    }
-}
-
-static int prepare_service(Service *service) {
-    service->port = new_port();
-    if (!service->port)
-        return 1;
-    if (mach_port_insert_right(mach_task_self(), service->port, service->port,
-                               MACH_MSG_TYPE_MAKE_SEND) == KERN_SUCCESS)
-        return 0;
-    mach_port_mod_refs(mach_task_self(), service->port, MACH_PORT_RIGHT_RECEIVE, -1);
-    service->port = MACH_PORT_NULL;
-    return 1;
-}
 
 static void reap_services(Service *services, size_t count) {
     for (size_t i = 0; i < count; ++i) {
         pid_t pid = services[i].pid;
         int status;
-        if (!pid || wait_child(pid, &status, WNOHANG) != pid)
+        if (!pid || pid == getpid() || wait_child(pid, &status, WNOHANG) != pid)
             continue;
         rb_exited(pid, status);
         for (size_t j = i; j < count; ++j) {
             Service *service = &services[j];
             if (service->pid != pid)
                 continue;
-            service->pid = 0;
-            release(service->notify_watch);
-            service->notify_watch = MACH_PORT_NULL;
-            if (service->port && !service->checked_in)
-                mach_port_mod_refs(mach_task_self(), service->port, MACH_PORT_RIGHT_RECEIVE, -1);
-            release(service->port);
-            service->port = MACH_PORT_NULL;
-            service->checked_in = false;
+            if (!stopping && service_job(service)->supervised) bootstrap_provider_exited(service);
+            else bootstrap_reset(service);
         }
     }
-}
-
-static bool same_provider(const Service *a, const Service *b) {
-    if (!a->no_arguments || !b->no_arguments || strcmp(a->executable, b->executable) ||
-        a->persona.id != b->persona.id || a->persona.uid != b->persona.uid ||
-        a->persona.gid != b->persona.gid || a->argument_count != b->argument_count)
-        return false;
-    for (size_t i = 1; i < a->argument_count; ++i)
-        if (strcmp(a->arguments[i], b->arguments[i]))
-            return false;
-    if (a->env_count != b->env_count)
-        return false;
-    for (size_t i = 0; i < a->env_count; ++i)
-        if (strcmp(a->env[i], b->env[i]))
-            return false;
-    return true;
 }
 
 static int activate_service(Service *service, Service *services, size_t count, mach_port_t manager) {
-    if (!service->executable || service->pid)
-        return 0;
-    char *args[] = {service->executable, service->no_arguments ? NULL : service->name, NULL};
-    char **arguments = service->arguments ? service->arguments : args;
-    char **env = environ;
-    char **extra_env = NULL;
-    if (service->env_count) {
-        char home_env[PATH_MAX], fixed_env[PATH_MAX], tmp_env[PATH_MAX];
-        extra_env = application_environment(NULL, home_env, fixed_env, tmp_env, service->env, service->env_count);
-        if (!extra_env)
-            return ENOMEM;
-        env = extra_env;
+    const FirmwareJob *job = service_job(service);
+    if (job->requires_device && !connected) return BOOTSTRAP_UNKNOWN_SERVICE;
+    if (service->pid) return 0;
+    if (stopping) return BOOTSTRAP_UNKNOWN_SERVICE;
+    if (!job->program) return 0;
+    for (size_t d = 0; d < job->dependency_count; ++d) {
+        size_t i = 0;
+        while (i < count && strcmp(service_job(&services[i])->label, job->dependencies[d])) ++i;
+        if (i == count) return BOOTSTRAP_UNKNOWN_SERVICE;
+        int error = activate_service(&services[i], services, count, manager);
+        if (error) return error;
     }
-    int spawn_error = spawn_managed(&service->pid, arguments, env, manager, &service->persona);
-    free(extra_env);
-    if (spawn_error) return BOOTSTRAP_UNKNOWN_SERVICE;
-    if (!strcmp(service->name, RB_SCENE_SERVICE) ||
-        !strcmp(service->name, "com.apple.frontboard.systemappservices"))
-        rb_started(RB_HOST, service->pid);
-    if (!strcmp(service->name, "com.apple.runningboard"))
-        rb_set_provider(service->pid);
-    for (size_t i = 0; i < count; ++i)
-        if (same_provider(service, &services[i]))
-            services[i].pid = service->pid;
+    char **extra = NULL;
+    if (job->environment_count) {
+        extra = application_environment(NULL, NULL, NULL, NULL, job->environment, job->environment_count);
+        if (!extra) return ENOMEM;
+    }
+    Persona persona = {job->persona.id, job->persona.uid, job->persona.gid};
+    int error = spawn_program(&service->pid, job->program, job->arguments, extra ?: environ, manager, &persona);
+    free(extra);
+    if (error) return BOOTSTRAP_UNKNOWN_SERVICE;
+    int role = RB_DAEMON;
+    fprintf(stderr, "RuntimeManager started %s pid=%d\n", job->label, service->pid);
+    for (size_t i = 0; i < count; ++i) {
+        if (service_job(&services[i]) != job) continue;
+        services[i].pid = service->pid;
+        if (!strcmp(services[i].name, RB_SCENE_SERVICE)) role = RB_HOST;
+        if (!strcmp(services[i].name, "com.apple.runningboard")) rb_set_provider(service->pid);
+    }
+    rb_started(role, service->pid);
     return 0;
 }
 
-static bool provider_port_died(const Service *service) {
-    if (!service->pid || !service->port || !service->checked_in)
-        return false;
-    mach_port_type_t type = 0;
-    return mach_port_type(mach_task_self(), service->port, &type) != KERN_SUCCESS ||
-           !(type & MACH_PORT_TYPE_SEND);
+static Application *applications;
+static size_t application_count;
+static Application desktop = {
+    .bundle = "com.apple.CarPlayApp", .app = "/Applications/CarPlay.app/CarPlay", .home = "/private/var/mobile"
+};
+static mach_port_t g_manager_port;
+static const Persona *app_persona;
+static struct {
+    pid_t pid;
+    mach_port_t reply;
+    RBRecord record;
+    Application *entries;
+    size_t count;
+    time_t deadline;
+} catalog_sync;
+
+static void catalog_reply(mach_port_t port, const RBRecord *record, int error) {
+    if (!port) return;
+    RBMessage response = {.header = {
+        .msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0),
+        .msgh_remote_port = port, .msgh_size = sizeof response, .msgh_id = RB_RESPONSE},
+        .record = *record, .error = error};
+    if (mach_msg(&response.header, MACH_SEND_MSG | MACH_SEND_TIMEOUT, sizeof response,
+            0, MACH_PORT_NULL, 0, MACH_PORT_NULL) != KERN_SUCCESS)
+        mach_port_deallocate(mach_task_self(), port);
 }
 
-static void retry_lookups(Service *services, size_t count, mach_port_t manager) {
-    for (size_t i = 0; i < count; ++i) {
-        Service *service = &services[i];
-        if (!service->pending || provider_port_died(service))
-            continue;
-        if (!service->port && prepare_service(service)) {
-            complete_lookups(service, BOOTSTRAP_UNKNOWN_SERVICE);
-            continue;
+static int start_catalog_sync(const RBRecord *record, mach_port_t reply) {
+    if (stopping) return ESHUTDOWN;
+    if (catalog_sync.pid) return EBUSY;
+    Application *next = NULL;
+    size_t count = 0;
+    int error = catalog_load("/private/var/tmp/runtime-users.json", &next, &count);
+    if (!error) error = catalog_preserve_running(next, count, applications, application_count, record->bundle);
+    pid_t pid = 0;
+    if (!error) {
+        char *args[] = {"/usr/local/bin/runtime-installer", (char *)record->bundle, NULL};
+        error = spawn_managed(&pid, args, environ, g_manager_port, app_persona);
+    }
+    if (error) { catalog_free(next, count); return error; }
+    catalog_sync.pid = pid;
+    catalog_sync.reply = reply;
+    catalog_sync.record = *record;
+    catalog_sync.entries = next;
+    catalog_sync.count = count;
+    catalog_sync.deadline = time(NULL) + 10;
+    return 0;
+}
+
+static void finish_catalog_sync(int error) {
+    if (!error) {
+        // Processes may exit during native registration. Refresh only their PIDs;
+        // RuntimeBoard retains ownership of generations, visibility and assertions.
+        for (size_t i = 0; i < catalog_sync.count; ++i) {
+            catalog_sync.entries[i].pid = 0;
+            for (size_t j = 0; j < application_count; ++j)
+                if (!strcmp(catalog_sync.entries[i].bundle, applications[j].bundle))
+                    catalog_sync.entries[i].pid = applications[j].pid;
         }
-        int error = activate_service(service, services, count, manager);
-        if (error || service->port)
-            complete_lookups(service, error);
+        catalog_free(applications, application_count);
+        applications = catalog_sync.entries;
+        application_count = catalog_sync.count;
+        catalog_sync.entries = NULL;
+        catalog_sync.count = 0;
     }
+    fprintf(stderr, "RuntimeManager catalog sync bundle=%s result=%d applications=%zu\n",
+        catalog_sync.record.bundle, error, application_count);
+    catalog_reply(catalog_sync.reply, &catalog_sync.record, error);
+    catalog_free(catalog_sync.entries, catalog_sync.count);
+    memset(&catalog_sync, 0, sizeof catalog_sync);
 }
 
-static Service *notify_publisher(Service *services, size_t count,
-                                 const NativeMessage *message, const mach_msg_audit_trailer_t *audit) {
-    if (!audit || !matches_string(message, "stream", "com.apple.notifyd.matching"))
-        return NULL;
-    for (size_t i = 0; i < count; ++i) {
-        Service *service = &services[i];
-        if (service->pid > 0 && audit->msgh_audit.val[5] == (uint32_t)service->pid &&
-            !strcmp(service->name, "com.apple.system.notification_center"))
-            return service;
-    }
+static bool catalog_blocks_launch(const char *bundle) {
+    if (!catalog_sync.pid) return false;
+    if (catalog_sync.record.bundle[0] && !strcmp(catalog_sync.record.bundle, bundle)) return true;
+    Application *old = NULL, *next = NULL;
+    for (size_t i = 0; i < application_count; ++i)
+        if (!strcmp(applications[i].bundle, bundle)) old = &applications[i];
+    for (size_t i = 0; i < catalog_sync.count; ++i)
+        if (!strcmp(catalog_sync.entries[i].bundle, bundle)) next = &catalog_sync.entries[i];
+    return !old || !next || strcmp(old->app, next->app) || strcmp(old->home, next->home) ||
+        strcmp(old->version ?: "", next->version ?: "");
+}
+
+
+static Application *find_application(const char *bundle) {
+    if (!bundle || !*bundle) return NULL;
+    if (!strcmp(desktop.bundle, bundle)) return &desktop;
+    for (size_t i = 0; i < application_count; ++i)
+        if (!strcmp(applications[i].bundle, bundle)) return &applications[i];
     return NULL;
 }
 
-typedef struct {
-    const char *bundle;
-    const char *app;
-    const char *home;
-    char *env[32];
-    size_t env_count;
-} AlternateApp;
+extern int __proc_info(int, int, int, uint64_t, void *, int);
 
-static AlternateApp g_alt;
-static pid_t g_alt_pid;
-static mach_port_t g_manager_port;
-static const Persona *g_alt_persona;
+int runtime_resource_get(int32_t pid, struct runtime_resource_policy *policy) {
+    return __proc_info(RUNTIME_RESOURCE_CALL, pid, RUNTIME_RESOURCE_GET, 0, policy, sizeof *policy);
+}
 
-static int launch_alternate_app(void) {
-    if (!g_alt.app || !g_manager_port || g_alt_pid)
-        return EINVAL;
-    char home_env[PATH_MAX], fixed_env[PATH_MAX], tmp_env[PATH_MAX];
-    char **env = application_environment(g_alt.home, home_env, fixed_env, tmp_env,
-                                         g_alt.env, g_alt.env_count);
-    if (!env)
-        return ENOMEM;
-    char *args[] = {(char *)g_alt.app, NULL};
-    pid_t pid = 0;
-    int error = spawn_managed(&pid, args, env, g_manager_port, g_alt_persona);
-    free(env);
-    if (error)
+int runtime_resource_set(int32_t pid, const struct runtime_resource_policy *policy) {
+    return __proc_info(RUNTIME_RESOURCE_CALL, pid, RUNTIME_RESOURCE_SET, 0, (void *)policy, sizeof *policy);
+}
+
+int runtime_prefetch(pid_t pid) {
+    for (size_t i = 0; i < application_count; ++i) {
+        Application *app = &applications[i];
+        if (app->pid != pid || !app->app) continue;
+        int fd = open(app->app, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return errno;
+        struct radvisory range = {.ra_offset = 0, .ra_count = 1024 * 1024};
+        int error = fcntl(fd, F_RDADVISE, &range) < 0 ? errno : 0;
+        close(fd);
         return error;
-    g_alt_pid = pid;
-    rb_started(RB_APP, pid);
-    fprintf(stderr, "RuntimeManager alternate app pid=%d bundle=%s\n", pid, g_alt.bundle ?: "(unknown)");
+    }
+    return ESRCH;
+}
+
+int runtime_background_mode(pid_t pid, const char *mode) {
+    if (pid <= 0) return ESRCH;
+    Application *item = desktop.pid == pid ? &desktop : NULL;
+    for (size_t i = 0; !item && i < application_count; ++i)
+        if (applications[i].pid == pid) item = &applications[i];
+    if (!item || !item->app) return ESRCH;
+    const char *slash = strrchr(item->app, '/');
+    char path[PATH_MAX];
+    if (!slash || snprintf(path, sizeof path, "%.*s/Info.plist", (int)(slash - item->app), item->app) >= (int)sizeof path)
+        return EPERM;
+    FILE *file = fopen(path, "rb");
+    if (!file) return EPERM;
+    long size = fseek(file, 0, SEEK_END) ? -1 : ftell(file);
+    unsigned char *bytes = size > 0 ? malloc((size_t)size) : NULL;
+    xpc_object_t plist = NULL;
+    if (bytes && !fseek(file, 0, SEEK_SET) && fread(bytes, 1, (size_t)size, file) == (size_t)size)
+        plist = xpc_create_from_plist(bytes, (size_t)size);
+    free(bytes);
+    fclose(file);
+    bool allowed = false;
+    if (plist && xpc_get_type(plist) == XPC_TYPE_DICTIONARY) {
+        xpc_object_t modes = xpc_dictionary_get_value(plist, "UIBackgroundModes");
+        if (modes && xpc_get_type(modes) == XPC_TYPE_ARRAY)
+            for (size_t i = 0; i < xpc_array_get_count(modes); ++i) {
+                const char *entry = xpc_array_get_string(modes, i);
+                if (entry && !strcmp(entry, mode)) { allowed = true; break; }
+            }
+    }
+    if (plist) xpc_release(plist);
+    return allowed ? 0 : EPERM;
+}
+
+int runtime_background_location(pid_t pid) { return runtime_background_mode(pid, "location"); }
+int runtime_background_audio(pid_t pid) { return runtime_background_mode(pid, "audio"); }
+
+int runtime_can_launch(const char *bundle) {
+    Application *item = find_application(bundle);
+    if (catalog_blocks_launch(bundle)) return EBUSY;
+    return item && item->app && item->home ? 0 : ENOENT;
+}
+
+int runtime_terminate(pid_t pid) {
+    if (pid <= 0) return ESRCH;
+    if (desktop.pid == pid) return rb_request_termination(pid);
+    for (size_t i = 0; i < application_count; ++i)
+        if (applications[i].pid == pid) return rb_request_termination(pid);
+    return ESRCH;
+}
+
+static int launch_registered(const char *bundle, const char *probe_library) {
+    Application *item = find_application(bundle);
+    if (stopping) return ESHUTDOWN;
+    if (catalog_blocks_launch(bundle)) return EBUSY;
+    if (!item || !item->app || !item->home || !g_manager_port) return ENOENT;
+    if (item->pid) return 0;
+    char home_env[PATH_MAX], fixed_env[PATH_MAX], tmp_env[PATH_MAX];
+    char xpc[RB_LAUNCH_PAYLOAD_MAX + 32], identity[RB_LAUNCH_PAYLOAD_MAX + 32];
+    snprintf(xpc, sizeof xpc, "XPC_SERVICE_NAME=%s", bundle);
+    snprintf(identity, sizeof identity, "__CFBundleIdentifier=%s", bundle);
+    char injection[PATH_MAX + 32];
+    char *defaults[] = {
+        xpc, identity, "FEATUREFLAGS_ENABLED=RemoteTextInput/rti_oneness",
+        "FEATUREFLAGS_DISABLED=KeyboardArbiter/DeferringGraph", NULL
+    };
+    size_t count = 4;
+    if (probe_library && *probe_library) {
+        if (snprintf(injection, sizeof injection, "DYLD_INSERT_LIBRARIES=%s", probe_library)
+                >= (int)sizeof injection) return ENAMETOOLONG;
+        defaults[count++] = injection;
+    }
+    char *owned = NULL;
+    char **env = application_runtime_environment(item->app, item->home, home_env, fixed_env, tmp_env,
+            defaults, count, &owned);
+    if (!env) { free(owned); return ENOMEM; }
+    char *args[] = {(char *)item->app, NULL};
+    pid_t pid = 0;
+    int error = spawn_managed(&pid, args, env, g_manager_port, app_persona);
+    free(env);
+    free(owned);
+    if (error) return error;
+    item->pid = pid;
+    rb_started_app(pid, item->bundle);
+    return 0;
+}
+
+int runtime_control(int op, int state) {
+    if (op == RB_SHUTDOWN) {
+        stopping = true;
+        return 0;
+    }
+    if (stopping || op != RB_DEVICE || (state != 0 && state != 1)) return EINVAL;
+    if (connected == (bool)state) return 0;
+    connected = state;
+    for (size_t i = 0; i < registry_count; ++i) {
+        Service *service = &registry[i];
+        if (state ? !service_job(service)->on_device : !service_job(service)->requires_device) continue;
+        if (!state && i && service_job(&registry[i - 1]) == service_job(service)) continue;
+        if (state) {
+            int error = activate_service(service, registry, registry_count, g_manager_port);
+            if (error) {
+                runtime_control(RB_DEVICE, 0);
+                return error;
+            }
+        } else if (service->pid && service_job(service)->requires_device) {
+            kill(service->pid, SIGTERM);
+        }
+    }
+    if (!state && desktop.pid) runtime_terminate(desktop.pid);
     return 0;
 }
 
 static void handle_native(NativeMessage *message, mach_msg_size_t capacity,
                           Service *services, size_t count, mach_port_t manager) {
-    mach_port_t sender = message->header.msgh_remote_port;
     size_t offset = ((size_t)message->header.msgh_size + 3) & ~(size_t)3;
     const mach_msg_audit_trailer_t *audit = NULL;
     if (offset <= capacity - sizeof(mach_msg_audit_trailer_t)) {
@@ -833,7 +715,30 @@ static void handle_native(NativeMessage *message, mach_msg_size_t capacity,
         if (trailer->msgh_trailer_size >= sizeof *trailer)
             audit = trailer;
     }
+    if (audit) rb_identify_service(audit->msgh_audit);
     int id = message->header.msgh_id;
+    if (id == RB_SYNC_CATALOG) {
+        RBMessage *request = (RBMessage *)message;
+        if (message->header.msgh_size != sizeof *request ||
+                (message->header.msgh_bits & MACH_MSGH_BITS_COMPLEX) ||
+                MACH_MSGH_BITS_REMOTE(message->header.msgh_bits) != MACH_MSG_TYPE_PORT_SEND_ONCE) {
+            mach_msg_destroy(&message->header);
+            return;
+        }
+        bool authorized = false;
+        pid_t caller = audit ? (pid_t)audit->msgh_audit.val[5] : 0;
+        for (size_t i = 0; i < count; ++i)
+            if (caller > 0 && services[i].pid == caller && !strcmp(services[i].name, RB_SCENE_SERVICE))
+                authorized = true;
+        RBRecord key = request->record;
+        mach_port_t reply = message->header.msgh_remote_port;
+        message->header.msgh_remote_port = MACH_PORT_NULL;
+        mach_msg_destroy(&message->header);
+        int error = !authorized || key.role != RB_HOST ? EPERM :
+            !memchr(key.bundle, 0, sizeof key.bundle) ? EINVAL : start_catalog_sync(&key, reply);
+        if (error) catalog_reply(reply, &key, error);
+        return;
+    }
     if (id == RB_LAUNCH_APP) {
         size_t max = message->header.msgh_size > sizeof(mach_msg_header_t)
             ? message->header.msgh_size - sizeof(mach_msg_header_t) : 0;
@@ -841,87 +746,30 @@ static void handle_native(NativeMessage *message, mach_msg_size_t capacity,
             char bundle[RB_LAUNCH_PAYLOAD_MAX];
             memcpy(bundle, (const unsigned char *)message + sizeof(mach_msg_header_t), max);
             bundle[max] = 0;
-            if (!g_alt.bundle || !strcmp(bundle, g_alt.bundle))
-                launch_alternate_app();
+            launch_registered(bundle, NULL);
         }
         message->header.msgh_remote_port = MACH_PORT_NULL;
         message->header.msgh_bits &= ~MACH_MSGH_BITS_REMOTE_MASK;
         mach_msg_destroy(&message->header);
         return;
     }
-    if ((id >= RB_QUERY && id <= RB_RELEASE) || id == RB_QUERY_ALT) {
-        rb_handle(&message->header, audit ? (pid_t)audit->msgh_audit.val[5] : 0);
-        return;
-    }
-    if (id == XPC_SERVICE_INFO && audit &&
-        matches_field(message, "self", XPC_BOOL, &(uint32_t){1}) &&
-        matches_field(message, "type", XPC_UINT64, &(uint64_t){6})) {
-        for (size_t i = 0; i < count; ++i) {
-            if (services[i].pid != (pid_t)audit->msgh_audit.val[5] || !services[i].executable)
-                continue;
-            if (send_service_info(sender, services[i].executable))
-                return;
-            break;
-        }
-    }
-    if (id == XPC_EVENT_SNAPSHOT || id == XPC_EVENT_WATCH) {
-        Service *publisher = notify_publisher(services, count, message, audit);
-        message->header.msgh_remote_port = MACH_PORT_NULL;
-        message->header.msgh_bits &= ~MACH_MSGH_BITS_REMOTE_MASK;
-        mach_msg_destroy(&message->header);
-        if (!sender)
-            return;
-        if (!publisher) {
-            native_reply(sender, BOOTSTRAP_UNKNOWN_SERVICE, MACH_PORT_NULL, false, NULL);
-        } else if (id == XPC_EVENT_SNAPSHOT) {
-            // This namespace has no LaunchEvents registrations. Complete its initial snapshot.
-            send_event_snapshot(sender);
-        } else {
-            // Hold the outstanding change request while the publisher lives. No registrations
-            // can change in this namespace, so there is no update to return.
-            release(publisher->notify_watch);
-            publisher->notify_watch = sender;
-        }
-        return;
-    }
-    bool check_in = id == BOOTSTRAP_CHECK_IN || id == XPC_SERVICE_CHECK_IN;
-    Service *service = (check_in || id == BOOTSTRAP_LOOK_UP || id == XPC_SERVICE_LOOK_UP)
-        ? find_service(services, count, message) : NULL;
-    int error = BOOTSTRAP_UNKNOWN_SERVICE;
-    bool owns_service = !check_in || !service || !service->executable ||
-        (audit && service->pid > 0 && audit->msgh_audit.val[5] == (uint32_t)service->pid);
-    if (check_in && service && owns_service && service->reset_at_close && provider_port_died(service)) {
-        release(service->port);
-        service->port = MACH_PORT_NULL;
-        service->checked_in = false;
-    }
-    if (service && owns_service && (service->port || !prepare_service(service))) {
-        error = check_in && service->checked_in ? BOOTSTRAP_NAME_IN_USE : 0;
-        bool dead = !check_in && provider_port_died(service);
-        if (!check_in && !dead)
-            error = activate_service(service, services, count, manager);
-        if (!error && dead) {
-            PendingLookup *lookup = audit ? malloc(sizeof *lookup) : NULL;
-            if (!lookup) {
-                error = BOOTSTRAP_UNKNOWN_SERVICE;
-            } else {
-                *lookup = (PendingLookup){.sender = sender, .audit = *audit, .next = service->pending};
-                service->pending = lookup;
-                sender = MACH_PORT_NULL;
+    if (id == RB_ENDPOINT_QUERY || (id >= RB_QUERY && id <= RB_RELEASE) || id == RB_CAN_LAUNCH || id == RB_TERMINATE
+            || id == RB_WATCH_APPS || id == RB_NEXT_APP || id == RB_NEXT_SERVICE || id == RB_VISIBLE || id == RB_HIDDEN
+            || rb_grant_operation(id) || id == RB_PREFETCH || id == RB_WATCH_DEVICE || id == RB_DEVICE || id == RB_SHUTDOWN) {
+        pid_t endpoint_pid = 0;
+        if (id == RB_ENDPOINT_QUERY && message->header.msgh_size == sizeof(RBMessage)) {
+            mach_port_t endpoint = ((RBMessage *)message)->events.name;
+            for (size_t i = 0; i < count; ++i) {
+                if (services[i].checked_in && services[i].port == endpoint) {
+                    endpoint_pid = services[i].pid;
+                    break;
+                }
             }
         }
+        rb_handle(&message->header, audit ? (pid_t)audit->msgh_audit.val[5] : 0, endpoint_pid);
+        return;
     }
-    // Keep the reply right while releasing any optional domain descriptor.
-    message->header.msgh_remote_port = MACH_PORT_NULL;
-    message->header.msgh_bits &= ~MACH_MSGH_BITS_REMOTE_MASK;
-    mach_msg_destroy(&message->header);
-    if (trace_services() && service && (check_in || id == BOOTSTRAP_LOOK_UP || id == XPC_SERVICE_LOOK_UP))
-        fprintf(stderr, "RuntimeManager %s %s pid=%d error=%d checked_in=%d\n",
-                check_in ? "check-in" : "lookup", service->name,
-                audit ? (int)audit->msgh_audit.val[5] : -1, error, service->checked_in);
-    if (sender && native_reply(sender, error, error ? MACH_PORT_NULL : service->port, check_in, check_in ? NULL : audit)
-            == KERN_SUCCESS && check_in && !error)
-        service->checked_in = true;
+    bootstrap_dispatch(message, audit, services, count, manager, activate_service);
 }
 
 static char **application_environment(const char *home, char *home_env, char *fixed_env, char *tmp_env,
@@ -959,73 +807,186 @@ static char **application_environment(const char *home, char *home_env, char *fi
     return env;
 }
 
-static int launch_app(char **args, Service *services, size_t count, const char *home,
-                      const Persona *persona, char **extra_env, size_t extra_count) {
-    mach_port_t manager = MACH_PORT_NULL;
-    if (count) {
-        manager = new_port();
-        if (!manager || mach_port_insert_right(mach_task_self(), manager, manager, MACH_MSG_TYPE_MAKE_SEND))
-            return 1;
+static bool carplay_application(const char *executable) {
+    const char *slash = strrchr(executable, '/');
+    if (!slash || slash - executable < 4 || strncmp(slash - 4, ".app", 4)) return false;
+    char path[PATH_MAX];
+    if (snprintf(path, sizeof path, "%.*s/Info.plist", (int)(slash - executable), executable) >= (int)sizeof path)
+        return false;
+    FILE *file = fopen(path, "rb");
+    if (!file) return false;
+    long size = fseek(file, 0, SEEK_END) ? -1 : ftell(file);
+    unsigned char *bytes = size > 0 ? malloc((size_t)size) : NULL;
+    xpc_object_t plist = NULL;
+    if (bytes && !fseek(file, 0, SEEK_SET) && fread(bytes, 1, (size_t)size, file) == (size_t)size)
+        plist = xpc_create_from_plist(bytes, (size_t)size);
+    free(bytes);
+    fclose(file);
+    if (!plist) return false;
+    bool supported = false;
+    if (xpc_get_type(plist) == XPC_TYPE_DICTIONARY) {
+        xpc_object_t manifest = xpc_dictionary_get_value(plist, "UIApplicationSceneManifest");
+        xpc_object_t configurations = manifest && xpc_get_type(manifest) == XPC_TYPE_DICTIONARY
+            ? xpc_dictionary_get_value(manifest, "UISceneConfigurations") : NULL;
+        if (configurations && xpc_get_type(configurations) == XPC_TYPE_DICTIONARY) {
+            const char *roles[] = {
+                "CPTemplateApplicationSceneSessionRoleApplication",
+                "CPTemplateApplicationDashboardSceneSessionRoleApplication",
+                "CPTemplateApplicationInstrumentClusterSceneSessionRoleApplication",
+            };
+            for (size_t i = 0; i < sizeof roles / sizeof *roles; ++i) {
+                xpc_object_t declarations = xpc_dictionary_get_value(configurations, roles[i]);
+                if (declarations && xpc_get_type(declarations) == XPC_TYPE_ARRAY && xpc_array_get_count(declarations))
+                    supported = true;
+            }
+        }
     }
-    char home_env[PATH_MAX], fixed_env[PATH_MAX], tmp_env[PATH_MAX];
-    char **env = home || extra_count ?
-        application_environment(home, home_env, fixed_env, tmp_env, extra_env, extra_count) : environ;
-    if (!env) {
-        fputs("RuntimeManager could not set container environment\n", stderr);
-        return 1;
-    }
-    pid_t installer = 0;
-    if (manager && g_alt.app && access("/usr/local/bin/runtime-installer", X_OK) == 0) {
-        char *install_args[] = {"/usr/local/bin/runtime-installer", NULL};
-        int rc = spawn_managed(&installer, install_args, environ, manager, persona);
-        if (rc) fprintf(stderr, "RuntimeManager installer: %s\n", strerror(rc));
-    }
-    pid_t pid = 0;
-    int error = manager || persona ? spawn_managed(&pid, args, env, manager, persona)
-                        : posix_spawn(&pid, args[0], NULL, NULL, args, env);
-    if (home || extra_count)
-        free(env);
-    if (error) {
-        fprintf(stderr, "RuntimeManager spawn %s: %s\n", args[0], strerror(error));
-        return 126;
-    }
+    xpc_release(plist);
+    return supported;
+}
 
-    for (size_t i = 0; i < count; ++i) {
-        if (services[i].autostart && services[i].executable && !services[i].pid)
-            activate_service(&services[i], services, count, manager);
+static const char *application_env_value(const char *name, char **extra, size_t count) {
+    size_t length = strlen(name);
+    while (count) {
+        const char *entry = extra[--count];
+        if (!strncmp(entry, name, length) && entry[length] == '=') return entry + length + 1;
     }
-    rb_started(RB_APP, pid);
+    return getenv(name);
+}
+
+static void application_insert_library(char *output, const char *library, size_t length) {
+    if (!length) return;
+    char *libraries = output + strlen("DYLD_INSERT_LIBRARIES=");
+    for (const char *cursor = libraries; *cursor;) {
+        const char *end = strchr(cursor, ':');
+        size_t size = end ? (size_t)(end - cursor) : strlen(cursor);
+        if (size == length && !memcmp(cursor, library, length)) return;
+        if (!end) break;
+        cursor = end + 1;
+    }
+    size_t used = strlen(output);
+    if (*libraries) output[used++] = ':';
+    memcpy(output + used, library, length);
+    output[used + length] = 0;
+}
+
+static char **application_runtime_environment(const char *executable, const char *home,
+        char *home_env, char *fixed_env, char *tmp_env, char **extra, size_t extra_count, char **owned) {
+    *owned = NULL;
+    if (!carplay_application(executable))
+        return application_environment(home, home_env, fixed_env, tmp_env, extra, extra_count);
+    char *combined[extra_count + 1];
+    for (size_t i = 0; i < extra_count; ++i) combined[i] = extra[i];
+    const char *existing = application_env_value("DYLD_INSERT_LIBRARIES", combined, extra_count);
+    const char *required[] = {
+        "/usr/local/lib/libRuntimeTouch.dylib",
+        "/usr/local/lib/libRuntimeCarPlayApp.dylib",
+    };
+    size_t capacity = strlen("DYLD_INSERT_LIBRARIES=") + (existing ? strlen(existing) : 0) + 1;
+    for (size_t i = 0; i < sizeof required / sizeof *required; ++i) capacity += strlen(required[i]) + 1;
+    *owned = calloc(capacity, 1);
+    if (!*owned) return NULL;
+    strcpy(*owned, "DYLD_INSERT_LIBRARIES=");
+    if (existing) {
+        for (const char *cursor = existing; *cursor;) {
+            const char *end = strchr(cursor, ':');
+            application_insert_library(*owned, cursor, end ? (size_t)(end - cursor) : strlen(cursor));
+            if (!end) break;
+            cursor = end + 1;
+        }
+    }
+    for (size_t i = 0; i < sizeof required / sizeof *required; ++i)
+        application_insert_library(*owned, required[i], strlen(required[i]));
+    combined[extra_count] = *owned;
+    return application_environment(home, home_env, fixed_env, tmp_env, combined, extra_count + 1);
+}
+
+static int run_manager(Service *services, size_t count, char **probe, const char *probe_bundle, const char *probe_library) {
+    static const Persona mobile = {.id = 1000, .uid = 501, .gid = 501};
+    mach_port_t manager = new_port();
+    if (!manager || mach_port_insert_right(mach_task_self(), manager, manager, MACH_MSG_TYPE_MAKE_SEND)) return 1;
     g_manager_port = manager;
-    g_alt_persona = persona;
-    g_alt_pid = 0;
+    app_persona = &mobile;
+    pid_t probe_pid = 0;
+    // Standalone bundle probes have no SceneHost connection to initiate registration.
+    if (probe_bundle) {
+        RBRecord request = {.role = RB_HOST};
+        int error = start_catalog_sync(&request, MACH_PORT_NULL);
+        if (error) return 126;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        if (!service_job(&services[i])->autostart || (probe && !strcmp(service_job(&services[i])->program ?: "", "/usr/local/bin/runtime-scene-host"))) continue;
+        if (activate_service(&services[i], services, count, manager)) return 126;
+    }
+    if (probe) {
+        if (spawn_managed(&probe_pid, probe, environ, manager, &mobile)) return 126;
+        rb_started(RB_APP, probe_pid);
+    }
+    if (probe_bundle) {
+        if (launch_registered(probe_bundle, probe_library)) return 126;
+        probe_pid = find_application(probe_bundle)->pid;
+    }
+    fprintf(stderr, "RuntimeManager pid=%d services=%zu applications=%zu\n", getpid(), count, application_count);
     NativeMessage small_message;
     NativeMessage *message = &small_message;
     mach_msg_size_t capacity = sizeof small_message;
-    int status;
+    int status = 0;
+    bool terminating = false, services_stopping = false;
     for (;;) {
-        pid_t exited = wait_child(pid, &status, manager ? WNOHANG : 0);
-        if (exited == pid)
-            break;
-        if (exited < 0) {
-            perror("RuntimeManager waitpid");
-            status = 1 << 8;
-            break;
+        if (probe && wait_child(probe_pid, &status, WNOHANG) == probe_pid) break;
+        bool alive = false;
+        for (size_t i = 0; i <= application_count; ++i) {
+            Application *item = i == application_count ? &desktop : &applications[i];
+            if (!item->pid) continue;
+            int child_status = 0;
+            pid_t exited = wait_child(item->pid, &child_status, WNOHANG);
+            if (!exited) {
+                if (stopping && !terminating) runtime_terminate(item->pid);
+                alive = true;
+                continue;
+            }
+            if (item->pid == probe_pid) {
+                status = child_status;
+                stopping = true;
+            }
+            rb_exited(item->pid, exited > 0 ? child_status : 1 << 8);
+            for (size_t j = 0; j < count; ++j) {
+                const FirmwareJob *job = service_job(&services[j]);
+                if (!job->program && !strcmp(job->label, item->bundle))
+                    bootstrap_reset(&services[j]);
+            }
+            item->pid = 0;
         }
-        if (installer) {
-            int install_status;
-            if (wait_child(installer, &install_status, WNOHANG) == installer)
-                installer = 0;
+        if (stopping && terminating && !alive) {
+            bool waiting = false;
+            for (size_t i = 0; i < count; ++i) {
+                if (!service_job(&services[i])->supervised || !services[i].pid) continue;
+                if (!services_stopping && (!i || services[i].provider != services[i - 1].provider))
+                    kill(services[i].pid, SIGTERM);
+                waiting = true;
+            }
+            services_stopping = true;
+            if (!waiting) break;
         }
-        if (g_alt_pid) {
-            int alt_status = 0;
-            pid_t alt = wait_child(g_alt_pid, &alt_status, WNOHANG);
-            if (alt == g_alt_pid) {
-                rb_exited(g_alt_pid, alt_status);
-                g_alt_pid = 0;
+        terminating = stopping;
+        if (catalog_sync.pid) {
+            int install_status = 0;
+            pid_t result = wait_child(catalog_sync.pid, &install_status, WNOHANG);
+            if (result) {
+                finish_catalog_sync(result < 0 || !WIFEXITED(install_status) || WEXITSTATUS(install_status) ? EIO : 0);
+            } else if (stopping || time(NULL) >= catalog_sync.deadline) {
+                kill(catalog_sync.pid, SIGKILL);
             }
         }
+        rb_tick();
         reap_services(services, count);
-        retry_lookups(services, count, manager);
+        if (!stopping) {
+            for (size_t i = 0; i < count; ++i)
+                if (service_job(&services[i])->supervised && !services[i].pid &&
+                    (!i || services[i].provider != services[i - 1].provider))
+                    activate_service(&services[i], services, count, manager);
+            bootstrap_retry(services, count, manager, activate_service);
+        }
         kern_return_t result = mach_msg(&message->header,
                                         MACH_RCV_MSG | MACH_RCV_TIMEOUT | MACH_RCV_LARGE |
                                             MACH_RCV_TRAILER_ELEMENTS(MACH_RCV_TRAILER_AUDIT),
@@ -1045,35 +1006,31 @@ static int launch_app(char **args, Service *services, size_t count, const char *
             fputs("RuntimeManager could not resize bootstrap receive buffer\n", stderr);
         }
         if (result != KERN_SUCCESS) {
-            stop_child(pid);
             status = 1 << 8;
             break;
         }
         handle_native(message, capacity, services, count, manager);
     }
-    if (installer) stop_child(installer);
-    if (g_alt_pid) {
-        stop_child(g_alt_pid);
-        rb_exited(g_alt_pid, 15 << 8);
-        g_alt_pid = 0;
+    if (catalog_sync.pid) { stop_child(catalog_sync.pid); finish_catalog_sync(ECANCELED); }
+    for (size_t i = 0; i <= application_count; ++i) {
+        Application *item = i == application_count ? &desktop : &applications[i];
+        if (!item->pid) continue;
+        rb_exited(item->pid, stop_child(item->pid));
+        item->pid = 0;
     }
     g_manager_port = MACH_PORT_NULL;
-    rb_exited(pid, status);
     if (message != &small_message)
         free(message);
     for (size_t i = 0; i < count; ++i) {
-        complete_lookups(&services[i], BOOTSTRAP_UNKNOWN_SERVICE);
-        release(services[i].notify_watch);
-    }
-    for (size_t i = 0; i < count; ++i) {
         pid_t provider = services[i].pid;
-        if (!provider)
+        if (!provider || provider == getpid())
             continue;
-        stop_child(provider);
+        rb_exited(provider, stop_child(provider));
         for (size_t j = i + 1; j < count; ++j)
             if (services[j].pid == provider)
                 services[j].pid = 0;
     }
+    for (size_t i = 0; i < count; ++i) bootstrap_reset(&services[i]);
     return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
 }
 
@@ -1097,15 +1054,6 @@ static int initialize_user(void) {
     return code;
 }
 
-static bool uid_argument(const char *text, uid_t *id) {
-    char *end;
-    unsigned long value = strtoul(text, &end, 10);
-    if (end == text || *end || value > UINT32_MAX)
-        return false;
-    *id = (uid_t)value;
-    return true;
-}
-
 static int initialize_standard_descriptors(void) {
     // Managed processes inherit stdio; application files must not reuse these slots.
     for (int fd = 0; fd < 3; ++fd) {
@@ -1127,6 +1075,13 @@ static int initialize_standard_descriptors(void) {
 int main(int argc, char **argv) {
     if (initialize_standard_descriptors())
         return 1;
+    if (getpid() == 1 && argc == 1) {
+        int log = open("/private/var/tmp/runtime-manager.log", O_WRONLY | O_TRUNC | O_CREAT | O_CLOEXEC, 0600);
+        if (log >= 0) {
+            dup2(log, STDERR_FILENO);
+            close(log);
+        }
+    }
     if (argc == 2 && !strcmp(argv[1], "--probe-client"))
         return client();
     if (argc == 2 && !strcmp(argv[1], "--probe-service"))
@@ -1140,87 +1095,45 @@ int main(int argc, char **argv) {
         int check_in = bootstrap_probe("bootstrap_check_in");
         return lookup || check_in;
     }
-    const char *home = NULL;
-    char *app_env[argc];
-    size_t app_env_count = 0;
-    bool init_user = false;
-    const Persona mobile = {.id = 1000, .uid = 501, .gid = 501};
-    const Persona *app_persona = NULL;
-    Service services[argc];
-    size_t count = 0;
-    int arg = 1;
-    while (arg + 1 < argc) {
-        if (!strcmp(argv[arg], "--init-user")) {
-            init_user = true;
-            ++arg;
-            continue;
-        }
-        if (!strcmp(argv[arg], "--reset-at-close") && count && services[count - 1].executable) {
-            services[count - 1].reset_at_close = true;
-            ++arg;
-            continue;
-        }
-        if (!strcmp(argv[arg], "--home") && argv[arg + 1][0] == '/') {
-            home = argv[arg + 1];
-        } else if (!strcmp(argv[arg], "--alt-bundle") && argv[arg + 1][0]) {
-            g_alt.bundle = argv[arg + 1];
-        } else if (!strcmp(argv[arg], "--alt-app") && argv[arg + 1][0] == '/') {
-            g_alt.app = argv[arg + 1];
-        } else if (!strcmp(argv[arg], "--alt-home") && argv[arg + 1][0] == '/') {
-            g_alt.home = argv[arg + 1];
-        } else if (!strcmp(argv[arg], "--alt-env") && strchr(argv[arg + 1], '=') &&
-                   g_alt.env_count < sizeof g_alt.env / sizeof *g_alt.env) {
-            g_alt.env[g_alt.env_count++] = argv[arg + 1];
-        } else if (!strcmp(argv[arg], "--app-env") && strchr(argv[arg + 1], '=') && argv[arg + 1][0] != '=') {
-            app_env[app_env_count++] = argv[arg + 1];
-        } else if (!strcmp(argv[arg], "--autostart-provider") && argv[arg + 1][0] &&
-                   arg + 2 < argc && argv[arg + 2][0] == '/') {
-            services[count++] = (Service){.name = argv[arg + 1], .executable = argv[arg + 2],
-                                           .no_arguments = true, .autostart = true};
-            ++arg;
-        } else if (!strcmp(argv[arg], "--service") && argv[arg + 1][0]) {
-            services[count++] = (Service){.name = argv[arg + 1]};
-        } else if (!strcmp(argv[arg], "--app-persona") && !strcmp(argv[arg + 1], "mobile")) {
-            app_persona = &mobile;
-        } else if (!strcmp(argv[arg], "--provider-persona") && count &&
-                   services[count - 1].executable && arg + 3 < argc) {
-            Persona *persona = &services[count - 1].persona;
-            if (!uid_argument(argv[arg + 1], &persona->id) || !persona->id ||
-                !uid_argument(argv[arg + 2], &persona->uid) ||
-                !uid_argument(argv[arg + 3], &persona->gid))
-                return 2;
-            arg += 2;
-        } else if (!strcmp(argv[arg], "--provider-env") && count &&
-                   services[count - 1].executable && strchr(argv[arg + 1], '=') &&
-                   services[count - 1].env_count < sizeof services[count - 1].env / sizeof *services[count - 1].env) {
-            services[count - 1].env[services[count - 1].env_count++] = argv[arg + 1];
-        } else if (!strcmp(argv[arg], "--provider-arg") && count && services[count - 1].no_arguments) {
-            Service *service = &services[count - 1];
-            if (!service->arguments) {
-                service->arguments = calloc((size_t)argc + 1, sizeof *service->arguments);
-                if (!service->arguments)
-                    return 1;
-                service->arguments[service->argument_count++] = service->executable;
-            }
-            service->arguments[service->argument_count++] = argv[arg + 1];
-        } else if ((!strcmp(argv[arg], "--provider") || !strcmp(argv[arg], "--provider-no-args")) &&
-                   argv[arg + 1][0] &&
-                   arg + 2 < argc && argv[arg + 2][0] == '/') {
-            services[count++] = (Service){.name = argv[arg + 1], .executable = argv[arg + 2],
-                                           .no_arguments = !strcmp(argv[arg], "--provider-no-args")};
-            ++arg;
-        } else {
-            break;
-        }
-        arg += 2;
+    char **probe = NULL;
+    const char *bundle = NULL;
+    if (argc >= 3 && !strcmp(argv[1], "--probe-exec")) probe = argv + 2;
+    else if ((argc == 3 || (argc == 4 && argv[3][0] == '/')) && !strcmp(argv[1], "--probe-app"))
+        bundle = argv[2];
+    else if (argc != 1) return 2;
+
+    FirmwareCatalog firmware = {0};
+    int status = firmware_load("/System/Library/xpc/launchd.plist",
+                               "/usr/local/share/runtime/providers.plist", &firmware);
+    if (status) {
+        fprintf(stderr, "RuntimeManager firmware: %d\n", status);
+        return status;
     }
-    if (arg + 1 < argc && !strcmp(argv[arg], "--app") && argv[arg + 1][0] == '/') {
-        int status = init_user ? initialize_user() : 0;
-        return status ? status : launch_app(argv + arg + 1, services, count, home, app_persona, app_env, app_env_count);
+    status = catalog_load("/private/var/tmp/runtime-users.json", &applications, &application_count);
+    if (status) {
+        fprintf(stderr, "RuntimeManager catalog: %d\n", status);
+        firmware_free(&firmware);
+        return status;
     }
-    fprintf(stderr, "usage: %s --self-test | --bootstrap-probe | [--init-user] [--home /container] "
-                    "[--service name] [--autostart-provider name /absolute/executable] [--provider name /absolute/executable] "
-                    "[--provider-no-args name /absolute/executable] [--provider-arg arg] [--provider-env NAME=VALUE] "
-                    "[--provider-persona id uid gid] [--reset-at-close] [--app-persona mobile] [--app-env NAME=VALUE] --app /absolute/executable [args...]\n", argv[0]);
-    return 2;
+    size_t total = 0;
+    for (size_t i = 0; i < firmware.count; ++i) total += firmware.jobs[i].service_count;
+    registry = calloc(total, sizeof *registry);
+    if (!registry && total) return ENOMEM;
+    bool user_manager = false;
+    for (size_t i = 0; i < firmware.count; ++i) {
+        FirmwareJob *job = &firmware.jobs[i];
+        if (!strcmp(job->label, "com.apple.mobile.usermanagerd")) user_manager = true;
+        for (size_t j = 0; j < job->service_count; ++j) {
+            FirmwareService *name = &job->services[j];
+            bootstrap_register(&registry[registry_count++], name->name, job->program, job, name->reset_at_close);
+            if (!strcmp(name->name, "com.apple.frontboard.systemappservices"))
+                registry[registry_count-1].lookup_alias = "com.apple.UIKit.KeyboardManagement.hosted";
+        }
+    }
+    if (user_manager) status = initialize_user();
+    if (!status) status = run_manager(registry, registry_count, probe, bundle, bundle ? argv[3] : NULL);
+    free(registry);
+    catalog_free(applications, application_count);
+    firmware_free(&firmware);
+    return status;
 }

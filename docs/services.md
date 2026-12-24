@@ -4,23 +4,50 @@
 
 | 组件 | 运行位置与职责 | 依赖或调用关系 |
 | --- | --- | --- |
-| RuntimeAssets、AmapRuntimeService | Android Debug，释放资源、管理工作区 | [Android 实现](../app/src/debug/java/dev/iosruntime/ikernel/) 读取资源清单并启动 GPU 与 ikernel |
+| [HostLink](hostlink.md) | 硬件设备桥接 | HostDevices 管理设备，面板和网络通道分别复用低频消息 |
+| GPU | 图形加速和资源 | GpuHost 管理驱动选择、GPU 进程和就绪检测，ikernel 使用 GPU 命令通道 |
+| [Display](display.md) | 缓冲区交付与呈现 | DisplayLink 管理 Surface 和显示连接，display-relay 转交缓冲区句柄与同步栅栏 |
+| [RuntimeControl](runtime.md#runtimecontrol-应用控制) | 应用、进程与场景控制 | 连接 RuntimeSceneHost，按请求编号接收结果和进程快照 |
+| PromptLink | CarPlay 配对确认 | 无线面板监听 carplay-prompt.sock，提示服务按请求编号处理选择与取消，60 秒超时 |
+| AndroidTrustService | 证书验证 | Android 绑定服务监听 runtime-trust.sock，接收 RuntimeServices 中 Trust 模块的验证请求 |
+| RuntimeAssets、RuntimeService、RuntimeUpdateReceiver | Android 主源集，释放随包资源、管理工作区进程 | [Android 实现](../app/src/main/java/dev/iosruntime/ikernel/) 读取资源清单，启动 GPU、视频解码与 ikernel，停止时回收进程组；更新接收器处理 APK 更新后的运行状态 |
+| [IpaTaskActivity](android-navigation.md) | IPA 独立任务和固定快捷方式 | 用数据容器 UUID 查询安装目录，通过 RuntimeService 切换应用，再交给 NativePanelActivity 呈现 |
+| RuntimeHomeActivity、NativePanelActivity | Android 主源集，首页、显示、输入与硬件桥 | 首页选择或恢复工作区；面板连接显示、音频、定位、Wi-Fi 和蓝牙桥，确认无线连接 |
+| HostActivity、LiveSurfaceActivity | Android Debug，内核与图形诊断 | 独立探针入口，不参与正常桌面启动 |
 | [RuntimeManager](../guest/runtime-manager/main.c) | Guest 自研，创建进程并管理服务 | 注册 Bootstrap 服务，处理按需启动和退出 |
-| [RuntimeInstaller](../guest/runtime-manager/register-applications.m) | Guest 自研，导入应用记录 | 读取随包目录，通过原生 LaunchServices 注册 |
+| [RuntimeServices](../guest/runtime-services/) | 自研服务宿主 | DNS、Trust、RuntimeBoard、MobileGestalt 各自接收 XPC 请求，配对提示和配件传输按设备状态启停 |
+| [TextInputService](../guest/runtime-services/text-input/README.md) | RuntimeServices 内的文本输入子服务 | 使用固件 RTIInputSystemService 监听 com.apple.remote-text-editing-legacy。通过 RuntimeBoard 与 RuntimeSceneHost 确认编辑目标，经 HostLink 交换编辑状态。按屏核对会话顺序，通过 RTI 将密码组合与确认交给 UIKit |
+| [运动权限](../guest/runtime-services/permissions/service.m) | RuntimeServices 内的 com.apple.tccd 服务 | 处理 kTCCServiceMotion 的授权预检和请求，核对调用方用途声明与 Android 身体活动权限 |
+| [MotionService](../guest/runtime-services/motion/README.md) | RuntimeServices 内的运动子服务 | 接收面板采样间隔，向 IOHID 提供运动和气压数据，原生 CMAltimeter 计算相对高度。罗盘校准查询归 LocationService |
+| [LocationService](../guest/runtime-services/location/README.md) | RuntimeServices 内的定位、航向与[磁场校准](../guest/runtime-services/location/README.md#罗盘校准)子服务 | 原生 CoreLocation 通过 registration 和 synchronous 两个端口访问同一份[定位记录](../guest/runtime-services/location/README.md#定位记录)，硬件来源为 AndroidLocationBridge |
+| [Guest XPC](../guest/xpc/) | Guest 静态库 | RuntimeManager 链接 Bootstrap，RuntimeServices 链接 Listener；NSXPC 服务使用 Foundation 接口 |
+| AppManager、IpaArchive | Android 应用目录与 IPA 处理 | 首页通过 ContentResolver 复制 IPA，Host 进程内解析、解压并创建容器元数据，通过 RuntimeControl 同步原生注册 |
+| [RuntimeInstaller](../guest/runtime-manager/register-applications.m) | Guest 自研，导入应用记录 | 读取普通应用目录，通过原生 LaunchServices 登记、撤销并查询 |
 | lsd、installd、containermanagerd | Guest 原生，应用查询、安装与容器管理 | 使用固件服务声明、安装记录和容器元数据 |
 | iconservicesagent | Guest 原生，生成和缓存图标 | 依赖应用目录、图标资源和服务用户目录 |
-| [RuntimeBoard](../guest/runtime-board/main.m) | Guest 自研，进程句柄、断言和状态 | 接受 RunningBoardServices 的 XPC 请求，与 RuntimeManager 核对进程 |
-| [RuntimeSceneHost](../guest/runtime-scene-host/main.m) | Guest 自研，工作区与图层协调 | 使用 FrontBoard 原生接口、进程身份及显示配置 |
+| [RuntimeBoard](../guest/runtime-services/board/service.m) | Guest 自研，进程句柄、宿主查询、[执行与资源断言](runtime-board.md)、应用及系统守护进程的状态订阅和退出通知 | 接受 RunningBoardServices 的 XPC 请求及 [audiomxd 后台播放断言](../guest/runtime-services/board/README.md#后台播放断言)，通过[执行请求接口](../guest/runtime-services/board/execution.h)统一管理短任务、播放和定位的执行资格，RuntimeManager 结合各屏可见性协调挂起与恢复 |
+| [RuntimeSceneHost](../guest/runtime-scene-host/main.m) | Guest 自研，工作区与图层协调 | 按显示器管理场景和可见性，保留后台窗口，核对目标图层提交与渲染结果，登记键盘工作区并核对编辑目标，向 FrontBoard 请求应用退出，按进程代次清理图层 |
 | backboardd | Guest 原生，显示和输入 | 通过 IOKit、HID 和图形桥接访问宿主设备 |
 | configd、wifid | Guest 原生，网络配置与无线状态 | [网络设备与路径](network.md) |
-| carkitd、airplayd、audiomxd | Guest 原生，车载连接、投屏和音频会话 | [车载专项说明](carplay-runtime.md)，依赖实际连接和媒体通道 |
+| audiomxd、mediaremoted、mediaplaybackd | Guest 原生，按需启动，管理音频会话和播放，独立于车载连接 | audiomxd 加载同版固件的 [VirtualAudio.plugin](dependencies.md#原生虚拟音频设备) 和 [音频输出插件](../guest/runtime-audio/)，通过 /dev/idroid-audio 向 RuntimeService 持有的 [AudioLink](hostlink.md#音频输出) 交付 PCM |
+| [视频服务（规划）](video-service.md) | Guest 自研，RuntimeServices 独立视频进程管理远程编解码会话 | RuntimeManager 按需激活三个媒体端口，经 ikernel 连接 Android MediaCodec |
+| H264H7.videoencoder | Guest 系统插件，向 VideoToolbox 注册 `ftvc` 显示编码器及通用 `avc1`、`hvc1` 编码器 | [视频编码](../guest/runtime-video/README.md)，通过 `/dev/idroid-video-encoder`、`avc.sock` 和 VideoEncoderLink 使用 Android MediaCodec |
+| carkitd、airplayd | Guest 原生，车载连接和投屏 | [车载专项说明](carplay-runtime.md)，依赖实际连接和媒体通道 |
 
 ## 如何追踪一个组件
 
 1. 在 [Gradle 构建配置](../app/build.gradle) 查找组件的编译任务或固件输入，核对 [APK 资源打包](../scripts/package-runtime-assets.py) 中的目标路径。
-2. 在现有[启动器生成代码](../scripts/generate-amap-launcher.py) 中核对服务标签、启动参数、运行用户和注册的 Mach 名称。组件实现及独立探针见[客体组件](guest.md)。
+2. 在[固件读取器](../guest/runtime-manager/firmware.c) 和[补充声明](../guest/runtime-manager/providers.plist) 中核对服务标签、启动参数、运行用户和注册的 Mach 名称。
 3. 在 RuntimeManager 的服务启动和退出路径核对实际提供者。区分资源未打包、服务未注册、进程退出和客户端未连接。
 
-## 治理目标
+## 随包服务链
 
-运行依赖由正式 Runtime 读取和管理。构建工具负责把声明与资源装入 APK。测试按需请求同一能力，不另存一套启动顺序。新增服务应能从本页找到提供方、消费方、启动条件和资源来源。
+RuntimeManager 直接作为 Guest PID 1 运行。系统服务读取同版固件的 `/System/Library/xpc/launchd.plist`，补充声明选择任务、注册自研服务、声明依赖及设备接入时需要激活的提供方。一个任务的多个 Mach 名称共用进程，各自维护端口。
+
+RuntimeSceneHost 使用 UIKit 主线程、FrontBoard 和 mobile persona，独立管理显示与场景。RuntimeInstaller 以 mobile 身份调用 LaunchServices 并按真实 UID 指定登记用户，安装目录变更时启动，登记完成即退出。ExternalAccessory 从主 Bundle 读取支持的协议，EA Consumer 使用自己的应用目录和 Info.plist，仅在接入期间启动。
+
+RuntimeServices 是 RuntimeManager 监督的单一服务宿主。DNS、信任服务和 RuntimeBoard 使用独立端口和串行监听队列，MobileGestalt 使用 NSXPCListener。RuntimeServices 通过 RB_WATCH_DEVICE 获取设备状态快照，后续变化由 PID 1 推送。宿主退出时 RuntimeManager 回收对应端口并重建宿主，工作区停止期间关闭重启。
+
+## 已知限制
+
+NativePanelActivity 持有硬件桥，RuntimeService 持有 GPU 和 Guest。返回首页保留面板实例和会话，停止或启动失败结束面板并清理资源；系统销毁面板后的无线恢复仍需设备验收。

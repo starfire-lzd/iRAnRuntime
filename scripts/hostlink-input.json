@@ -1,0 +1,62 @@
+{
+  "constants": {},
+  "messages": [
+    {
+      "name": "PanelInput",
+      "fields": [
+        {
+          "name": "magic",
+          "type": "u32"
+        },
+        {
+          "name": "a",
+          "type": "u32"
+        },
+        {
+          "name": "b",
+          "type": "u32"
+        },
+        {
+          "name": "c",
+          "type": "u32"
+        },
+        {
+          "name": "d",
+          "type": "u32"
+        }
+      ]
+    },
+    {
+      "name": "ForegroundInput",
+      "fields": [
+        {
+          "name": "magic",
+          "type": "u32",
+          "equal": 1195787337
+        },
+        {
+          "name": "length",
+          "type": "u32"
+        },
+        {
+          "name": "reserved0",
+          "type": "u32"
+        },
+        {
+          "name": "reserved1",
+          "type": "u32"
+        },
+        {
+          "name": "reserved2",
+          "type": "u32"
+        },
+        {
+          "name": "bundle",
+          "type": "bytes",
+          "lengthField": "length",
+          "maxLength": 512
+        }
+      ]
+    }
+  ]
+}

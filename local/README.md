@@ -1,11 +1,11 @@
 # 本地输入
 
-Gradle 从本机读取以下内容，并将运行时文件放进 Debug APK。
+Gradle 从本机读取以下内容，并将运行时文件放进 Debug 和 Release APK。
 
 | 目录或文件 | 用途 |
 | --- | --- |
 | `firmware/root/` | 已准备的 iOS 根目录，含共享缓存、launchd 服务目录、系统框架、应用和原生服务 |
-| `apps/amap.ipa` | 未加密的高德测试包 |
+| `apps/amap.ipa` | 可选的未加密高德预装样本 |
 | `carplay/CarPlay.app`、`carplay/resources/System/` | 无线桌面应用及系统资源 |
 | `carplay/configd`、`carplay/SystemConfiguration/`、`carplay/powerd.bundle/` | 网络配置和电源管理服务 |
 | `gpu/driver/` | Android GPU 驱动 |

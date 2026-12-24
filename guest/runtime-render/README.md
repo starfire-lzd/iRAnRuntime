@@ -1,7 +1,6 @@
 # 独立 QuartzCore 渲染服务
 
-RuntimeRender 是用 iOS SDK 构建的 arm64e 客体。作为 RuntimeManager 的
-`--provider com.apple.CARenderServer /usr/local/bin/runtime-render` 启动时，它由
+RuntimeRender 是用 iOS SDK 构建的 arm64e 客体。测试将 `com.apple.CARenderServer` 的提供方加入 `/usr/local/share/runtime/providers.plist`，由 RuntimeManager 按需启动。它通过
 QuartzCore 原生 check-in，创建 CAWindowServer 并注册名为 `iOSRuntime` 的
 320×240 虚拟显示。客体通过自身的 bootstrap namespace 查询服务，直接在
 QuartzCore 的 Mach 端口上通信。
@@ -17,8 +16,8 @@ ANDROID_SERIAL=aeeed727 guest/runtime-render/test.sh
 ANDROID_SERIAL=aeeed727 guest/runtime-render/test.sh --require-pixels
 ```
 
-两次测试共用 `/data/local/tmp/iosruntime-ikernel` 下的固件 root，顺序运行。
-脚本自己构建、部署测试客体并使用独立 scratch。通过
+两次测试以 `/data/local/tmp/iosruntime-ikernel` 下的固件 root 为基线，顺序运行。
+脚本通过 `test-backboard.sh` 创建隔离根目录，构建并部署 RuntimeManager、RuntimeServices 和测试客体，以 `--probe-exec` 启动查询客户端；结束后清理隔离目录。通过
 `IOSRUNTIME_DEVICE_ROOT` 可指定其他已准备的设备目录。
 
 默认测试验证独立客户端能在 CADisplay 中找到命名虚拟屏，建立有效 CAContext，
@@ -325,9 +324,9 @@ K70 的标准 UIKit 应用已验证 `UIApplication.sendEvent:`、`UIWindow.sendE
 
 运行依赖：
 
-- `runtime-trustd` 将原生 Security 请求接到已有 Android `ServerTrust`，保留证书链和
-  HTTPS 主机名验证，见 `../runtime-trustd/README.md`。
-- `idroid-dns` 提供原生 DNS-SD 服务；系统资源须包含同固件的 `usr/share/langid`。
+- RuntimeServices 中的 Trust 模块将原生 Security 请求接到已有 Android `ServerTrust`，保留证书链和
+  HTTPS 主机名验证，见 `../runtime-services/trust/README.md`。
+- RuntimeServices 中的 DNS 模块提供原生 DNS-SD 服务；系统资源须包含同固件的 `usr/share/langid`。
 - iDroid 的 Metal 补丁 `0045-Runtime-combine-disposable-depth-and-stencil-attachm.patch`
   将兼容的 memoryless Depth16/Depth32 与 Stencil8 附件合并为 D32S8，管线格式同步。
   Depth16 转为浮点 32 位深度；不需要复制临时附件内容。
@@ -341,7 +340,7 @@ K70 的标准 UIKit 应用已验证 `UIApplication.sendEvent:`、`UIWindow.sendE
 `CoreMaterial3D.framework` 和 `MaterialKit.framework`。UIKit 使用原生 FeatureFlags 选择导航栏样式；
 缺少这些配置时，新式系统导航栏退回 49 点高的旧式栏，与应用预留的浮动栏区域不一致。
 K70 补齐资源后创建原生 Liquid Glass 导航栏，系统栏高为 83 点。
-默认场景宿主通过应用的 `BSServiceDomains` 提供初始化上下文，主窗口安全区为顶部 47、底部 34 点。
+默认场景宿主通过自身 `BSServiceDomains` 声明的 UISApplicationSupportService 提供初始化上下文，主窗口安全区为顶部 47、底部 34 点。
 
 K70 已验证 BackBoard GPU 合成、AHardwareBuffer 零拷贝显示、原生计算模糊、
 图层面板开关、首页面板收起和单指地图平移。
@@ -353,3 +352,9 @@ FP16 帧缓冲每像素占 8 字节。
 
 验收记录位于 `build/native-panel/`；原生 SecTrust 正反例使用
 `tests/ikernel/test-trust-service.sh`。定位与导航不包含在本次地图显示验收中。
+
+## 启动输入回归
+
+`python3 guest/runtime-render/test-launch-inputs.py` 在宿主验证附加 IPA 的 JSON 路径清单和
+应用目录三元组参数，覆盖空格路径及首个启动目标的顺序。仅使用 Python 标准库和临时目录，
+不连接设备。

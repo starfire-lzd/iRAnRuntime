@@ -277,6 +277,19 @@ Sys proc_info(Ctx&, const uint64_t* a) {
     pid = t;
   }
   switch (call) {
+    case RUNTIME_RESOURCE_CALL: {
+      if (cap != sizeof(runtime_resource_policy) || !buf ||
+          (flavor != RUNTIME_RESOURCE_GET && flavor != RUNTIME_RESOURCE_SET))
+        return Sys::fail(d::EINVAL_);
+      runtime_resource_policy policy{};
+      if (flavor == RUNTIME_RESOURCE_SET && !trap::copy_in(&policy, buf, sizeof policy))
+        return Sys::fail(d::EFAULT_);
+      int error = proc::resource_policy(pid, flavor == RUNTIME_RESOURCE_SET, &policy);
+      if (error) return Sys::fail(error);
+      if (flavor == RUNTIME_RESOURCE_GET && !trap::copy_out(buf, &policy, sizeof policy))
+        return Sys::fail(d::EFAULT_);
+      return Sys::ok();
+    }
     case 1: {  // LISTPIDS
       int32_t bufsize = static_cast<int32_t>(cap);
       // proc_listpids passes the selection type in the pid argument and value in flavor.

@@ -364,59 +364,78 @@ static void RuntimeScheduleCarPlaySceneProbe(void) {
 
 static IMP gOriginalConfigurationIMP;
 
+static NSDictionary *RuntimeCarPlaySceneDeclaration(NSDictionary *info, NSString *role, NSString *name) {
+    NSDictionary *manifest = info[@"UIApplicationSceneManifest"];
+    NSDictionary *configurations = manifest[@"UISceneConfigurations"];
+    NSArray *declarations = configurations[role];
+    if (![declarations isKindOfClass:NSArray.class]) return nil;
+    NSDictionary *first = nil;
+    for (id candidate in declarations) {
+        if (![candidate isKindOfClass:NSDictionary.class]) continue;
+        if (!first) first = candidate;
+        if (name && [candidate[@"UISceneConfigurationName"] isEqual:name]) return candidate;
+    }
+    return first;
+}
+
 static id RuntimeCarPlayConfiguration(id self, SEL command, UIApplication *application,
                                       UISceneSession *session, UISceneConnectionOptions *options) {
+    UISceneConfiguration *original = gOriginalConfigurationIMP
+        ? ((id (*)(id, SEL, id, id, id))gOriginalConfigurationIMP)(self, command, application, session, options) : nil;
     NSString *role = session.role;
-    NSString *sceneName = nil;
-    NSString *delegateName = nil;
-    NSString *kind = nil;
-    if ([role isEqualToString:@"CPTemplateApplicationSceneSessionRoleApplication"]) {
-        sceneName = @"CPTemplateApplicationScene";
-        delegateName = @"AMapCarPlaySceneDelegate";
-        kind = @"carplay";
-    } else if ([role isEqualToString:@"CPTemplateApplicationDashboardSceneSessionRoleApplication"]) {
-        sceneName = @"CPTemplateApplicationDashboardScene";
-        delegateName = @"AMapCarPlayDashboardSceneDelegate";
-        kind = @"dashboard";
-    } else if ([role isEqualToString:@"CPTemplateApplicationInstrumentClusterSceneSessionRoleApplication"]) {
-        sceneName = @"CPTemplateApplicationInstrumentClusterScene";
-        delegateName = @"AMapCarPlayInstrumentClusterSceneDelegate";
-        kind = @"cluster";
+    NSDictionary<NSString *, NSString *> *sceneClasses = @{
+        @"CPTemplateApplicationSceneSessionRoleApplication": @"CPTemplateApplicationScene",
+        @"CPTemplateApplicationDashboardSceneSessionRoleApplication": @"CPTemplateApplicationDashboardScene",
+        @"CPTemplateApplicationInstrumentClusterSceneSessionRoleApplication": @"CPTemplateApplicationInstrumentClusterScene",
+    };
+    NSString *defaultSceneClass = sceneClasses[role];
+    if (!defaultSceneClass) return original;
+    if (original.delegateClass || original.storyboard) {
+        RuntimeScheduleCarPlaySceneProbe();
+        return original;
     }
-    if (sceneName) {
-        Class sceneClass = NSClassFromString(sceneName);
-        Class delegateClass = NSClassFromString(delegateName);
-        if (sceneClass && delegateClass) {
-            UISceneConfiguration *configuration =
-                [UISceneConfiguration configurationWithName:kind sessionRole:role];
-            configuration.sceneClass = sceneClass;
-            configuration.delegateClass = delegateClass;
-            carPlayAppLog([NSString stringWithFormat:@"configuration.%@", kind].UTF8String,
-                [NSString stringWithFormat:@"%@/%@", sceneName, delegateName].UTF8String);
-            RuntimeScheduleCarPlaySceneProbe();
-            return configuration;
-        }
-        carPlayAppLog([NSString stringWithFormat:@"configuration.%@", kind].UTF8String, "missing scene or delegate class");
+    NSDictionary *declaration = RuntimeCarPlaySceneDeclaration(NSBundle.mainBundle.infoDictionary, role, original.name);
+    if (!declaration) return original;
+    NSString *sceneName = declaration[@"UISceneClassName"] ?: defaultSceneClass;
+    NSString *delegateName = declaration[@"UISceneDelegateClassName"];
+    NSString *storyboardName = declaration[@"UISceneStoryboardFile"];
+    Class sceneClass = NSClassFromString(sceneName);
+    Class delegateClass = delegateName.length ? NSClassFromString(delegateName) : Nil;
+    if (!sceneClass || (delegateName.length && !delegateClass)) {
+        carPlayAppLog("configuration.unavailable", [NSString stringWithFormat:@"%@/%@", sceneName, delegateName].UTF8String);
+        return original;
     }
-    if (!gOriginalConfigurationIMP)
-        return nil;
-    return ((id (*)(id, SEL, id, id, id))gOriginalConfigurationIMP)(self, command, application, session, options);
+    UISceneConfiguration *configuration = [UISceneConfiguration
+        configurationWithName:declaration[@"UISceneConfigurationName"] sessionRole:role];
+    configuration.sceneClass = sceneClass;
+    configuration.delegateClass = delegateClass;
+    if (storyboardName.length) configuration.storyboard = [UIStoryboard storyboardWithName:storyboardName bundle:NSBundle.mainBundle];
+    carPlayAppLog("configuration.manifest", [NSString stringWithFormat:@"%@/%@", sceneName, delegateName].UTF8String);
+    RuntimeScheduleCarPlaySceneProbe();
+    return configuration;
 }
 
 
-static IMP gOriginalTemplateConnectWindowIMP;
-static IMP gOriginalTemplateConnectIMP;
+static NSMutableDictionary<NSString *, NSValue *> *gOriginalTemplateConnectIMPs;
+static IMP RuntimeOriginalSceneDelegate(id delegate, SEL selector) {
+    for (Class cls = object_getClass(delegate); cls; cls = class_getSuperclass(cls)) {
+        NSString *key = [NSString stringWithFormat:@"%s/%s", class_getName(cls), sel_getName(selector)];
+        NSValue *value = gOriginalTemplateConnectIMPs[key];
+        if (value) return (IMP)value.pointerValue;
+    }
+    return NULL;
+}
 static void RuntimeCarPlayTemplateDidConnect(id self, SEL command, id scene, id controller, id window) {
     carPlayAppLog("carplay.delegate.didConnect", "entered");
-    if (gOriginalTemplateConnectWindowIMP)
-        ((void (*)(id, SEL, id, id, id))gOriginalTemplateConnectWindowIMP)(self, command, scene, controller, window);
+    IMP original = RuntimeOriginalSceneDelegate(self, command);
+    if (original) ((void (*)(id, SEL, id, id, id))original)(self, command, scene, controller, window);
     carPlayAppLog("carplay.delegate.didConnect", "completed");
 }
 
 static void RuntimeCarPlayTemplateDidConnectNoWindow(id self, SEL command, id scene, id controller) {
     carPlayAppLog("carplay.delegate.didConnectNoWindow", "entered");
-    if (gOriginalTemplateConnectIMP)
-        ((void (*)(id, SEL, id, id))gOriginalTemplateConnectIMP)(self, command, scene, controller);
+    IMP original = RuntimeOriginalSceneDelegate(self, command);
+    if (original) ((void (*)(id, SEL, id, id))original)(self, command, scene, controller);
     carPlayAppLog("carplay.delegate.didConnectNoWindow", "completed");
 }
 
@@ -426,51 +445,55 @@ static void InstallCarPlaySceneDelegateHook(void) {
         @selector(templateApplicationScene:didConnectInterfaceController:),
     };
     IMP hooks[2] = { (IMP)RuntimeCarPlayTemplateDidConnect, (IMP)RuntimeCarPlayTemplateDidConnectNoWindow };
-    int count = objc_getClassList(NULL, 0);
-    if (count <= 0) return;
-    Class *classes = calloc((size_t)count, sizeof *classes);
-    if (!classes) return;
-    count = objc_getClassList(classes, count);
-    for (int i = 0; i < count; i++) {
-        const char *name = class_getName(classes[i]);
-        if (!strstr(name, "CarPlaySceneDelegate")) continue;
-        for (int s = 0; s < 2; s++) {
-            Method method = class_getInstanceMethod(classes[i], selectors[s]);
-            if (!method) continue;
-            IMP original = method_getImplementation(method);
-            if (original == hooks[s]) continue;
-            if (s == 0 && !gOriginalTemplateConnectWindowIMP) gOriginalTemplateConnectWindowIMP = original;
-            if (s == 1 && !gOriginalTemplateConnectIMP) gOriginalTemplateConnectIMP = original;
-            method_setImplementation(method, hooks[s]);
-            carPlayAppLog("carplay.delegate.hook", s == 0 ? "window" : "nowindow");
+    if (!gOriginalTemplateConnectIMPs) gOriginalTemplateConnectIMPs = [[NSMutableDictionary alloc] init];
+    NSDictionary *manifest = [NSBundle.mainBundle objectForInfoDictionaryKey:@"UIApplicationSceneManifest"];
+    NSDictionary *configurations = manifest[@"UISceneConfigurations"];
+    for (NSString *role in configurations) {
+        if (![role hasPrefix:@"CPTemplateApplication"]) continue;
+        for (NSDictionary *configuration in configurations[role]) {
+            NSString *name = configuration[@"UISceneDelegateClassName"];
+            Class cls = name.length ? NSClassFromString(name) : Nil;
+            if (!cls) continue;
+            for (int s = 0; s < 2; s++) {
+                Method method = class_getInstanceMethod(cls, selectors[s]);
+                if (!method) continue;
+                IMP original = method_getImplementation(method);
+                if (original == hooks[s]) continue;
+                NSString *key = [NSString stringWithFormat:@"%s/%s", class_getName(cls), sel_getName(selectors[s])];
+                gOriginalTemplateConnectIMPs[key] = [NSValue valueWithPointer:(const void *)original];
+                if (!class_addMethod(cls, selectors[s], hooks[s], method_getTypeEncoding(method)))
+                    method_setImplementation(method, hooks[s]);
+                carPlayAppLog("carplay.delegate.hook", name.UTF8String);
+            }
         }
     }
-    free(classes);
+}
+
+static IMP gOriginalSetApplicationDelegateIMP;
+static void RuntimeSetApplicationDelegate(UIApplication *application, SEL selector, id delegate) {
+    if (delegate) {
+        Class cls = object_getClass(delegate);
+        SEL configuration = @selector(application:configurationForConnectingSceneSession:options:);
+        Method method = class_getInstanceMethod(cls, configuration);
+        IMP original = method ? method_getImplementation(method) : NULL;
+        if (original != (IMP)RuntimeCarPlayConfiguration) {
+            gOriginalConfigurationIMP = original;
+            const char *types = method ? method_getTypeEncoding(method) : "@@:@@@";
+            if (!class_addMethod(cls, configuration, (IMP)RuntimeCarPlayConfiguration, types))
+                method_setImplementation(method, (IMP)RuntimeCarPlayConfiguration);
+            carPlayAppLog("configuration.hook", class_getName(cls));
+        }
+    }
+    ((void (*)(id, SEL, id))gOriginalSetApplicationDelegateIMP)(application, selector, delegate);
 }
 
 static void InstallCarPlayConfigurationHook(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        SEL selector = @selector(application:configurationForConnectingSceneSession:options:);
-        int count = objc_getClassList(NULL, 0);
-        if (count <= 0) return;
-        Class *classes = calloc((size_t)count, sizeof *classes);
-        if (!classes) return;
-        count = objc_getClassList(classes, count);
-        for (int i = 0; i < count; i++) {
-            const char *name = class_getName(classes[i]);
-            if (!strstr(name, "AppDelegate")) continue;
-            Method method = class_getInstanceMethod(classes[i], selector);
-            if (!method) continue;
-            if (!gOriginalConfigurationIMP) {
-                gOriginalConfigurationIMP = method_getImplementation(method);
-                method_setImplementation(method, (IMP)RuntimeCarPlayConfiguration);
-                carPlayAppLog("configuration.hook", name);
-            }
-        }
-        free(classes);
-        if (!gOriginalConfigurationIMP)
-            carPlayAppLog("configuration.hook", "no AppDelegate method");
+        Method setter = class_getInstanceMethod(UIApplication.class, @selector(setDelegate:));
+        if (!setter) return;
+        gOriginalSetApplicationDelegateIMP = method_getImplementation(setter);
+        method_setImplementation(setter, (IMP)RuntimeSetApplicationDelegate);
     });
 }
 

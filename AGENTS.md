@@ -4,6 +4,7 @@
 
 - AndroidRuntime 是单模块 Android APK 工程，正式构建入口为仓库根目录的 Gradle Wrapper 和 `:app`。环境准备与命令见[构建说明](docs/build.md)。开发顺序和阶段验收以[实施路线图](docs/runtime-roadmap.md)为准。
 - 开发前阅读[架构说明](docs/architecture.md)、相关专项文档和组件 README。修改接口时同步检查调用方、服务端和打包配置。
+- 当前项目需要多个 Agent 协作，按[多 Agent 协作规范](docs/agent-pipeline.md)拆分任务、分配职责和验收结果。
 - Android 界面和硬件桥接放在 `app/src/main/`，ikernel 放在 `app/src/main/cpp/kernel/`，客体服务放在 `guest/`，构建工具放在 `tools/`，回归用例放在 `tests/` 或相应模块的测试目录。
 - 优先扩展现有组件。已有自研服务继续完善，新增简单服务优先自研，复杂跨进程服务优先复用原生进程。目标进程内优先使用原生 iOS 依赖库。
 - Android Host 提供实际硬件能力和状态。通用兼容问题在所属系统层解决，禁止按特定应用、包名或接收端添加专用补丁。

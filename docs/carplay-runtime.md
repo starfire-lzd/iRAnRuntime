@@ -1,5 +1,7 @@
 # CarPlay 服务与显示专项验证
 
+本页保存车载专项的阶段实现与设备记录。当前 APK 入口、脚本名称和工作区目录见[运行环境](workspace.md)及[测试入口](testing.md)。
+
 日常运行从 [APK 首页](../README.md#构建和安装)进入无线桌面。开发顺序和交付条件见[实施路线图](runtime-roadmap.md)。本文保留各次隔离实验的配置、观测值与当时的限制。
 
 | 范围 | 验证目标 | 边界 |
@@ -17,7 +19,7 @@
   └── 准备或复用设备测试根目录 /data/local/tmp/iosruntime-androidruntime-carplay/root
       └── ikernel
           └── RuntimeManager (客体进程 1)
-              ├── 基础服务：notifyd、cfprefsd、MobileGestaltHelper
+              ├── 基础服务：notifyd、cfprefsd、RuntimeServices
               ├── CarPlay 服务：carkitd（mobile persona，按需由 RuntimeManager 拉起）
               └── runtime-carplay（CarKit 客户端就绪探针）
 ```
@@ -34,7 +36,7 @@
 | --- | --- | --- | --- |
 | `notifyd` | mobile | Darwin notification，服务和客户端注册通知 | `launchd.plist` |
 | `cfprefsd` | mobile | 偏好配置读写，carkitd 配置及状态 | `launchd.plist` |
-| `MobileGestaltHelper` | mobile | 设备信息查询 | `launchd.plist` |
+| `RuntimeServices` | 系统 | 设备信息查询、RunningBoard、DNS 与信任服务 | `providers.plist` |
 | `carkitd` | mobile (uid/gid 501) | CarKit 服务端，提供车辆管理和 CarPlay 会话服务 | `launchd.plist` |
 | `runtime-carplay` | mobile | 原生客户端探针，加载 CarKit.framework 并发起真实 XPC 请求 | `guest/runtime-carplay` |
 
@@ -45,7 +47,7 @@
 启动链：
 
 1. Android 侧解包运行时资产并启动 ikernel。
-2. RuntimeManager 注册并启动基础服务：`notifyd` → `cfprefsd` → `MobileGestaltHelper`。
+2. RuntimeManager 注册并启动基础服务：`notifyd` → `cfprefsd` → `RuntimeServices`。
 3. RuntimeManager 注册 `carkitd` 的 MachServices，并按需拉起 `carkitd`，以 mobile persona（uid 501/gid 501）运行。
 4. RuntimeManager 启动 `runtime-carplay`。探针通过 `NSXPCConnection` 连接 carkitd 的 Mach 服务，完成真实往返查询。
 
@@ -125,8 +127,8 @@ Android 面板（NativePanelActivity，carplay_viewer 模式）
   └── 图形宿主（libamapgpu.so 与显示中继）
       └── RuntimeDisplay / RuntimeRender（1280×720 @ 30fps 虚拟车载屏）
           └── ikernel / RuntimeManager (客体进程 1)
-              ├── 基础服务：notifyd、cfprefsd、MobileGestaltHelper、backboardd
-              ├── RunningBoard：runtime-board-xpc（com.apple.runningboard）
+              ├── 基础服务：notifyd、cfprefsd、RuntimeServices、backboardd
+              ├── RunningBoard：RuntimeServices（com.apple.runningboard）
               ├── 场景与窗口：runtime-scene-host（FBSDisplayIdentity 与场景接入）
               └── 原生桌面：CarPlay.app → DashBoard.framework
 ```
@@ -134,10 +136,10 @@ Android 面板（NativePanelActivity，carplay_viewer 模式）
 - Android 侧 `NativePanelActivity` 新增 `carplay_viewer` / `panel_control` 选项。隔离探针的车载面板不自动启动 `AmapRuntimeService`，不连接高德的 panel control socket，仅作为 GPU 显示输出的接收器；高德入口行为保持不变。
 - `scripts/run-carplay-desktop.sh` 复用现有 `test-backboard.sh` 和 `generate-amap-launcher.py`，新增 `carplay-desktop` 模式，不建立第二套 ikernel 或进程管理。
 - 虚拟车载屏使用 `--panel 1280x720 --panel-scale 2`，对应 640×360 逻辑坐标（CarPlay 标准 5×3 网格）；GPU Host 以 `--display 'run-as dev.androidruntime.ikernel .../libdisplayrelay.so' --mode 1280x720` 输出帧。此前传入 `--refresh 60` 会写入 `CA_HEARTBEAT_RATE=60` 并抑制桌面 SwapEnd，现已移除该覆盖，使用默认刷新路径。
-- 桌面使用本地 `local/carplay/CarPlay.app` 与 `local/carplay/resources`，由 `tools/ikernel/pack-app.py` 打包为系统应用 IPA（`--allow-arm64e`）；`generate-amap-launcher.py` 在 `carplay-desktop` 模式注入 `libRuntimeLocation.dylib` 和 `libRuntimeCarPlayDesktop.dylib`，设置 `XPC_SERVICE_NAME=com.apple.CarPlayApp`、`__CFBundleIdentifier=com.apple.CarPlayApp`，并注册 `com.apple.CarPlayApp` 的 MachServices。
-- CarPlay 首页第 0 页的小组件直接复用原生 `DBTodayViewController` 的三张玻璃卡片（`DBNavigationMapWidgetViewController` 小地图、`DBNavigationInstructionWidgetViewController` 天气、`DBNowPlayingWidgetViewController` 日历），由 `runtime-carplay-desktop` 填入实时内容，不依赖 WidgetKit 扩展或 SpringBoard：小地图使用高德公开瓦片（`webrd0{1-4}.is.autonavi.com`，Web Mercator、缩放/平移、当前定位蓝点与“高德地图”署名），天气来自 Open-Meteo（当前温度/天气码/最高最低温）并使用 Nominatim 反查城市名，日历由 Foundation 本地生成月视图与实时时钟，位置来自宿主定位桥 `libRuntimeLocation.dylib`（`CarPlay.app/Info.plist` 增加定位用途说明）。
+- 桌面使用本地 `local/carplay/CarPlay.app` 与 `local/carplay/resources`，由 `tools/ikernel/pack-app.py` 打包为系统应用 IPA（`--allow-arm64e`）；RuntimeManager 为桌面注入 `libRuntimeCarPlayDesktop.dylib`，设置 `XPC_SERVICE_NAME=com.apple.CarPlayApp`、`__CFBundleIdentifier=com.apple.CarPlayApp`，并注册 `com.apple.CarPlayApp` 的 MachServices。
+- CarPlay 首页第 0 页的小组件直接复用原生 `DBTodayViewController` 的三张玻璃卡片（`DBNavigationMapWidgetViewController` 小地图、`DBNavigationInstructionWidgetViewController` 天气、`DBNowPlayingWidgetViewController` 日历），由 `runtime-carplay-desktop` 填入实时内容，不依赖 WidgetKit 扩展或 SpringBoard：小地图使用高德公开瓦片（`webrd0{1-4}.is.autonavi.com`，Web Mercator、缩放/平移、当前定位蓝点与“高德地图”署名），天气来自 Open-Meteo（当前温度/天气码/最高最低温）并使用 Nominatim 反查城市名，日历由 Foundation 本地生成月视图与实时时钟，位置来自原生 CoreLocation（`CarPlay.app/Info.plist` 增加定位用途说明）。
 - 高德 CarPlay 场景由 `guest/runtime-carplay-app` 提供原生桥接：在 `AMapiPhone` 进程内还原历史工程验证过的链路，`iosruntime_vehicle_*` 使用 `CPTemplateApplicationScene` + `CPInterfaceController` + `CPTemplateProviding` 本地模板宿主，响应 `setRootTemplate`/`pushTemplate`/`requestNavigationProvider` 等选择器，并创建 `CPWindow` 挂载 `WINCarPlayViewController`。`test-backboard.sh` 在存在 `extra-launch-*.json` 时把备选应用可执行文件加入 `--gpu-only` 白名单，确保高德 `AMapSurface` 的 Metal 地图能真实出帧。`run-carplay-desktop.sh --with-amap` 会把本地高德 IPA 作为备选应用一并部署；桌面点击高德图标后 `runtime-scene-host` 创建并激活 `CPTemplateApplicationScene`，模板宿主接管 `setRootTemplate:`，输出原生 CarPlay 地图模板（收藏/语音/搜索/导航/平移/缩放控件）与真实高德地图瓦片。
-- `guest/runtime-carplay-desktop/main.m` 提供宿主适配：应用目录/真实图标模型、DashBoard 环境类、`RBSProcessIdentity`/`FBSDisplayIdentity`、UIKit/CoreAnimation 兼容方法、HMF bundle 兼容、IconServices 图标与 SpringBoardHome `SBIcon` 图像 hook、CarPlay 壁纸和左侧状态栏，并在场景激活后挂载 `DBDashboardRootViewController` 和首页控制器。左侧状态栏的状态区域接入 DashBoard 原生 `DBStatusBarViewController` + `STUIStatusBar`，并将可视化 provider 指定为 `STUIStatusBarVisualProvider_CarPlayVertical`，由 `DBStatusBarStateProvider` 提供时间、电池、Wi-Fi/蜂窝状态；最近应用图标使用 DashBoard 原生 `DBAppDockButton`，九宫格 Home 按钮使用原生 `DBHomeButton`。宿主面板触摸通过 `hostlink.cpp` 写入客体 `/private/var/tmp/runtime-panel-touch`，由 `runtime-carplay-desktop` 合成 UIKit `UITouch`/`UIEvent` 注入当前 `UIWindow`：Home 按钮触发原生按钮事件并滚动回应用首页，最近应用图标触发 `LSApplicationWorkspace openApplicationWithBundleID:`。状态数据来自 Android 宿主的真实 `dumpsys battery` / `cmd wifi status` 快照，由 `test-backboard.sh` 写入客体 `/private/var/tmp/runtime-host-status`，不在客体侧伪造常量。图标目录使用本地已安装 CarPlay 应用与高德的真实图标；壁纸来自固件 `CarPlayUIServices.framework/WallpaperHero-*.jpg`。不修改 CarPlay.app 或 Apple 系统二进制。
+- `guest/runtime-carplay-desktop/main.m` 提供宿主适配：应用目录/真实图标模型、DashBoard 环境类、`RBSProcessIdentity`/`FBSDisplayIdentity`、UIKit/CoreAnimation 兼容方法、HMF bundle 兼容、IconServices 图标与 SpringBoardHome `SBIcon` 图像 hook、CarPlay 壁纸和左侧状态栏，并在场景激活后挂载 `DBDashboardRootViewController` 和首页控制器。左侧状态栏的状态区域接入 DashBoard 原生 `DBStatusBarViewController` + `STUIStatusBar`，并将可视化 provider 指定为 `STUIStatusBarVisualProvider_CarPlayVertical`，由 `DBStatusBarStateProvider` 提供时间、电池、Wi-Fi/蜂窝状态；最近应用图标使用 DashBoard 原生 `DBAppDockButton`，九宫格 Home 按钮使用原生 `DBHomeButton`。宿主面板触摸通过 `hl-panel` 的 IDTC 订阅传入客体，由 `runtime-carplay-desktop` 合成 UIKit `UITouch`/`UIEvent` 注入当前 `UIWindow`：Home 按钮触发原生按钮事件并滚动回应用首页，最近应用图标触发 `LSApplicationWorkspace openApplicationWithBundleID:`。状态数据来自 Android 宿主的真实 `dumpsys battery` / `cmd wifi status` 快照，由 `test-backboard.sh` 写入客体 `/private/var/tmp/runtime-host-status`，不在客体侧伪造常量。图标目录使用本地已安装 CarPlay 应用与高德的真实图标；壁纸来自固件 `CarPlayUIServices.framework/WallpaperHero-*.jpg`。不修改 CarPlay.app 或 Apple 系统二进制。
 
 ### 9.2 启动与停止
 
@@ -186,7 +188,7 @@ ANDROID_SERIAL=aeeed727 IOSRUNTIME_TEST_SECONDS=22 scripts/run-carplay-desktop.s
 
 | 依赖 | 实际状态 | 说明 |
 | --- | --- | --- |
-| RunningBoard | 已由 `runtime-board-xpc` 提供 `com.apple.runningboard` | DashBoard 场景、前后台和 Workspace 请求正常；`Error acquiring assertion: NSPOSIXErrorDomain Code=45 "Operation not supported"` 等断言失败为部分断言类型未实现，不阻塞桌面渲染。 |
+| RunningBoard | 已由 `RuntimeServices` 提供 `com.apple.runningboard` | DashBoard 场景、前后台和 Workspace 请求正常；`Error acquiring assertion: NSPOSIXErrorDomain Code=45 "Operation not supported"` 等断言失败为部分断言类型未实现，不阻塞桌面渲染。 |
 | FrontBoard / BackBoard | 已启用 `backboardd`、`runtime-scene-host` | 1280×720 车载 Display 和场景上下文挂接成功，SwapEnd 正常送出。 |
 | CarPlayServices | 共享缓存中加载，无需额外守护进程 | `CRSIconLayoutController` 等负责图标分页/布局；图标使用固件 `CarPlayUIServices.framework/Icons` 真实资源，分页与标签正常。 |
 | CoreMedia | 框架可从共享缓存解析，本阶段未启动媒体会话 | `airplayd` 已按需拉起并注册 Mach 服务；`mediaplayd`、`mediaremoted` 与 CoreMedia 音视频会话留待真实车机阶段。 |
@@ -203,13 +205,13 @@ ANDROID_SERIAL=aeeed727 IOSRUNTIME_TEST_SECONDS=22 scripts/run-carplay-desktop.s
 
 ### 9.6 音频输出与宿主能力桥
 
-- `NativePanelActivity` 新增独立音频接收线程：连接 ikernel 在 `panel_port + 1` 开放的音频端口（`--panel-port` 自动启用），按 16 字节 `IDAU` 头（采样率/声道/位宽）创建 Android `AudioTrack`，持续消费 PCM 并输出到媒体音量通道。真机端到端验证已通过：在 `IOSRUNTIME_AUDIO_PROBE=1` 下，`test-backboard.sh` 将 `guest/runtime-carplay-audio-probe` 部署为 `/usr/libexec/audiomxd`，桌面点击高德图标后由 ikernel 以真实 `audiomxd` 身份启动；探针打开 `/dev/idroid-audio` 写入 48kHz/mono/16bit 的 440Hz 测试音（220 个 20ms 块），kernel 日志出现 `ikernel: audio link on 127.0.0.1:<panel_port+1>`，Android 侧 logcat 出现 `Audio link connected on port 38292` 与 `Audio playback 48000 Hz channels=1 bits=16`。desktop 进程直接打开 `/dev/idroid-audio` 仍会被真实权限拒绝（`EPERM`），这是预期的权限语义。
+- `NativePanelActivity` 新增独立音频接收线程：连接 ikernel 的 `hl-audio` Unix 域套接字，按 16 字节 `IDAU` 头（采样率/声道/位宽）创建 Android `AudioTrack`，持续消费 PCM 并输出到媒体音量通道。真机端到端验证已通过：在 `IOSRUNTIME_AUDIO_PROBE=1` 下，`test-backboard.sh` 将 `guest/runtime-carplay-audio-probe` 部署为 `/usr/libexec/audiomxd`，桌面点击高德图标后由 ikernel 以真实 `audiomxd` 身份启动；探针打开 `/dev/idroid-audio` 写入 48kHz/mono/16bit 的 440Hz 测试音（220 个 20ms 块），kernel 日志出现 `ikernel: audio link on 127.0.0.1:<panel_port+1>`，Android 侧 logcat 出现 `Audio link connected on port 38292` 与 `Audio playback 48000 Hz channels=1 bits=16`。desktop 进程直接打开 `/dev/idroid-audio` 仍会被真实权限拒绝（`EPERM`），这是预期的权限语义。
 - `test-backboard.sh` 的宿主状态桥新增 Bluetooth 状态采集（`settings get global bluetooth_on`），并在客体根写入 `/private/var/tmp/runtime-host-capabilities`：`wifi_available=1`、`wifi_enabled`、`wifi_connected`、`wifi_rssi`、`bluetooth_available=1`、`bluetooth_enabled`、`bluetooth_state`、`bluetooth_name`、`bluetooth_bonded`（来自真实 `dumpsys bluetooth_manager`）。`runtime-carplay` 探针启动时读取并输出真实能力：实测 `[CarPlay] host.capabilities phase=compat wifi_available=1 wifi_enabled=1 wifi_connected=1 wifi_rssi=-60 bluetooth_available=1 bluetooth_enabled=1 bluetooth_state=ON bluetooth_bonded=8`（`build/host-capabilities-check3.log`），随后 CarKit 探针仍正常完成 `vehicle.query.completed count=0` 与 `service.ready`。
 - 这些能力文件仅描述宿主真实状态，不伪造 CarPlay 建联；后续原生 CarPlay 建联逻辑继续由 carkitd/CarPlay 原生协议负责，兼容层只补齐其需要的蓝牙/Wi-Fi 基础能力。
-- 蓝牙底层宿主桥：`NativePanelActivity` 在 CarPlay 视图模式下启动 `AndroidBluetoothBridge`（`app/src/debug/java/dev/iosruntime/ikernel/AndroidBluetoothBridge.java`，需 `BLUETOOTH_CONNECT` 运行时权限；首次可在 Activity 授权或执行 `adb shell pm grant dev.androidruntime.ikernel android.permission.BLUETOOTH_CONNECT`），使用真实 `BluetoothAdapter.listenUsingRfcommWithServiceRecord("iAP2", 00000000-deca-fade-deca-deafdecacafe)` 注册 Apple 无线 iAP2 电话侧 RFCOMM 端点，仅接受已配对设备并保持读取会话。真机验证：logcat 出现 `iDroidBLE: Incoming RFCOMM listening service=iAP2`、`iDroidBLE: Bluetooth bonded devices=8`，`dumpsys bluetooth_manager` 出现 `STATE_LISTENING ROLE_LISTEN ... RFCOMM iAP2`（`build/bluetooth-bridge-desktop.log`、`build/bluetooth-bridge-desktop.png`；`runtime-render/carplay.FpPnHe/guest.log` 出现 `host.capabilities ... bluetooth_state=ON bluetooth_bonded=8`）。该桥把接受后的 RFCOMM 字节流经回环 TCP 转发到 ikernel 蓝牙 hostlink（`panel_port + 3`）。客体侧不再使用自建 iAP2 协议守护进程：`guest/runtime-acc-transport/main.m` 作为 `/usr/local/bin/runtime-acc-transport` 由 RuntimeManager 以 `--autostart-provider dev.iosruntime.acc-transport` 拉起，通过 dlopen CoreAccessories.framework 的 `ACCTransportClient` 在原生 `accessoryd` 上创建 Bluetooth/iAP2 端点，只负责把 `/dev/idroid-bt` 字节流与 `ACCTransportClient` 的 `processIncomingData:forEndpointWithUUID:` / `dataOutHandler` 双向转发；iAP2 链路、鉴别、认证与后续 EA 会话均由客体原生 CoreAccessories/accessoryd 负责。`hostlink.cpp` 实现 `/dev/idroid-bt` 双向非阻塞字节转发，`bsd.cpp` 仅允许 `runtime-acc-transport`/`bluetoothd` 以 `O_RDWR` 打开。
+- 蓝牙底层宿主桥：`NativePanelActivity` 在 CarPlay 视图模式下启动 `AndroidBluetoothBridge`（`app/src/main/java/dev/iosruntime/ikernel/AndroidBluetoothBridge.java`，需 `BLUETOOTH_CONNECT` 运行时权限；首次可在 Activity 授权或执行 `adb shell pm grant dev.androidruntime.ikernel android.permission.BLUETOOTH_CONNECT`），使用真实 `BluetoothAdapter.listenUsingRfcommWithServiceRecord("iAP2", 00000000-deca-fade-deca-deafdecacafe)` 注册 Apple 无线 iAP2 电话侧 RFCOMM 端点，仅接受已配对设备并保持读取会话。真机验证：logcat 出现 `iDroidBLE: Incoming RFCOMM listening service=iAP2`、`iDroidBLE: Bluetooth bonded devices=8`，`dumpsys bluetooth_manager` 出现 `STATE_LISTENING ROLE_LISTEN ... RFCOMM iAP2`（`build/bluetooth-bridge-desktop.log`、`build/bluetooth-bridge-desktop.png`；`runtime-render/carplay.FpPnHe/guest.log` 出现 `host.capabilities ... bluetooth_state=ON bluetooth_bonded=8`）。该桥把接受后的 RFCOMM 字节流经 `hl-bluetooth` 转发到 ikernel 蓝牙设备。客体侧不再使用自建 iAP2 协议守护进程：`guest/runtime-services/acc-transport/main.m` 作为 `/usr/local/bin/runtime-acc-transport` 由 RuntimeManager 以 `--autostart-provider dev.iosruntime.acc-transport` 拉起，通过 dlopen CoreAccessories.framework 的 `ACCTransportClient` 在原生 `accessoryd` 上创建 Bluetooth/iAP2 端点，只负责把 `/dev/idroid-bt` 字节流与 `ACCTransportClient` 的 `processIncomingData:forEndpointWithUUID:` / `dataOutHandler` 双向转发；iAP2 链路、鉴别、认证与后续 EA 会话均由客体原生 CoreAccessories/accessoryd 负责。`hostlink.cpp` 实现 `/dev/idroid-bt` 双向非阻塞字节转发，`bsd.cpp` 仅允许 `runtime-acc-transport`/`bluetoothd` 以 `O_RDWR` 打开。
 
-- Wi-Fi 底层宿主桥（状态 + 扫描 + 入网 + 热点 + 单 socket 路由 + mDNS 发现）：ikernel 的 `--wifi-socket` 除 Unix socket 外支持回环 TCP 地址（`--wifi-socket tcp:<port>`，仅绕过本地 TCP 测试客户端的 `SO_PEERCRED` 同 UID 限制，不改变 Unix socket 的真实权限语义）。CarPlay 视图窗口在 `NativePanelActivity` 中启动 `AndroidWifiBridge`（`app/src/debug/java/dev/iosruntime/ikernel/AndroidWifiBridge.java`），通过真实 Android Wi-Fi API 完成：
-  1. **状态上报**：`WifiManager` / `ConnectivityManager` 读取真实电源/关联/SSID/BSSID/RSSI/频率/速率/安全类型与绑定网络的 IPv4/掩码/网关，向 ikernel 发送 `IDWF` 报告（`panel_port + 2`）；`test-backboard.sh` 在 CarPlay 桌面窗口模式自动向 ikernel 传入 `--wifi-socket tcp:<panel_port+2>`。
+- Wi-Fi 底层宿主桥（状态 + 扫描 + 入网 + 热点 + 单 socket 路由 + mDNS 发现）：ikernel 的 `--wifi-socket` 除 Unix socket 外支持回环 TCP 地址（`--wifi-socket tcp:<port>`，仅绕过本地 TCP 测试客户端的 `SO_PEERCRED` 同 UID 限制，不改变 Unix socket 的真实权限语义）。CarPlay 视图窗口在 `NativePanelActivity` 中启动 `AndroidWifiBridge`（`app/src/main/java/dev/iosruntime/ikernel/AndroidWifiBridge.java`），通过真实 Android Wi-Fi API 完成：
+  1. **状态上报**：`WifiManager` / `ConnectivityManager` 读取真实电源/关联/SSID/BSSID/RSSI/频率/速率/安全类型与绑定网络的 IPv4/掩码/网关，向 ikernel 发送 `IDWF` 报告（`hl-wifi`）；`test-backboard.sh` 在 CarPlay 桌面窗口模式自动向 ikernel 传入 `--wifi-socket tcp:<panel_port+2>`。
   2. **双向控制命令（IDWC）**：ikernel `wifi.h` 的 `Command` 扩展为 124 字节（`kCmdScan=1` / `kCmdJoin=2` / `kCmdDisconnect=3` / AP 控制等，含 SSID/security/BSSID/passphrase 字段）。客体 `Apple80211` ioctl 的 scan 请求（type 10/86）在存在 Android 宿主 client 时进入等待态，由 Android `WifiManager.startScan()` + `getScanResults()` 真实扫描后返回 `IDWS` 结果（最多 64 条，含真实 RSSI/频率/SSID/BSSID/安全类型）；SET type 1 暂存 SSID，passphrase 归类 WPA2-PSK，type 20 ASSOCIATE 触发 `kCmdJoin`，type 22 DISASSOCIATE 触发 `kCmdDisconnect`。Android 侧通过 `WifiNetworkSpecifier` + `ConnectivityManager.requestNetwork` 执行真实入网（支持 WPA2/WPA3/开放网络，WEP/EAP 明确拒绝），`onAvailable` 后通过 `IDWF` 上报新网络；断开时 unregister。
   3. **单 socket Wi-Fi 路由**：不再调用 `bindProcessToNetwork` 绑定整个应用进程。ikernel `wifi::route_socket` 只对 CarPlay 进程新建的 socket 调用 `setsockopt(SO_BINDTODEVICE, "wlan0")`（`why=carplay`），普通进程 socket 不受影响，避免影响手机其他流量；连接建立时记录 `wifi.route fd=... iface=wlan0 result=... why=carplay port=...`。
   4. **AP / P2P 热点模式**：Android bridge 实现真实热点开启/关闭（`WifiManager.startSoftAp/stopSoftAp`，logcat `Wifi AP started ssid=AndroidShare_...`），客体 `Apple80211` 的 OP_MODE 可在 STA(1) 与 AP(3) 间切换；同时保留作为 STA 加入车机 AP 的能力。P2P/Wi-Fi Direct 通过真实 `WifiP2pManager` 实现 discover/start-group/remove-group/query，客体 `net.idroid.p2p` sysctl 与 `Apple80211` 状态联动；Android 要求 P2P group 名称以 `DIRECT-xy` 开头，桥会在缺少前缀时规范化。
@@ -233,7 +235,7 @@ ANDROID_SERIAL=aeeed727 IOSRUNTIME_TEST_SECONDS=22 scripts/run-carplay-desktop.s
 ### 9.7 客体原生 iAP2 链路（CoreAccessories/accessoryd）
 
 - 兼容层不再自建 iAP2 协议/认证实现：删除了旧的 `guest/runtime-iap2`，`test-backboard.sh` 不再复制或拉起该二进制；`runtime-acc-transport` 仅做传输桥。
-- `guest/runtime-acc-transport/main.m` 使用 `ACCTransportClient sharedClient` 的 `createConnectionWithType:andIdentifier:`（Bluetooth）和 `createEndpointWithTransportType:andProtocol:andIdentifier:andDataOutHandler:forConnectionWithUUID:publishConnection:` 在原生 `accessoryd` 中注册 iAP2 端点，将 `/dev/idroid-bt` 收到的字节交给 `processIncomingData:forEndpointWithUUID:`，并把原生 `dataOutHandler`（3 参数 block，第三个参数为 `NSData`）的数据写回 `/dev/idroid-bt`；修复了 block ABI 不匹配导致的崩溃（原 1 参数 block 收到 `__NSCFString` 时崩溃）。
+- `guest/runtime-services/acc-transport/main.m` 使用 `ACCTransportClient sharedClient` 的 `createConnectionWithType:andIdentifier:`（Bluetooth）和 `createEndpointWithTransportType:andProtocol:andIdentifier:andDataOutHandler:forConnectionWithUUID:publishConnection:` 在原生 `accessoryd` 中注册 iAP2 端点，将 `/dev/idroid-bt` 收到的字节交给 `processIncomingData:forEndpointWithUUID:`，并把原生 `dataOutHandler`（3 参数 block，第三个参数为 `NSData`）的数据写回 `/dev/idroid-bt`；修复了 block ABI 不匹配导致的崩溃（原 1 参数 block 收到 `__NSCFString` 时崩溃）。
 - 真机端到端验证（清理旧 `runtime-iap2` 路径后复测：`build/acc-real-probe19.log`、`build/acc-real-probe19.out`、`build/acc-real-probe19-helper.log`；初次验证见 `build/acc-real-probe18.*`）：探针经 `adb forward` 连接 ikernel `bluetooth link on 127.0.0.1:<port>`；helper 日志出现完整双向字节转发 `bt->acc`/`acc->bt`；原生 accessoryd 发起 SYN+ACK 和 `0x1D00 StartIdentification`；探针回复符合原生校验规则的 `0x1D01 IdentificationInformation`（参数 0-10/12-13/17/24，消息列表不含 identification 消息本身，Bluetooth transport MAC 为 6 字节，EA protocol 与 transport id 合法），原生返回 `0x1D02 IdentificationAccepted`；随后原生发出 `0xAA00 RequestAuthenticationCertificate`，探针发送故意无效证书，原生返回 `0xAA04 AuthenticationFailed`。这证明原生 iAP2 link/鉴别/认证入口已真实工作，认证结果由原生栈判定而非兼容层伪造。
 - `tools/ikernel/iap2-probe.py` 作为附件侧对端探针，支持原生链路握手、StartIdentification/IdentificationInformation 往返、无效证书反向校验；`--auth-cert/--auth-key` 仅用于协议测试（原生 accessoryd 仍要求真实 MFi 证书链）。`tests/ikernel/test_iap2_probe.py` 覆盖链接帧、TLV、控制消息与鉴别信息往返。
 - 已知剩余：真实车机 RFCOMM 建联、真实 MFi 证书链认证仍需后续阶段；当前验证覆盖“Android RFCOMM 字节流 ↔ ikernel hostlink ↔ 原生 accessoryd iAP2”链路。
@@ -278,11 +280,7 @@ ANDROID_SERIAL=aeeed727 IOSRUNTIME_TEST_SECONDS=22 scripts/run-carplay-desktop.s
 
 ### 9.11 高精度定位数据映射
 
-- `AndroidLocationBridge` 在真实定位之上补充来源与 GNSS 元数据：修复字段从 11 个扩展为 13 个（新增外部配件标记与来源代码），通过 `GnssStatus.Callback` 采集可见/参与定位卫星数、C/N0 最大/均值、星座 bitmask 和逐卫星信息（`svid`/`constellationType`/`azimuthDegrees`/`elevationDegrees`/`cn0DbHz`/`usedInFix` 等）；通过 `registerGnssMeasurementsCallback` 采集原生 `GnssMeasurementsEvent`（卫星原始测量与 `GnssClock`），同时读取 `Location.getExtras()` 的 `satellites`/`usedInFix`/`maxCn0`/`meanCn0` 作为回退。`guest/runtime-location/bridge.m` 兼容旧的 11 值发送端，并把 `isProducedByAccessory` 传入 `CLLocationSourceInformation`。
-- 安卓侧把本机定位声明为外部 GNSS 来源：默认所有非 mock 的 `Location` fix 置 `accessory=1`（`CLLocationSourceInformation.isProducedByAccessory=YES`），同时 `source` 仍按 provider 映射（gps=1/network=2/fused=3/passive=4）；可通过 `Location` extra `isExternalAccessory=false/true` 显式覆盖。卫星数/C/N0 仅透传宿主真实 `GnssStatus`，不伪造 RTK/原始观测数据。
-- 外部声明数据透传：`guest/location.m` 在 `CLLocation` 上通过关联对象和 `IOSRuntimeExternalGNSS` category 提供 `externalGNSSInfo`/`gnssSatellites`/`gnssMeasurements`/`gnssClock`/`satellitesInfo`/`satelliteNum` 等只读属性（不伪造值，无宿主数据时返回空/nil），供兼容层与协议适配代码读取；`tests/ikernel/test_location_metadata.py` 覆盖这些契约。
-- 真机验证（`build/location-meta-verify.log`、`build/runtime-render/backboard.HkIM67/guest.log`、`build/external-gnss-verify.log` / `backboard.WmU1w7/guest.log` 及本轮 `build/external-gnss-metadata-verify.log` / `backboard.BSxaUj/guest.log`）：运行 CarPlay 桌面时客体日志连续出现 `RuntimeLocation received fix accuracy=30.0 ... simulated=0 accessory=1 source=3`、`source=2`，并输出 `provider=fused sats=0/23 cn0=0.0/0.0 mask=13 satInfo=23 raw=0 clock=1`（K70 仅暴露卫星列表与时钟，未暴露原始观测，故 `raw=0`）；Android logcat 同时显示 `Fix provider=fused/network`；确认非 mock 安卓定位已声明为外部 GNSS 来源，卫星列表/时钟随外部来源附带，37 项 unittest 通过。高德是否进入 `isExternalAccessory`/高精度/车道级分支仍需在真实导航路线中观察。
-- 仍无法通过兼容层生成厘米级 RTK：需要真实高精度 GNSS 接收机/CORS 差分源；当前已透传 Android 实际提供的卫星列表、`GnssMeasurements`（若设备支持）与 `GnssClock`，缺失字段不以伪造值填充。
+AndroidLocationBridge 采集位置、来源和设备支持的 GNSS 元数据。仅在提供者明确标记时报告外接来源。[LocationService](../guest/runtime-services/location/README.md) 通过原生 CoreLocation 向桌面提供位置。
 
 ### 9.12 无线协议专项实验记录
 
@@ -303,9 +301,9 @@ ANDROID_SERIAL=aeeed727 IOSRUNTIME_TEST_SECONDS=22 scripts/run-carplay-desktop.s
 - 目标：不使用证书全信任或 MFi 绕过，使用真实 Apple Accessories 证书链完成 MacPlay 与原生 `accessoryd`/`trustd` 的认证往返。
 - 问题根因：
   - MacPlay 使用 Apple Accessories 证书链（叶子证书序列号 `24ACBB48646F8077F7463523085B60D2`，签发者 `Apple Accessories Certification Authority - 00000002`），trustd XPC 请求 policy OID 为 `1.2.840.113635.100.1.52`，并携带 6 张证书与 3 个显式 anchors（`anchorsOnly=1`）。
-  - `guest/runtime-trustd/main.m` 原先只接受 TLS policy，遇到 Apple Accessory policy 直接返回拒绝；随后发现 Android host 的 Java PKIX 不识别该证书链叶子上的 Apple 私有 critical 扩展 `1.2.840.113635.100.6.36`，错误为 `unhandled critical extension` / `SunCertPathBuilderException`。
+  - `guest/runtime-services/trust/main.m` 原先只接受 TLS policy，遇到 Apple Accessory policy 直接返回拒绝；随后发现 Android host 的 Java PKIX 不识别该证书链叶子上的 Apple 私有 critical 扩展 `1.2.840.113635.100.6.36`，错误为 `unhandled critical extension` / `SunCertPathBuilderException`。
 - 实现：
-  - `guest/runtime-trustd/main.m` 明确接受 Apple Accessory policy `1.2.840.113635.100.1.52`，将证书链、显式 anchors、`anchorsOnly` 与验证时间发送给宿主 `AndroidTrustService`/`ServerTrust`；不再输出调试请求 dump，也不包含全信任开关。
+  - `guest/runtime-services/trust/main.m` 明确接受 Apple Accessory policy `1.2.840.113635.100.1.52`，将证书链、显式 anchors、`anchorsOnly` 与验证时间发送给宿主 `AndroidTrustService`/`ServerTrust`；不再输出调试请求 dump，也不包含全信任开关。
   - `app/src/main/java/dev/iosruntime/ikernel/ServerTrust.java` 增加 `AppleAccessoryExtensionChecker`（`PKIXCertPathChecker`）：在 PKIX 路径构建中声明宿主理解 Apple 私有 critical 扩展 `1.2.840.113635.100.6.36`，仍由 Java PKIX 对原始证书字节执行签名、有效期、锚点链与 `anchorsOnly` 校验，不修改证书 DER，也不放宽 TLS hostname/EKU 校验。
 - 真机验证（K70 `aeeed727` + MacPlay `MacPlayReceiver`，无任何 trust-all/MFi 绕过注入）：
   - 运行日志：`build/macplay-phone-trustdiag7.log`、`build/macplay-k70-trustdiag7.log`；guest 运行目录 `build/runtime-render/backboard.UnqS9C`。

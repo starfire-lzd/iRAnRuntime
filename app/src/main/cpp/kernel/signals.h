@@ -68,6 +68,8 @@ struct ThreadHost {
   int32_t pthread_made;
   // Published only while waiting for a location; signal wakes do not publish fixes.
   std::atomic<uint32_t>* location_wait;
+  int32_t* process_suspend_word;
+  int32_t guest_execution;
 };
 static_assert(__builtin_offsetof(ThreadHost, host_x18) == 8);
 static_assert(__builtin_offsetof(ThreadHost, host_tpidr) == 48);
@@ -79,6 +81,7 @@ static_assert(__builtin_offsetof(ThreadHost, suspend_count) == 88);
 static_assert(__builtin_offsetof(ThreadHost, fast_q) == 96);
 static_assert(__builtin_offsetof(ThreadHost, fast_uc) == 608);
 static_assert(__builtin_offsetof(ThreadHost, fast_fpsr) == 5264);
+static_assert(__builtin_offsetof(ThreadHost, process_suspend_word) == 5288);
 static_assert(__builtin_offsetof(ucontext_t, uc_mcontext) == 176);
 static_assert(__builtin_offsetof(mcontext_t, regs) == 8);
 static_assert(__builtin_offsetof(mcontext_t, sp) == 256);

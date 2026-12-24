@@ -57,7 +57,7 @@ namespace {
 void usage() {
   fprintf(stderr,
           "usage: ikernel --root DIR [--log trap,missing,load,vm,path] [-e KEY=VALUE]... "
-          "[--phone-display WxH@SCALE] [--panel-port N] [--panel-socket PATH] [--audio-socket PATH] [--panel WxH[@PPI]] [--panel-scale 2|3] [--touch-rotate DEG] [--refresh HZ] [--glass-lead US] [--adaptive-phase] [--no-frame-pace] [--serial SERIAL] [--sileo] [--tweaks] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... "
+          "[--phone-display WxH@SCALE] [--panel-port N] [--panel-socket PATH] [--audio-socket PATH] [--bluetooth-socket PATH] [--panel WxH[@PPI]] [--panel-scale 2|3] [--barometer] [--touch-rotate DEG] [--refresh HZ] [--glass-lead US] [--adaptive-phase] [--no-frame-pace] [--serial SERIAL] [--sileo] [--tweaks] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... "
           "[--scratch DIR] [--pacga-trap] [--battery-socket PATH] [--torch-socket PATH] [--wifi-socket PATH] [--wifi-profile-fd FD] "
           "[--gamepad SLOT VID PID FLAGS UUID NAME]... [--keyboard SLOT VID PID FLAGS UUID NAME]... [--mouse SLOT VID PID FLAGS UUID NAME]... "
           "[--avc-decoder] [--hevc-decoder] [--vp9-decoder] [--av1-decoder] "
@@ -156,6 +156,10 @@ int main(int argc, char** argv) {
       const char* path = argv[++i];
       hostlink::g_audio_socket = *path ? path : nullptr;
     }
+    else if (!strcmp(argv[i], "--bluetooth-socket") && i + 1 < argc) {
+      const char* path = argv[++i];
+      hostlink::g_bluetooth_socket = *path ? path : nullptr;
+    }
     else if (!strcmp(argv[i], "--panel") && i + 1 < argc) {
       unsigned pw = 0, ph = 0, ppi = 0;
       const int n = sscanf(argv[++i], "%ux%u@%u", &pw, &ph, &ppi);
@@ -165,6 +169,7 @@ int main(int argc, char** argv) {
         if (n == 3 && ppi >= 120 && ppi <= 1000) iokit::g_panel_ppi = ppi;
       }
     }
+    else if (!strcmp(argv[i], "--barometer")) iokit::g_barometer = true;
     else if (!strcmp(argv[i], "--panel-scale") && i + 1 < argc) identity::set_display_scale(atoi(argv[++i]));
     else if (!strcmp(argv[i], "--battery-socket") && i + 1 < argc) battery_socket = argv[++i];
     else if (!strcmp(argv[i], "--touch-rotate") && i + 1 < argc) {

@@ -5,19 +5,20 @@
 // another packet once this one is complete. A timestamp, a touch and a sensor sample written
 // together used to take three recv calls; now one read delivers all of them.
 #pragma once
+#include "hostlink/protocol.h"
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
 
 namespace idroid::hostlink {
 
-constexpr uint32_t kDeviceMotionMagic = 0x4d444449;  // 'IDDM'
-constexpr uint32_t kKeyboardMagic = 0x424b4449;      // 'IDKB'
-constexpr uint32_t kGamepadMagic = 0x50474449;       // 'IDGP'
-constexpr uint32_t kGamepadDeviceMagic = 0x44474449; // 'IDGD'
-constexpr uint32_t kMouseDeviceMagic = 0x444d4449;   // 'IDMD'
-constexpr uint32_t kMouseMagic = 0x524d4449;         // 'IDMR'
-constexpr uint32_t kPadTouchMagic = 0x54474449;      // 'IDGT'
+constexpr uint32_t kDeviceMotionMagic = HL_DEVICE_MOTION_MAGIC;  // 'IDDM'
+constexpr uint32_t kKeyboardMagic = HL_KEYBOARD_MAGIC;      // 'IDKB'
+constexpr uint32_t kGamepadMagic = HL_GAMEPAD_MAGIC;       // 'IDGP'
+constexpr uint32_t kGamepadDeviceMagic = HL_GAMEPAD_DEVICE_MAGIC; // 'IDGD'
+constexpr uint32_t kMouseDeviceMagic = HL_MOUSE_DEVICE_MAGIC;   // 'IDMD'
+constexpr uint32_t kMouseMagic = HL_MOUSE_MAGIC;         // 'IDMR'
+constexpr uint32_t kPadTouchMagic = HL_PAD_TOUCH_MAGIC;      // 'IDGT'
 // An external device's record: the 20-byte header, then DeviceInfo's uuid and name.
 constexpr size_t kDeviceRecordSize = 20 + 40 + 128;
 
@@ -45,7 +46,7 @@ class PanelReader {
       if (end_ - start_ >= 20) {
         const uint8_t* packet = data_ + start_;
         uint32_t magic;
-        memcpy(&magic, packet, sizeof magic);
+        magic = hl_get_uint(packet, sizeof magic);
         const size_t size = record_size(magic);
         if (end_ - start_ >= size) {
           start_ += size;
@@ -62,6 +63,21 @@ class PanelReader {
       if (n <= 0) return nullptr;
       end_ += static_cast<size_t>(n);
     }
+  }
+
+  template <typename Read>
+  bool payload(Read read, uint8_t* output, size_t size) {
+    size_t buffered = end_ - start_;
+    if (buffered > size) buffered = size;
+    if (buffered) memcpy(output, data_ + start_, buffered);
+    start_ += buffered;
+    while (buffered < size) {
+      auto n = read(output + buffered, size - buffered);
+      if (n < 0 && errno == EINTR) continue;
+      if (n <= 0) return false;
+      buffered += static_cast<size_t>(n);
+    }
+    return true;
   }
 
  private:

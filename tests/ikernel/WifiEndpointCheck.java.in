@@ -1,0 +1,123 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+package dev.iosruntime.ikernel;
+
+import java.io.IOException;
+import java.util.HashSet;
+import java.util.Set;
+import java.util.concurrent.ScheduledFuture;
+
+public final class WifiEndpointCheck implements HostDevice {
+    private static int networkStarts, networkStops, scans, receivers, peerStops, groupStops, channels;
+    private static int requests, hotspots, discoveries;
+    private static final int OP_SCAN=1, OP_STOP_AP=5, OP_P2P_DISCOVER=6, OP_P2P_QUERY=11, OP_BROWSE=12;
+    private final WifiLink link = new WifiLink();
+    private final Context context = new Context();
+    private final WifiManager wifi = new WifiManager();
+    private final WifiP2pManager p2p = new WifiP2pManager();
+    private final Handler mainHandler = new Handler();
+    private final Object connectivity = new Object(), scanCallback = new Object(), routeLock = new Object();
+    private final ServiceEndpoint radioEndpoint = new ServiceEndpoint(1,5);
+    private final ServiceEndpoint p2pEndpoint = new ServiceEndpoint(6,11);
+    private final ServiceEndpoint discoveryEndpoint = new ServiceEndpoint(12,12);
+    private WifiNetworks networks;
+    private WifiP2pManager.Channel p2pChannel;
+    private Object p2pReceiver;
+    private ScheduledFuture<?> reportTimer, scanTimer;
+    private byte[] latestJoinResult, latestScan;
+    private boolean closed, scanRegistered, p2pDiscovering, p2pGroupActive, p2pGroupOwner, apActive, apStarting;
+    private int scanSeq, p2pFrequency, p2pPeerCount;
+    private String p2pSsid="",p2pPassphrase="",p2pIfname="",apSsid="",apPassphrase="";
+    private byte[] p2pOwnerMac, p2pClientMac, p2pGateway;
+    private WifiManager.LocalOnlyHotspotReservation hotspot;
+    private WifiManager.LocalOnlyHotspotCallback hotspotCallback;
+    private void networkChanged() { }
+    private void sendNetworkReport() { }
+    private void refreshP2pState() { }
+    private void sendP2pReport() { }
+    private void sendDiscovery() { }
+    private void handleCommand(WifiCodec.Command command) { }
+    private void releaseRequestLocked() { requests++; }
+    private void registerP2pReceiver() { p2pReceiver=new Object(); receivers++; }
+    private void stopDiscovery() { discoveries++; }
+    static final class WifiCodec { static final class Command {} }
+    static final class WifiLink {
+        interface Endpoint { boolean accepts(int op); void connected() throws IOException; void command(WifiCodec.Command command) throws IOException; }
+        final Set<Endpoint> registered=new HashSet<>(); int opens,closes;
+        void register(Endpoint endpoint){if(registered.isEmpty())opens++;registered.add(endpoint);}
+        void unregister(Endpoint endpoint){if(registered.remove(endpoint)&&registered.isEmpty())closes++;}
+        boolean send(byte[] message){return true;}
+        ScheduledFuture<?> repeat(Endpoint endpoint,Runnable action,long delay){return null;}
+        void close(){registered.clear();}
+    }
+    static final class WifiNetworks {
+        WifiNetworks(Object manager,Runnable changed){networkStarts++;}
+        void close(){networkStops++;}
+    }
+    static final class Context {
+        Object getMainExecutor(){return null;}
+        void unregisterReceiver(Object receiver){receivers--;}
+    }
+    static final class Handler { Object getLooper(){return null;} }
+    static final class WifiP2pManager {
+        static final class Channel { void close(){channels--;} }
+        Channel initialize(Context context,Object looper,Object listener){channels++;return new Channel();}
+        void stopPeerDiscovery(Channel channel,Object listener){peerStops++;}
+        void removeGroup(Channel channel,Object listener){groupStops++;}
+    }
+    static final class WifiConfiguration { String SSID="test",preSharedKey="secret"; }
+    static final class SoftApConfiguration { String getSsid(){return "test";} String getPassphrase(){return "secret";} }
+    static final class WifiManager {
+        LocalOnlyHotspotCallback callback;
+        void registerScanResultsCallback(Object executor,Object callback){scans++;}
+        void unregisterScanResultsCallback(Object callback){scans--;}
+        void startLocalOnlyHotspot(LocalOnlyHotspotCallback callback,Handler handler){this.callback=callback;}
+        static class LocalOnlyHotspotCallback {
+            public void onStarted(LocalOnlyHotspotReservation reservation){}
+            public void onStopped(){}
+            public void onFailed(int reason){}
+        }
+        static final class LocalOnlyHotspotReservation {
+            int closes;
+            WifiConfiguration getWifiConfiguration(){return new WifiConfiguration();}
+            SoftApConfiguration getSoftApConfiguration(){return new SoftApConfiguration();}
+            void close(){closes++;hotspots--;}
+        }
+    }
+    static final class Log {
+        static void i(String tag,String message){}
+        static void w(String tag,String message,Throwable error){}
+        static void w(String tag,String message){}
+    }
+    /* MEMBERS */
+
+    static void check(boolean value){if(!value)throw new AssertionError();}
+    public static void main(String[] args){
+        WifiEndpointCheck bridge=new WifiEndpointCheck();
+        bridge.p2pEndpoint.start(); bridge.p2pEndpoint.start();
+        check(networkStarts==0&&scans==0&&receivers==1&&channels==1&&bridge.link.opens==1);
+        bridge.discoveryEndpoint.start(); bridge.radioEndpoint.start();
+        check(networkStarts==1&&scans==1&&bridge.link.opens==1&&bridge.link.registered.size()==3);
+        bridge.handleStartAp(1,0);
+        WifiManager.LocalOnlyHotspotCallback old=bridge.wifi.callback;
+        bridge.radioEndpoint.close();
+        check(scans==0&&networkStops==1&&requests==1&&receivers==1&&channels==1&&discoveries==0);
+        check(bridge.link.closes==0&&bridge.link.registered.size()==2);
+        WifiManager.LocalOnlyHotspotReservation late=new WifiManager.LocalOnlyHotspotReservation();
+        hotspots++; old.onStarted(late);
+        check(late.closes==1&&bridge.hotspot==null&&!bridge.apActive);
+        bridge.radioEndpoint.start(); bridge.handleStartAp(2,0);
+        old.onStopped(); old.onFailed(1);
+        check(bridge.apStarting&&networkStarts==2&&scans==1);
+        WifiManager.LocalOnlyHotspotReservation live=new WifiManager.LocalOnlyHotspotReservation();
+        hotspots++; bridge.wifi.callback.onStarted(live);
+        check(bridge.apActive&&bridge.hotspot==live&&live.closes==0);
+        bridge.p2pEndpoint.close();
+        check(receivers==0&&channels==0&&peerStops==1&&groupStops==1&&scans==1&&discoveries==0);
+        check(bridge.link.closes==0);
+        bridge.discoveryEndpoint.close();
+        check(discoveries==1&&scans==1&&bridge.link.closes==0);
+        bridge.close(); bridge.close();
+        check(scans==0&&networkStops==2&&live.closes==1&&hotspots==0&&bridge.link.closes==1);
+        bridge.start(); check(bridge.link.opens==1&&networkStarts==2);
+    }
+}

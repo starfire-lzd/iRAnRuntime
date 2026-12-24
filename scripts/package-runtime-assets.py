@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Package the private firmware and AMap as incrementally installed APK assets."""
+"""将系统固件、服务和车载桌面打包为 APK 资源。"""
 import gzip
-import importlib.util
 import json
 import os
 import plistlib
@@ -11,7 +10,6 @@ import shutil
 import stat
 import subprocess
 import sys
-from uuid import UUID
 
 def asset_path(relative):
     return '/'.join('f-' + part for part in relative.split('/')) + '.rtd'
@@ -25,12 +23,11 @@ def package_files(sources, output):
     for relative, source in sorted(sources.items()):
         info = source.lstat()
         entry = {'mode': stat.S_IMODE(info.st_mode), 'mtime': info.st_mtime_ns}
-        # Account databases and the application catalog belong to the APK.
-        # Preferences and writable containers are initialized only once.
-        if relative.startswith(('private/var/', 'private/etc/')) and not (
-                relative.startswith('private/var/containers/Bundle/') or relative in {
-                    'private/etc/passwd', 'private/etc/master.passwd', 'private/etc/group',
-                    'private/var/tmp/runtime-applications.plist'}):
+        # System accounts are refreshed with the APK; application catalogs and
+        # writable containers are initialized only once.
+        if relative.startswith(('private/var/', 'private/etc/')) and relative not in {
+                'private/var/Managed Preferences/mobile/com.apple.assistant.support.plist',
+                'private/etc/passwd', 'private/etc/master.passwd', 'private/etc/group'}:
             entry['seed'] = True
         if source.is_symlink(): entry.update(kind='link', target=os.readlink(source))
         elif source.is_dir(): entry.update(kind='directory')
@@ -57,74 +54,27 @@ def package_files(sources, output):
 def main():
     repo = Path(__file__).resolve().parents[1]
     firmware, services, output, staging = map(Path, sys.argv[1:5])
+    if len(sys.argv) != 5:
+        raise SystemExit('Usage: package-runtime-assets.py FIRMWARE SERVICES OUTPUT STAGING')
+    staging = staging / 'system'
+    state = {'tools': {
+        name: (repo / name).stat().st_mtime_ns for name in (
+            'scripts/package-runtime-assets.py', 'guest/runtime-webkit/prepare-data.sh')}}
+    state_file = staging / 'package-input.json'
+    if staging.exists() and (not state_file.exists() or json.loads(state_file.read_text()) != state):
+        shutil.rmtree(staging)
     output.mkdir(parents=True, exist_ok=True)
     staging.mkdir(parents=True, exist_ok=True)
     subprocess.run(['sh', str(repo / 'guest/runtime-webkit/prepare-data.sh'), str(staging), '0'], check=True)
     for name, target in {'etc': 'private/etc', 'var': 'private/var', 'tmp': 'private/var/tmp'}.items():
         link = staging / name
         if not link.is_symlink(): link.symlink_to(target)
-    # Stable containers keep application Data across clean builds and APK updates.
-    spec = importlib.util.spec_from_file_location('runtime_ipa', repo / 'tools/ikernel/ipa.py')
-    ipa = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(ipa)
-    ids = iter([UUID('AB095995-2A05-43D9-96D3-B91AF1BC9A01'), UUID('AB095995-2A05-43D9-96D3-B91AF1BC9A02')])
-    ipa.uuid4 = lambda: next(ids)
-    archive = Path(sys.argv[5]) if len(sys.argv) > 5 else repo / 'local/apps/amap.ipa'
-    archive_info = archive.stat()
-    archive_state = {'size': archive_info.st_size, 'mtime': archive_info.st_mtime_ns}
-    state_file = staging / 'ipa-input.json'
-    launch_file = staging / 'launch.json'
-    if not state_file.exists() or json.loads(state_file.read_text()) != archive_state:
-        bundles = staging / 'private/var/containers/Bundle/Application'
-        if bundles.exists(): shutil.rmtree(bundles)
-        launch = ipa.stage(staging, archive, None)
-        launch_file.write_text(json.dumps(launch))
-        state_file.write_text(json.dumps(archive_state))
-    shutil.copyfile(firmware / 'System/Library/xpc/launchd.plist', staging / 'launchd.plist')
-    (staging / 'idroid-dns').touch()
+    state_file.write_text(json.dumps(state))
+    desktop = repo / 'local/carplay'
     # CoreAnimation's HDRProcessor looks for this framework directory during GPU
     # startup; the firmware omits it, so backboardd aborts without it.
     hdr = staging / 'System/Library/PrivateFrameworks/HDRProcessing.framework'
     hdr.mkdir(parents=True, exist_ok=True)
-    def build_launcher(work, name, mode):
-        source = work / 'launch.c'
-        previous = source.read_bytes() if source.exists() else None
-        subprocess.run([sys.executable, str(repo / 'scripts/generate-amap-launcher.py'), str(work),
-                        '1', '1', '1', 'app', '--default-shell', mode],
-                       env=dict(os.environ, IOSRUNTIME_WIRELESS_DISPLAY='1'), check=True)
-        launcher = staging / 'usr/local/bin' / name
-        launcher.parent.mkdir(parents=True, exist_ok=True)
-        if not launcher.exists() or source.read_bytes() != previous:
-            subprocess.run(['xcrun', '--sdk', 'iphoneos', 'clang', '-target', 'arm64e-apple-ios16.0',
-                            str(source), '-o', str(launcher)], check=True)
-            subprocess.run(['codesign', '--force', '--sign', '-', str(launcher)], check=True)
-
-    build_launcher(staging, 'launch-backboard', 'amap')
-    wireless = staging / 'wireless'
-    wireless.mkdir(exist_ok=True)
-    desktop = repo / 'local/carplay'
-    packed = wireless / 'desktop.ipa'
-    subprocess.run([sys.executable, str(repo / 'tools/ikernel/pack-app.py'),
-                    str(desktop / 'CarPlay.app'), str(packed)], check=True)
-    desktop_root = wireless / 'root'
-    if desktop_root.exists():
-        shutil.rmtree(desktop_root)
-    ids = iter([UUID('AB095995-2A05-43D9-96D3-B91AF1BC9B01'), UUID('AB095995-2A05-43D9-96D3-B91AF1BC9B02')])
-    primary = ipa.stage(desktop_root, packed, allow_arm64e=True, merge_scene=True)
-    (wireless / 'launch.json').write_text(json.dumps(primary))
-    shutil.copyfile(launch_file, wireless / 'extra-launch-0.json')
-    shutil.copyfile(staging / 'launchd.plist', wireless / 'launchd.plist')
-    for name, path in {
-        'bundle': staging,
-        'installd': firmware / 'usr/libexec/installd',
-        'iconservicesagent': firmware / 'System/Library/CoreServices/iconservicesagent',
-        **{name: services / name for name in ('idroid-dns', 'libRuntimeVideo.dylib',
-                                              'runtime-acc-transport', 'runtime-ea-consumer')}
-    }.items():
-        link = wireless / name
-        link.unlink(missing_ok=True)
-        link.symlink_to(path.resolve(strict=True))
-    build_launcher(wireless, 'launch-wireless', 'carplay-desktop')
     fwprep = repo / 'build/host/fwprep'
     subprocess.run([fwprep, 'wifi', '-root', staging], check=True)
     subprocess.run([fwprep, 'locale', '-root', staging, '-languages', 'zh-Hans-CN,en',
@@ -143,23 +93,59 @@ def main():
     if not audio.exists():
         audio.write_bytes(plistlib.dumps({'Audio/Video': 'SystemSoundsAndHaptics~Default'}))
     sources = {}
-    def add_tree(root, prefix=''):
+    def add_tree(root, prefix='', exclude=()):
         for base, directories, files in os.walk(root):
+            relative = Path(base).relative_to(root)
+            def included(name):
+                candidate = (relative / name).as_posix()
+                return not any(candidate == path or candidate.startswith(path + '/') for path in exclude)
+            directories[:] = [name for name in directories if included(name)]
             for name in directories + files:
+                if not included(name): continue
                 path = Path(base) / name
                 sources[(Path(prefix) / path.relative_to(root)).as_posix()] = path
-    add_tree(firmware)
+    # Project-owned components come only from the declared build outputs.
+    # Android routes Bluetooth output. The iOS HAL plug-in retries bluetoothd continuously.
+    add_tree(firmware, exclude=('usr/local', 'usr/libexec/MobileGestaltHelper',
+                                'System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver'))
     add_tree(desktop / 'resources')
-    add_tree(desktop_root)
+    # The trimmed firmware has no contact autofill database. AutoFillUI requires
+    # the mapping table even for ordinary text fields.
+    autofill = 'System/Library/PrivateFrameworks/AutoFillUI.framework'
+    if autofill not in sources:
+        directory = staging / autofill
+        directory.mkdir(parents=True, exist_ok=True)
+        directory.chmod(0o755)
+        sources[autofill] = directory
+    for name, content in (
+            ('Info.plist', {'CFBundleIdentifier': 'com.apple.AutoFillUI',
+                            'CFBundleExecutable': 'AutoFillUI', 'CFBundlePackageType': 'FMWK'}),
+            ('ABAutoCompleteMappings.plist', {'Mappings': []})):
+        path = autofill + '/' + name
+        if path not in sources:
+            resource = staging / path
+            resource.parent.mkdir(parents=True, exist_ok=True)
+            resource.write_bytes(plistlib.dumps(content, fmt=plistlib.FMT_BINARY))
+            sources[path] = resource
+    # Third-party icons belong to the installed application bundle.
+    icons = 'System/Library/PrivateFrameworks/CarPlayUIServices.framework/Icons/'
+    for path in list(sources):
+        if path.startswith(icons) and not path.startswith(icons + 'com.apple.'):
+            del sources[path]
+    sources['Applications/CarPlay.app'] = desktop / 'CarPlay.app'
+    add_tree(desktop / 'CarPlay.app', 'Applications/CarPlay.app')
     add_tree(desktop / 'SystemConfiguration', 'System/Library/SystemConfiguration')
     add_tree(desktop / 'powerd.bundle', 'System/Library/CoreServices/powerd.bundle')
     sources['usr/libexec/configd'] = desktop / 'configd'
+    sources['usr/local/share/runtime/providers.plist'] = repo / 'guest/runtime-manager/providers.plist'
     sources['Library/Preferences/SystemConfiguration'] = sc
-    sources['private/var/tmp/runtime-applications.plist'] = wireless / 'applications.plist'
     render = repo / 'guest/runtime-render'
     sources['System/Library/BackBoard/EventProcessorConfiguration.plist'] = render / 'EventProcessorConfiguration.plist'
+    # An empty inventory lets AssistantServices cache the absence of offline dictation models.
+    dictation = staging / 'private/var/Managed Preferences/mobile/com.apple.assistant.support.plist'
+    dictation.write_bytes(plistlib.dumps({'Offline Dictation Status': {}}))
     sources['private/var/Managed Preferences/mobile/com.apple.springboard.plist'] = render / 'com.apple.springboard.plist'
-    for name in ('com.apple.purplebuddy.plist', 'com.apple.assistant.support.plist'):
+    for name in ('com.apple.purplebuddy.plist', 'com.apple.assistant.support.plist', 'com.apple.assistant.backedup.plist'):
         sources['private/var/mobile/Library/Preferences/' + name] = render / name
     sources['usr/local/libexec/runtime-ea-consumer.app/Info.plist'] = repo / 'guest/runtime-ea-consumer/Info.plist'
     sources['System/Library/PrivateFrameworks/HDRProcessing.framework'] = hdr
@@ -168,25 +154,39 @@ def main():
         if (staging / directory).exists(): add_tree(staging / directory, directory)
     for source, destination in {
         'runtime-installer': 'usr/local/bin/runtime-installer',
-        'runtime-acc-transport': 'usr/local/bin/runtime-acc-transport',
         'runtime-ea-consumer': 'usr/local/libexec/runtime-ea-consumer.app/runtime-ea-consumer',
-        'libRuntimeVideo.dylib': 'usr/local/lib/libRuntimeVideo.dylib',
-        'RuntimeManager': 'usr/local/bin/runtime-manager', 'RuntimeTrust': 'usr/local/bin/runtime-trustd',
+        'H264H7.videoencoder': 'System/Library/VideoEncoders/H264H7.videoencoder',
+        'RuntimeManager': 'usr/local/bin/runtime-manager',
+        'RuntimeServices': 'usr/local/bin/runtime-services',
         'runtime-scene-host': 'usr/local/bin/runtime-scene-host',
-        'runtime-board-xpc': 'usr/local/bin/runtime-board-xpc', 'idroid-dns': 'usr/local/bin/idroid-dns',
-        'runtime-carplay': 'usr/local/bin/runtime-carplay',
-        'MobileGestaltHelper': 'usr/libexec/MobileGestaltHelper',
-        'libRuntimeLocation.dylib': 'usr/local/lib/libRuntimeLocation.dylib',
         'libRuntimeTouch.dylib': 'usr/local/lib/libRuntimeTouch.dylib',
         'libRuntimeCarPlayPairing.dylib': 'usr/local/lib/libRuntimeCarPlayPairing.dylib',
         'libRuntimeCarPlaySession.dylib': 'usr/local/lib/libRuntimeCarPlaySession.dylib',
         'libRuntimeCarPlayService.dylib': 'usr/local/lib/libRuntimeCarPlayService.dylib',
-        'runtime-carplay-prompt': 'usr/local/bin/runtime-carplay-prompt',
+        'libRuntimeCarPlayApp.dylib': 'usr/local/lib/libRuntimeCarPlayApp.dylib',
     }.items(): sources[destination] = services / source
+    for relative in tuple(sources):
+        if not relative.startswith(('usr/local/', 'System/Library/VideoEncoders/')): continue
+        for parent in Path(relative).parents:
+            directory = parent.as_posix()
+            if directory == '.': break
+            if directory in sources: continue
+            prepared = staging / parent
+            prepared.mkdir(parents=True, exist_ok=True)
+            prepared.chmod(0o755)
+            sources[directory] = prepared
+    driver = 'System/Library/Audio/Plug-Ins/HAL/RuntimeAudio.driver'
+    sources[driver] = services / 'RuntimeAudio.driver'
+    add_tree(sources[driver], driver)
     add_tree(services / 'reims-graphics.bundle', 'System/Library/Extensions/reims-graphics.bundle')
     for folder in ('mobile/Library/Preferences', 'preferences'):
         sources[f'private/var/{folder}/com.apple.audiomxd.plist'] = audio
-    for name in ('usr/libexec/audiomxd', 'usr/libexec/airplayd', 'usr/sbin/wifid', 'usr/libexec/carkitd'):
+    for name in ('System/Library/xpc/launchd.plist', 'Applications/CarPlay.app/CarPlay',
+                 'System/Library/Extensions/IOHIDFamily.kext/PlugIns/IOHIDLib.plugin/Info.plist',
+                 'Library/Audio/Plug-Ins/HAL/VirtualAudio.plugin/Info.plist',
+                 'Library/Audio/Plug-Ins/HAL/VirtualAudio.plugin/VirtualAudio',
+                 'Library/Audio/Tunings/AID8008/VAD/graph_configurations.plist',
+                 'usr/libexec/audiomxd', 'usr/libexec/airplayd', 'usr/sbin/wifid', 'usr/libexec/carkitd'):
         if name not in sources:
             raise FileNotFoundError(f'Missing runtime firmware component: {name}')
     package_files(sources, output)

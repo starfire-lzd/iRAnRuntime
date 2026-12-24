@@ -2,7 +2,7 @@
 set -eu
 cd "$(dirname "$0")/../../.."
 : "${ANDROID_SERIAL:?}" "${IOSRUNTIME_DEVICE_ROOT:?}"
-start() { adb shell am start -W -n dev.iosruntime.networkprobe/dev.iosruntime.ikernel.Probe --ez publish "${publish:-false}" --es peer "${IOSRUNTIME_NETWORK_ECHO:-none}"; }
+start() { adb shell am start -W -n dev.iosruntime.networkprobe/dev.iosruntime.ikernel.Probe --ei wifi-tcp-port "$IOSRUNTIME_WIFI_PORT" --ez publish "${publish:-false}" --es peer "${IOSRUNTIME_NETWORK_ECHO:-none}"; }
 export IOSRUNTIME_WIFI_PORT=48961 IKERNEL="$PWD/app/build/ikernel/ikernel"
 if [[ ${1:-} == join || ${1:-} == hold ]]; then
     if [[ $1 == hold ]]; then export IOSRUNTIME_NETWORK_HOLD=1; fi

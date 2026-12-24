@@ -1,0 +1,71 @@
+{
+  "constants": {
+    "CP_PROMPT_MAGIC": 1347570761,
+    "CP_PROMPT_HELLO": 1,
+    "CP_PROMPT_CONNECT": 2,
+    "CP_PROMPT_REQUEST": 3,
+    "CP_PROMPT_RESPONSE": 4,
+    "CP_PROMPT_CANCEL": 5
+  },
+  "messages": [
+    {
+      "name": "PromptHeader",
+      "fields": [
+        {
+          "name": "magic",
+          "type": "u32",
+          "equal": "CP_PROMPT_MAGIC"
+        },
+        {
+          "name": "command",
+          "type": "u32"
+        },
+        {
+          "name": "requestId",
+          "type": "u32"
+        },
+        {
+          "name": "value",
+          "type": "u32"
+        },
+        {
+          "name": "length",
+          "type": "u32",
+          "max": 4096
+        }
+      ]
+    },
+    {
+      "name": "PromptMessage",
+      "fields": [
+        {
+          "name": "magic",
+          "type": "u32",
+          "equal": "CP_PROMPT_MAGIC"
+        },
+        {
+          "name": "command",
+          "type": "u32"
+        },
+        {
+          "name": "requestId",
+          "type": "u32"
+        },
+        {
+          "name": "value",
+          "type": "u32"
+        },
+        {
+          "name": "length",
+          "type": "u32"
+        },
+        {
+          "name": "payload",
+          "type": "bytes",
+          "lengthField": "length",
+          "maxLength": 4096
+        }
+      ]
+    }
+  ]
+}

@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package dev.iosruntime.ikernel;
+import dev.iosruntime.ipc.FilesystemLocalServer;
 
 import android.Manifest;
+import android.app.AppOpsManager;
 import android.app.Activity;
 import android.content.pm.PackageManager;
 import android.hardware.GeomagneticField;
@@ -24,9 +26,7 @@ import org.json.JSONObject;
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
-import java.net.InetAddress;
-import java.net.ServerSocket;
-import java.net.Socket;
+import android.net.LocalSocket;
 import java.nio.charset.StandardCharsets;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -34,16 +34,33 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /** Foreground Android location and compass delivery for independent guest processes. */
-public final class AndroidLocationBridge implements AutoCloseable {
+public final class AndroidLocationBridge implements HostDevice {
     public static final int PERMISSION_REQUEST = 47;
-    private final Activity activity;
+    private final android.content.Context context;
+    private final android.os.Handler main = new android.os.Handler(android.os.Looper.getMainLooper());
+    private final java.util.Map<Activity, Boolean> panels = new java.util.LinkedHashMap<>();
+    private boolean workspaceActive, backgroundAuthorized;
+    private java.util.function.Predicate<Boolean> backgroundForeground = enabled -> false;
+
+    public void setBackgroundForeground(java.util.function.Predicate<Boolean> listener) {
+        backgroundForeground = listener;
+        refresh(); broadcastState();
+    }
+    private Activity permissionOwner;
+    private final android.app.AppOpsManager.OnOpChangedListener permissionsChanged = (op, packageName) ->
+            main.post(this::permissionChanged);
+    private final android.content.BroadcastReceiver providerChanged = new android.content.BroadcastReceiver() {
+        @Override public void onReceive(android.content.Context owner, android.content.Intent intent) {
+            permissionChanged();
+        }
+    };
     private final LocationManager locations;
     private final SensorManager sensors;
-    private final Sensor rotation, field;
+    private final Sensor rotation, field, uncalibratedField;
     private final Sensor accelerometer, gyroscope, gravity, linearAcceleration, pressure, light;
     private final Set<Peer> peers = ConcurrentHashMap.newKeySet();
     private final ExecutorService output = Executors.newSingleThreadExecutor();
-    private volatile ServerSocket server;
+    private volatile FilesystemLocalServer server;
     private volatile boolean closed;
     private boolean foreground, permissionPending, updating, heading, motion, altimeter;
     private double declination = Double.NaN;
@@ -129,11 +146,12 @@ public final class AndroidLocationBridge implements AutoCloseable {
         }
     };
 
-    public AndroidLocationBridge(Activity owner) {
-        activity = owner;
+    public AndroidLocationBridge(android.content.Context owner) {
+        context = owner.getApplicationContext();
         locations = owner.getSystemService(LocationManager.class);
         sensors = owner.getSystemService(SensorManager.class);
         rotation = sensors.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR);
+        uncalibratedField = sensors.getDefaultSensor(Sensor.TYPE_MAGNETIC_FIELD_UNCALIBRATED);
         field = sensors.getDefaultSensor(Sensor.TYPE_MAGNETIC_FIELD);
         accelerometer = sensors.getDefaultSensor(Sensor.TYPE_ACCELEROMETER);
         gyroscope = sensors.getDefaultSensor(Sensor.TYPE_GYROSCOPE);
@@ -141,40 +159,57 @@ public final class AndroidLocationBridge implements AutoCloseable {
         linearAcceleration = sensors.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION);
         pressure = sensors.getDefaultSensor(Sensor.TYPE_PRESSURE);
         light = sensors.getDefaultSensor(Sensor.TYPE_LIGHT);
-        try {
-            locations.registerGnssStatusCallback(activity.getMainExecutor(), gnssCallback);
-            gnssRegistered = true;
-        } catch (SecurityException | IllegalArgumentException unavailable) { }
-        try {
-            locations.registerGnssMeasurementsCallback(activity.getMainExecutor(), measurementsCallback);
-            gnssMeasurementsRegistered = true;
-        } catch (SecurityException | IllegalArgumentException | UnsupportedOperationException unavailable) { }
+    }
+
+    @Override public void start() {
+        android.app.AppOpsManager operations = context.getSystemService(android.app.AppOpsManager.class);
+        for (String op : new String[]{android.app.AppOpsManager.OPSTR_FINE_LOCATION,
+                android.app.AppOpsManager.OPSTR_COARSE_LOCATION})
+            operations.startWatchingMode(op, context.getPackageName(), permissionsChanged);
+        context.registerReceiver(providerChanged, new android.content.IntentFilter(LocationManager.MODE_CHANGED_ACTION));
         new Thread(this::listen, "Guest location listener").start();
     }
+    public static boolean hasBarometer(android.content.Context context) {
+        return context.getSystemService(SensorManager.class).getDefaultSensor(Sensor.TYPE_PRESSURE) != null;
+    }
+
     private boolean granted(String name) {
-        return activity.checkSelfPermission(name) == PackageManager.PERMISSION_GRANTED;
+        if (context.checkSelfPermission(name) != PackageManager.PERMISSION_GRANTED) return false;
+        String op = AppOpsManager.permissionToOp(name);
+        if (op == null) return true;
+        int mode = context.getSystemService(AppOpsManager.class).unsafeCheckOpRawNoThrow(
+                op, android.os.Process.myUid(), context.getPackageName());
+        return mode == AppOpsManager.MODE_ALLOWED || mode == AppOpsManager.MODE_DEFAULT
+                || mode == AppOpsManager.MODE_FOREGROUND;
     }
     private int authorization() {
         if (!locations.isLocationEnabled()) return 2;
         if (granted(Manifest.permission.ACCESS_FINE_LOCATION) ||
                 granted(Manifest.permission.ACCESS_COARSE_LOCATION)) return 4;
-        return activity.getSharedPreferences("location", 0).getBoolean("requested", false)
+        if (context.checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION)
+                == PackageManager.PERMISSION_GRANTED) return 2;
+        return context.getSharedPreferences("location", 0).getBoolean("requested", false)
                 && !permissionPending ? 2 : 0;
     }
     private JSONObject state() throws Exception {
         return new JSONObject().put("kind", 1).put("authorization", authorization())
                 .put("enabled", locations.isLocationEnabled())
+                .put("backgroundAuthorized", backgroundAuthorized)
                 .put("precise", granted(Manifest.permission.ACCESS_FINE_LOCATION))
                 .put("compass", rotation != null && field != null)
                 .put("motion", accelerometer != null || gyroscope != null || rotation != null)
+                .put("motionAuthorized", granted(Manifest.permission.ACTIVITY_RECOGNITION))
                 .put("altimeter", pressure != null)
                 .put("light", light != null);
     }
     private void listen() {
-        try (ServerSocket listener = new ServerSocket(37979, 16, InetAddress.getByName("127.0.0.1"))) {
-            server = listener;
+        try (FilesystemLocalServer listener = new FilesystemLocalServer(new HostEndpoints(RuntimeStorage.base(context)).endpoint("location"))) {
+            synchronized (this) {
+                if (closed) return;
+                server = listener;
+            }
             while (!closed) {
-                Socket socket = listener.accept();
+                LocalSocket socket = listener.accept();
                 Peer peer = new Peer(socket);
                 peers.add(peer);
                 new Thread(() -> receive(peer), "Guest location client").start();
@@ -184,9 +219,9 @@ public final class AndroidLocationBridge implements AutoCloseable {
         }
     }
     private final class Peer {
-        final Socket socket;
-        boolean location, compass, motion, altimeter;
-        Peer(Socket value) { socket = value; }
+        final LocalSocket socket;
+        boolean location, compass, motion, altimeter, background;
+        Peer(LocalSocket value) { socket = value; }
         void send(JSONObject value) throws Exception {
             byte[] bytes = (value.toString() + "\n").getBytes(StandardCharsets.UTF_8);
             output.execute(() -> {
@@ -200,22 +235,24 @@ public final class AndroidLocationBridge implements AutoCloseable {
         }
     }
     private void receive(Peer peer) {
-        try (Socket socket = peer.socket) {
-            socket.setTcpNoDelay(true);
+        try (LocalSocket socket = peer.socket) {
             peer.send(state());
             BufferedReader input = new BufferedReader(new InputStreamReader(
                     socket.getInputStream(), StandardCharsets.UTF_8));
             String line;
             while ((line = input.readLine()) != null) {
-                int action = new JSONObject(line).getInt("action");
-                activity.runOnUiThread(() -> {
+                JSONObject command = new JSONObject(line);
+                int action = command.getInt("action");
+                boolean background = command.optBoolean("background", false);
+                main.post(() -> {
                     if (closed) return;
                     if (action == 3 && authorization() == 0 && !permissionPending) {
-                        permissionPending = true;
-                        activity.requestPermissions(new String[]{Manifest.permission.ACCESS_FINE_LOCATION,
-                                Manifest.permission.ACCESS_COARSE_LOCATION}, PERMISSION_REQUEST);
+                        requestPermission();
                     }
-                    if (action == 4 || action == 5) peer.location = action == 4;
+                    if (action == 4 || action == 5) {
+                        peer.location = action == 4;
+                        peer.background = peer.location && background;
+                    }
                     if (action == 7 || action == 8) peer.compass = action == 7;
                     if (action == 10 || action == 11) peer.motion = action == 10;
                     if (action == 12 || action == 13) peer.altimeter = action == 12;
@@ -231,7 +268,9 @@ public final class AndroidLocationBridge implements AutoCloseable {
             if (!closed) Log.i("AndroidLocation", "Client closed: " + error);
         } finally {
             peers.remove(peer);
-            activity.runOnUiThread(this::refresh);
+            FilesystemLocalServer listener = server;
+            if (listener != null) listener.release(peer.socket);
+            main.post(this::refresh);
         }
     }
     private void broadcast(JSONObject message, int kind) {
@@ -249,13 +288,48 @@ public final class AndroidLocationBridge implements AutoCloseable {
     }
     public void permissionResult() {
         permissionPending = false;
-        activity.getSharedPreferences("location", 0).edit().putBoolean("requested", true).apply();
+        permissionOwner = null;
+        context.getSharedPreferences("location", 0).edit().putBoolean("requested", true).apply();
         refresh(); broadcastState();
     }
-    public void resume() { foreground = true; refresh(); broadcastState(); }
-    public void pause() { foreground = false; refresh(); broadcastState(); }
+    public void bind(Activity panel) { panels.put(panel, false); }
+    public void unbind(Activity panel) {
+        panels.remove(panel);
+        if (permissionOwner == panel) {
+            permissionOwner = null;
+            permissionPending = false;
+        }
+        updatePanels();
+    }
+    public void resume(Activity panel) { panels.put(panel, true); updatePanels(); }
+    public void pause(Activity panel) { panels.put(panel, false); updatePanels(); }
+    public void setWorkspaceActive(boolean active) {
+        workspaceActive = active;
+        refresh(); broadcastState();
+    }
+    private void updatePanels() {
+        foreground = panels.containsValue(true);
+        if (!permissionPending && authorization() == 0 && peers.stream().anyMatch(peer -> peer.location))
+            requestPermission();
+        refresh(); broadcastState();
+    }
+    private void requestPermission() {
+        for (java.util.Map.Entry<Activity, Boolean> entry : panels.entrySet()) {
+            if (!entry.getValue()) continue;
+            permissionPending = true;
+            permissionOwner = entry.getKey();
+            permissionOwner.requestPermissions(new String[]{Manifest.permission.ACCESS_FINE_LOCATION,
+                    Manifest.permission.ACCESS_COARSE_LOCATION}, PERMISSION_REQUEST);
+            return;
+        }
+    }
+    private void permissionChanged() {
+        if (closed) return;
+        refresh(); broadcastState();
+    }
+    private boolean locationActive() { return foreground || workspaceActive && backgroundAuthorized; }
     private Location newest() {
-        if (!foreground || authorization() != 4) return null;
+        if (!locationActive() || authorization() != 4) return null;
         Location newest = null;
         for (String name : locations.getProviders(true)) {
             try {
@@ -269,9 +343,7 @@ public final class AndroidLocationBridge implements AutoCloseable {
     }
     private static boolean accessorySource(Location value) {
         Bundle extras = value.getExtras();
-        if (extras != null && extras.containsKey("isExternalAccessory"))
-            return extras.getBoolean("isExternalAccessory", false);
-        return !value.isMock();
+        return extras != null && extras.getBoolean("isExternalAccessory", false);
     }
     private static int sourceCode(Location value) {
         String provider = value.getProvider();
@@ -322,7 +394,7 @@ public final class AndroidLocationBridge implements AutoCloseable {
         return meta;
     }
     private void sendFix(Peer peer, Location value) {
-        if (!foreground || authorization() != 4) return;
+        if (!locationActive() || authorization() != 4) return;
         try {
             JSONObject message = new JSONObject().put("kind", 2).put("fix", fix(value));
             message.put("meta", meta(value));
@@ -331,7 +403,7 @@ public final class AndroidLocationBridge implements AutoCloseable {
     }
     private final LocationListener listener = new LocationListener() {
         @Override public void onLocationChanged(Location value) {
-            if (!foreground || !updating || authorization() != 4) return;
+            if (!locationActive() || !updating || authorization() != 4) return;
             declination = new GeomagneticField((float)value.getLatitude(), (float)value.getLongitude(),
                     (float)value.getAltitude(), value.getTime()).getDeclination();
             for (Peer peer : peers) if (peer.location) sendFix(peer, value);
@@ -342,11 +414,24 @@ public final class AndroidLocationBridge implements AutoCloseable {
         @Override public void onProviderDisabled(String provider) { refresh(); broadcastState(); }
         @Override public void onStatusChanged(String provider, int status, Bundle extras) { }
     };
-    private final SensorEventListener compass = new SensorEventListener() {
+    private final CompassListener compass = new CompassListener();
+    private final class CompassListener implements SensorEventListener {
         final float[] matrix = new float[9], angles = new float[3], magnetic = new float[3];
         boolean haveField;
+        long calibrationTime;
+        final float[] calibration = new float[6];
         @Override public void onSensorChanged(SensorEvent event) {
             if (!foreground || !heading) return;
+            if (event.sensor == uncalibratedField) {
+                calibrationTime = 0;
+                if (event.values.length < 6) return;
+                for (int i = 0; i < 6; i++) {
+                    if (!Float.isFinite(event.values[i])) return;
+                    calibration[i] = event.values[i];
+                }
+                calibrationTime = event.timestamp;
+                return;
+            }
             if (event.sensor == field) {
                 System.arraycopy(event.values, 0, magnetic, 0, 3); haveField = true; return;
             }
@@ -358,18 +443,29 @@ public final class AndroidLocationBridge implements AutoCloseable {
                     ? Math.toDegrees(event.values[4]) : -1;
             double time = (System.currentTimeMillis() +
                     (event.timestamp - SystemClock.elapsedRealtimeNanos()) / 1_000_000.0) / 1000.0;
-            try { broadcast(new JSONObject().put("kind", 4).put("fix", new JSONArray(new double[]{north,
+            try {
+                JSONObject message = new JSONObject().put("kind", 4).put("fix", new JSONArray(new double[]{north,
                     Double.isNaN(declination) ? -1 : (north + declination + 360) % 360,
-                    accuracy, magnetic[0], magnetic[1], magnetic[2], time, 0, 0, 0, 0})), 4); }
+                    accuracy, magnetic[0], magnetic[1], magnetic[2], time, 0, 0, 0, 0}));
+                if (calibrationTime != 0 && Math.abs(event.timestamp - calibrationTime) <= 250_000_000L)
+                    message.put("magnetometer", new JSONArray(calibration))
+                            .put("magnetometerTime", time + (calibrationTime - event.timestamp) / 1e9);
+                broadcast(message, 4);
+            }
             catch (Exception error) { Log.i("AndroidLocation", "Heading: " + error); }
         }
         @Override public void onAccuracyChanged(Sensor sensor, int accuracy) { }
     };
-    private final SensorEventListener motionListener = new SensorEventListener() {
+    private final MotionListener motionListener = new MotionListener();
+    private final class MotionListener implements SensorEventListener {
         final float[] accel = new float[3], gyro = new float[3], mag = new float[3];
         final float[] grav = new float[3], linear = new float[3], quat = new float[4];
         final float[] matrix = new float[9], angles = new float[3];
         boolean haveAccel, haveGyro, haveMag, haveGrav, haveLinear, haveQuat;
+        void reset() {
+            haveAccel = haveGyro = haveMag = haveGrav = haveLinear = haveQuat = false;
+            lastEmit = 0;
+        }
         long lastEmit;
         @Override public void onSensorChanged(SensorEvent event) {
             if (!foreground || !motion) return;
@@ -415,11 +511,14 @@ public final class AndroidLocationBridge implements AutoCloseable {
             }
             double time = (System.currentTimeMillis() +
                     (event.timestamp - SystemClock.elapsedRealtimeNanos()) / 1_000_000.0) / 1000.0;
+            // Each bit marks a channel with real samples in the current subscription.
+            int ready = (haveAccel ? 1 : 0) | (haveGyro ? 2 : 0) | (haveMag ? 4 : 0);
+            if (haveQuat && haveGyro && (haveLinear || (haveAccel && haveGrav))) ready |= 8;
             double[] values = new double[] {
                     accel[0], accel[1], accel[2], gyro[0], gyro[1], gyro[2],
                     mag[0], mag[1], mag[2], gx, gy, gz, lx, ly, lz,
-                    quat[0], quat[1], quat[2], haveQuat ? quat[3] : 1.0,
-                    roll, pitch, yaw, time
+                    quat[0], quat[1], quat[2], quat[3],
+                    roll, pitch, yaw, time, ready
             };
             try {
                 JSONArray array = new JSONArray();
@@ -428,23 +527,17 @@ public final class AndroidLocationBridge implements AutoCloseable {
             } catch (Exception error) { Log.i("AndroidLocation", "Motion: " + error); }
         }
         @Override public void onAccuracyChanged(Sensor sensor, int accuracy) { }
-    };
+    }
     private final SensorEventListener altimeterListener = new SensorEventListener() {
-        float baselinePressure = Float.NaN;
-        long lastEmit;
         @Override public void onSensorChanged(SensorEvent event) {
             if (!foreground || !altimeter) return;
-            if (event.timestamp - lastEmit < 100_000_000L) return;
-            lastEmit = event.timestamp;
             double time = (System.currentTimeMillis() +
                     (event.timestamp - SystemClock.elapsedRealtimeNanos()) / 1_000_000.0) / 1000.0;
             try {
                 if (event.sensor == pressure) {
                     float hPa = event.values[0];
-                    if (Float.isNaN(baselinePressure)) baselinePressure = hPa;
-                    double relative = 44330.0 * (1.0 - Math.pow(Math.max(0.01, hPa / baselinePressure), 1.0 / 5.25588));
-                    JSONArray values = new JSONArray();
-                    values.put(relative); values.put(hPa / 10.0); values.put(time);
+                    if (!Float.isFinite(hPa) || hPa <= 0) return;
+                    JSONArray values = new JSONArray().put(hPa).put(event.timestamp / 1e9);
                     broadcast(new JSONObject().put("kind", 6).put("altimeter", values), 6);
                 } else if (event.sensor == light) {
                     JSONArray values = new JSONArray();
@@ -457,14 +550,43 @@ public final class AndroidLocationBridge implements AutoCloseable {
     };
     private void refresh() {
         if (closed) return;
+        boolean authorized = authorization() == 4;
+        boolean background = workspaceActive && authorized && peers.stream().anyMatch(peer -> peer.location && peer.background);
+        backgroundAuthorized = backgroundForeground.test(background) && background;
+        boolean collectLocation = authorized && locationActive() && peers.stream().anyMatch(peer -> peer.location);
+        if (!collectLocation) {
+            if (gnssRegistered) locations.unregisterGnssStatusCallback(gnssCallback);
+            if (gnssMeasurementsRegistered) locations.unregisterGnssMeasurementsCallback(measurementsCallback);
+            gnssRegistered = gnssMeasurementsRegistered = false;
+            gnssSatellites = new JSONArray();
+            gnssMeasurements = null;
+            gnssClock = null;
+            gnssVisible = gnssUsed = gnssConstellations = 0;
+            gnssMaxCn0 = gnssMeanCn0 = 0;
+        } else {
+            if (!gnssRegistered) {
+                try {
+                    locations.registerGnssStatusCallback(context.getMainExecutor(), gnssCallback);
+                    gnssRegistered = true;
+                } catch (SecurityException | IllegalArgumentException unavailable) { }
+            }
+            if (!gnssMeasurementsRegistered) {
+                try {
+                    locations.registerGnssMeasurementsCallback(context.getMainExecutor(), measurementsCallback);
+                    gnssMeasurementsRegistered = true;
+                } catch (SecurityException | IllegalArgumentException | UnsupportedOperationException unavailable) { }
+            }
+        }
         locations.removeUpdates(listener);
         sensors.unregisterListener(compass);
+        compass.haveField = false;
+        compass.calibrationTime = 0;
         sensors.unregisterListener(motionListener);
         sensors.unregisterListener(altimeterListener);
-        updating = foreground && peers.stream().anyMatch(peer -> peer.location);
+        updating = locationActive() && peers.stream().anyMatch(peer -> peer.location);
         heading = foreground && peers.stream().anyMatch(peer -> peer.compass);
         motion = foreground && peers.stream().anyMatch(peer -> peer.motion);
-        altimeter = foreground && peers.stream().anyMatch(peer -> peer.altimeter);
+        altimeter = foreground && granted(Manifest.permission.ACTIVITY_RECOGNITION) && peers.stream().anyMatch(peer -> peer.altimeter);
         if (updating && authorization() == 4 && !permissionPending) {
             for (String provider : locations.getProviders(true)) {
                 if (LocationManager.PASSIVE_PROVIDER.equals(provider)) continue;
@@ -474,10 +596,13 @@ public final class AndroidLocationBridge implements AutoCloseable {
             }
         }
         if (heading && rotation != null && field != null) {
+            if (uncalibratedField != null)
+                sensors.registerListener(compass, uncalibratedField, SensorManager.SENSOR_DELAY_UI);
             sensors.registerListener(compass, field, SensorManager.SENSOR_DELAY_UI);
             sensors.registerListener(compass, rotation, SensorManager.SENSOR_DELAY_UI);
         }
         if (motion) {
+            motionListener.reset();
             if (accelerometer != null) sensors.registerListener(motionListener, accelerometer, SensorManager.SENSOR_DELAY_GAME);
             if (gyroscope != null) sensors.registerListener(motionListener, gyroscope, SensorManager.SENSOR_DELAY_GAME);
             if (field != null) sensors.registerListener(motionListener, field, SensorManager.SENSOR_DELAY_GAME);
@@ -486,17 +611,30 @@ public final class AndroidLocationBridge implements AutoCloseable {
             if (rotation != null) sensors.registerListener(motionListener, rotation, SensorManager.SENSOR_DELAY_GAME);
         }
         if (altimeter) {
-            if (pressure != null) sensors.registerListener(altimeterListener, pressure, SensorManager.SENSOR_DELAY_NORMAL);
+            if (pressure != null) sensors.registerListener(altimeterListener, pressure, 40_000);
             if (light != null) sensors.registerListener(altimeterListener, light, SensorManager.SENSOR_DELAY_NORMAL);
         }
     }
-    @Override public void close() {
-        closed = true; locations.removeUpdates(listener);
+    @Override public synchronized void close() {
+        if (closed) return;
+        closed = true;
+        backgroundForeground.test(false);
+        context.getSystemService(android.app.AppOpsManager.class).stopWatchingMode(permissionsChanged);
+        context.unregisterReceiver(providerChanged);
+        panels.clear();
+        permissionOwner = null;
+        locations.removeUpdates(listener);
         if (gnssRegistered) {
             try { locations.unregisterGnssStatusCallback(gnssCallback); } catch (Exception ignored) { }
             gnssRegistered = false;
         }
+        if (gnssMeasurementsRegistered) {
+            try { locations.unregisterGnssMeasurementsCallback(measurementsCallback); } catch (Exception ignored) { }
+            gnssMeasurementsRegistered = false;
+        }
         sensors.unregisterListener(compass);
+        compass.haveField = false;
+        compass.calibrationTime = 0;
         sensors.unregisterListener(motionListener); sensors.unregisterListener(altimeterListener);
         try { if (server != null) server.close(); } catch (Exception ignored) { }
         for (Peer peer : peers) try { peer.socket.close(); } catch (Exception ignored) { }

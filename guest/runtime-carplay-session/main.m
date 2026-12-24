@@ -15,6 +15,8 @@
 #import <arpa/inet.h>
 #import <netdb.h>
 #import <CoreFoundation/CoreFoundation.h>
+#include "../ipc/unix.h"
+#include "../runtime-services/carplay-prompt/prompt-protocol.h"
 
 static void rt_log(NSString *message) {
     NSString *line = [message stringByAppendingString:@"\n"];
@@ -173,12 +175,20 @@ static IMP g_launch_setup;
 
 static void rt_launch_setup(id self, SEL cmd, id info, id errorHandler) {
     // The director has installed its session semaphore before requesting the UI.
-    int fd = open("/private/var/tmp/carplay-prompt-connect", O_WRONLY | O_CREAT, 0600);
+    int fd = runtime_connect_unix("/private/var/tmp/carplay-prompt.sock");
     if (fd < 0) {
         ((void (*)(id, SEL, id, id))g_launch_setup)(self, cmd, info, errorHandler);
         return;
     }
+    CP_PromptMessage message = { .magic = CP_PROMPT_MAGIC, .command = CP_PROMPT_CONNECT };
+    uint8_t packet[CP_PROMPT_MESSAGE_MIN_BYTES];
+    cp_write_PromptMessage(packet, sizeof packet, &message);
+    int sent = runtime_write_all(fd, packet, sizeof packet);
     close(fd);
+    if (!sent) {
+        ((void (*)(id, SEL, id, id))g_launch_setup)(self, cmd, info, errorHandler);
+        return;
+    }
     rt_log(@"setup presenter requested");
 }
 

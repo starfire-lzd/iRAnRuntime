@@ -1,4 +1,5 @@
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -177,12 +178,12 @@ int main() {
             root = Path(tmp)
             (root / 'wifi.h').write_text(header)
             (root / 'check.cpp').write_text(harness + '\nnamespace idroid::wifi {\n' + reply + '\n}\n' + handlers + checks)
-            subprocess.run(['c++', '-std=c++17', '-pthread', str(root / 'check.cpp'),
+            subprocess.run(['c++', '-std=c++17', '-I', str(KERNEL), '-pthread', str(root / 'check.cpp'),
                             '-o', str(root / 'check')], check=True)
             subprocess.run([str(root / 'check')], check=True)
 
     def test_java_scan_failure_replies(self):
-        source = (ROOT / 'app/src/debug/java/dev/iosruntime/ikernel/AndroidWifiBridge.java').read_text()
+        source = (ROOT / 'app/src/main/java/dev/iosruntime/ikernel/AndroidWifiBridge.java').read_text()
         methods = []
         for name in ('handleScan(int seq)', 'sendEmptyScan(int seq)', 'handleScanResults(int seq)'):
             start = source.index('    private void ' + name)
@@ -193,14 +194,22 @@ int main() {
                 end += 1
             methods.append(source[start:end])
         harness = r'''
+package dev.iosruntime.ikernel;
 import java.io.*;
 import java.nio.*;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
 class Check {
  static final int SCAN_MAGIC=0x54574449, SCAN_ENTRY_SIZE=580, MAX_SCAN_RESULTS=64;
- int scanSeq;
- Object routeLock=new Object(); OutputStream currentOut;
+ int scanSeq; byte[] latestScan;
+ Object routeLock=new Object(); Link link=new Link();
+ static class Link {
+  OutputStream currentOut;
+  boolean send(byte[] bytes) throws IOException {
+   if(currentOut==null)return false;
+   currentOut.write(bytes); currentOut.flush(); return true;
+  }
+ }
  Manager wifi=new Manager();
  static class Log { static void w(String t,String s) {} static void w(String t,String s,Throwable e) {}
   static void i(String t,String s) {} }
@@ -225,7 +234,7 @@ class Check {
  static int classifyScanSecurity(ScanResult s){return 0;}
  static void check(boolean b){if(!b)throw new AssertionError();}
  int invoke() throws Exception {
-  ByteArrayOutputStream out=new ByteArrayOutputStream(); currentOut=out;
+  ByteArrayOutputStream out=new ByteArrayOutputStream(); link.currentOut=out;
   handleScan(50000); byte[] raw=out.toByteArray();
   ByteBuffer b=ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN);
   check(b.getInt()==SCAN_MAGIC); check(b.getInt()==50000);
@@ -240,16 +249,24 @@ class Check {
   c.wifi.fault=2; check(c.invoke()==0);
   c.wifi.fault=0; c.wifi.rows.get(0).fail=true; check(c.invoke()==0);
   c.wifi=null; check(c.invoke()==0);
-  c.currentOut=new OutputStream(){public void write(int b)throws IOException{throw new IOException();}};
+  c.link.currentOut=new OutputStream(){public void write(int b)throws IOException{throw new IOException();}};
   boolean failed=false; try{c.handleScan(123);}catch(IOException e){failed=true;} check(failed);
-  c.currentOut=null; failed=false; try{c.handleScan(124);}catch(IOException e){failed=true;} check(failed);
+  c.link.currentOut=null; c.handleScan(124);
+  check(c.latestScan.length==12 && ByteBuffer.wrap(c.latestScan).order(ByteOrder.LITTLE_ENDIAN).getInt(4)==124);
  }
 '''
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / 'Check.java').write_text(harness + '\n'.join(methods) + '\n}')
-            subprocess.run(['javac', '-d', tmp, str(root / 'Check.java')], check=True)
-            subprocess.run(['java', '-cp', tmp, 'Check'], check=True)
+            protocol = root / 'HostLinkProtocol.java'
+            subprocess.run([sys.executable, str(ROOT / 'scripts/generate-protocol.py'),
+                            '--schema', str(ROOT / 'scripts/hostlink-protocol.json'),
+                            '--schema', str(ROOT / 'scripts/hostlink-wifi.json'),
+                            '--java', str(protocol)], check=True)
+            subprocess.run(['javac', '-d', tmp, str(protocol),
+                            str(ROOT / 'app/src/main/java/dev/iosruntime/ikernel/WifiCodec.java'),
+                            str(root / 'Check.java')], check=True)
+            subprocess.run(['java', '-cp', tmp, 'dev.iosruntime.ikernel.Check'], check=True)
 
 
 if __name__ == '__main__':

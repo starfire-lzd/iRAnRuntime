@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package dev.iosruntime.ikernel;
+import dev.iosruntime.ipc.FilesystemLocalServer;
 
 import android.app.Service;
 import android.content.Intent;
@@ -11,9 +12,7 @@ import org.json.JSONObject;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
-import java.net.InetAddress;
-import java.net.ServerSocket;
-import java.net.Socket;
+import android.net.LocalSocket;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -22,20 +21,23 @@ import java.util.concurrent.Executors;
 public final class AndroidTrustService extends Service {
     private final ExecutorService requests = Executors.newCachedThreadPool();
     private final IBinder binder = new android.os.Binder();
-    private volatile ServerSocket listener;
-    private boolean destroyed;
+    private volatile FilesystemLocalServer listener;
+    private volatile boolean destroyed;
     @Override public void onCreate() {
         super.onCreate();
         new Thread(() -> {
-            try (ServerSocket server = new ServerSocket(37978, 16, InetAddress.getByName("127.0.0.1"))) {
+            try (FilesystemLocalServer server = new FilesystemLocalServer(new java.io.File(RuntimeStorage.base(this), "root/private/var/tmp/runtime-trust.sock"))) {
                 synchronized (this) {
                     if (destroyed) return;
                     listener = server;
                 }
-                Log.i("AndroidTrust", "Listening on 127.0.0.1:37978");
-                while (!server.isClosed()) {
-                    Socket peer = server.accept();
-                    requests.execute(() -> evaluate(peer));
+                Log.i("AndroidTrust", "Listening on runtime-trust.sock");
+                while (!destroyed) {
+                    LocalSocket peer = server.accept();
+                    requests.execute(() -> {
+                        try { evaluate(peer); }
+                        finally { server.release(peer); }
+                    });
                 }
             } catch (IOException error) { Log.i("AndroidTrust", "Listener: " + error); }
         }, "Android certificate trust").start();
@@ -45,8 +47,8 @@ public final class AndroidTrustService extends Service {
         for (int i = 0; i < result.length; ++i) result[i] = Base64.decode(array.getString(i), Base64.DEFAULT);
         return result;
     }
-    private static void evaluate(Socket peer) {
-        try (Socket socket = peer) {
+    private static void evaluate(LocalSocket peer) {
+        try (LocalSocket socket = peer) {
             socket.setSoTimeout(15000);
             DataInputStream input = new DataInputStream(socket.getInputStream());
             int length = input.readInt();
@@ -71,7 +73,7 @@ public final class AndroidTrustService extends Service {
     @Override public IBinder onBind(Intent intent) { return binder; }
     @Override public synchronized void onDestroy() {
         destroyed = true;
-        ServerSocket server = listener;
+        FilesystemLocalServer server = listener;
         if (server != null) try { server.close(); } catch (IOException ignored) { }
         requests.shutdownNow();
         super.onDestroy();

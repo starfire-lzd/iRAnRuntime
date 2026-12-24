@@ -6,7 +6,7 @@
 // in its private directory (--panel-socket), which only the app's own processes can reach:
 // any program on the phone can connect to a TCP port on the loopback interface and so read
 // the screen and touch it (#1521). A tool beside a shell's boot (tools/panel.py) uses TCP on
-// 127.0.0.1 (--panel-port, 27042 by default; the app's boots pass 0, none).
+// 127.0.0.1 with an explicit --panel-port. TCP listeners are disabled by default.
 //
 // Server to client, 16-byte headers:
 //   clock sample: u32 'IDTS', u64 host monotonic nanoseconds, u32 0, only on request;
@@ -25,7 +25,7 @@
 //     whatever the last frame was; the rate, in Hz, is how often iOS draws at most, which
 //     is what the client's screen should refresh at: 0 from a server that does not say);
 //   a motion sensor's rate: u32 'IDSR', u32 sensor (1 accelerometer, 2 gyro, 3 magnetometer,
-//     4 device motion, 5 orientation), u32 microseconds between the samples iOS wants of it,
+//     4 device motion, 5 orientation, 6 atmospheric pressure), u32 microseconds between the samples iOS wants of it,
 //     0: none (sensor off), u32 0. Sent when it changes and, for the sensors that are on, to
 //     a client that connects.
 //   a hardware cursor image: u32 'IDCB', u32 width, u32 height, u32 sequence, then
@@ -72,7 +72,7 @@
 //   a motion sensor's sample: u32 'IDSN', u32 sensor (as 'IDSR'), f32 x, f32 y, f32 z, in
 //     iOS's terms: the device's axes (x to the right, y to the top of the screen, z out of
 //     it), and g (the phone lying face up reads z -1), radians a second (counterclockwise
-//     about the axis seen from its end), microtesla. Orientation: x is which way up the phone
+//     about the axis seen from its end), microtesla. Pressure uses x in kPa. Orientation: x is which way up the phone
 //     is held, as UIDeviceOrientation numbers it (1 portrait, 2 upside down, 3 landscape with
 //     the top to the left, 4 to the right, 5 face up, 6 face down), sent when it changes;
 //   a device motion sample, 48 bytes: u32 'IDDM', f32 attitude (a quaternion x, y, z, w, from
@@ -87,9 +87,6 @@
 // (focused, 0, 0, 0) to register and report UIKit focus. Viewers send a 20-byte
 // IDTX header (UTF-8 byte length, 0, 0, 0), followed by text. The focused guest
 // receives a 16-byte IDTX header (length, 0, 0) and text. Length 0 is backspace.
-// Android Back: a viewer sends a 20-byte IDBK record (four zero arguments),
-// relayed as a 16-byte header to the registered guest. The guest replies with
-// a 20-byte IDBR (handled, 0, 0, 0), relayed as a 16-byte header to viewers.
 //   hardware cursor layer opt-in: u32 'IDCU', u32 enable (1: send 'IDCB'/'IDCP' cursor
 //     packets to this client, 0: omit them), then zeros. Clients that never send 'IDCU'
 //     do not receive cursor packets.
@@ -129,20 +126,22 @@
 // little-endian; peer UID checked with SO_PEERCRED. Guest processes open /dev/idroid-torch
 // (kernel/torch.h) to read status and write requests (op 0 or 1).
 #pragma once
+#include "hostlink/protocol.h"
 #include <cstddef>
 #include <cstdint>
 
 namespace idroid::hostlink {
 
-inline constexpr int kDefaultPort = 27042;
-extern int g_port;        // --panel-port; 0: no socket
+inline constexpr int kDefaultPort = 0;  // TCP is enabled only by explicit --panel-port.
+extern int g_port;        // --panel-port; 0: no TCP listener
 extern const char* g_panel_socket;  // --panel-socket: the panel's Unix socket, or nullptr
 extern const char* g_audio_socket;  // --audio-socket: the speaker's Unix socket, or nullptr
+extern const char* g_bluetooth_socket;  // --bluetooth-socket: the iAP2 Unix socket, or nullptr
 extern int g_refresh_hz;  // --refresh: the panel's refresh rate
 
 // The motion sensors, by their number in 'IDSR' and 'IDSN'.
-enum Sensor : int { kAccelerometer = 1, kGyro = 2, kMagnetometer = 3, kDeviceMotion = 4, kOrientation = 5 };
-inline constexpr int kSensors = 5;
+enum Sensor : int { kAccelerometer = 1, kGyro = 2, kMagnetometer = 3, kDeviceMotion = 4, kOrientation = 5, kPressure = 6 };
+inline constexpr int kSensors = 6;
 
 inline constexpr unsigned kKeyboards = 8;
 inline constexpr unsigned kMice = 8;
@@ -306,12 +305,12 @@ int bt_open(bool cloexec);
 // /dev/idroid-volume, 8-byte records, u32 'IDVL' and f32 (0..1), one when iOS's volume
 // changes. The app reads them from a socket beside the root (g_volume_socket).
 inline constexpr char kVolumeDevice[] = "/dev/idroid-volume";
-inline constexpr uint32_t kVolumeMagic = 0x4C564449;  // 'IDVL'
+inline constexpr uint32_t kVolumeMagic = HL_VOLUME_MAGIC;  // 'IDVL'
 // The same record, marked: the level kept while the app was away, sent to a link that comes
 // back. The app answers whose volume is newer before it reads one, and a marked record is
 // that answer's replay, to drop when the phone's was changed outside. A level of iOS's own
 // is never marked.
-inline constexpr uint32_t kVolumeReplayMagic = 0x52564449;  // 'IDVR'
+inline constexpr uint32_t kVolumeReplayMagic = HL_VOLUME_REPLAY_MAGIC;  // 'IDVR'
 extern const char* g_volume_socket;
 int volume_open(bool cloexec);
 void volume_before_fork();

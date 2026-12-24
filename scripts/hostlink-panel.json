@@ -1,0 +1,475 @@
+{
+  "constants": {
+    "HL_EDIT_COMMIT": 1,
+    "HL_EDIT_COMPOSE": 2,
+    "HL_EDIT_FINISH": 3,
+    "HL_EDIT_DELETE": 4,
+    "HL_EDIT_SELECT": 5,
+    "HL_EDIT_RETURN": 6
+  },
+  "messages": [
+    {
+      "name": "PanelOutput",
+      "fields": [
+        {
+          "name": "magic",
+          "type": "u32"
+        },
+        {
+          "name": "width",
+          "type": "u32"
+        },
+        {
+          "name": "height",
+          "type": "u32"
+        },
+        {
+          "name": "sequence",
+          "type": "u32"
+        }
+      ]
+    },
+    {
+      "name": "PanelFrame",
+      "fields": [
+        {
+          "name": "magic",
+          "type": "u32",
+          "equal": 1111901257
+        },
+        {
+          "name": "width",
+          "type": "u32",
+          "min": 1,
+          "max": 8192
+        },
+        {
+          "name": "height",
+          "type": "u32",
+          "min": 1,
+          "max": 8192
+        },
+        {
+          "name": "sequence",
+          "type": "u32"
+        },
+        {
+          "name": "pixels",
+          "type": "bytes",
+          "lengthFields": [
+            "width",
+            "height"
+          ],
+          "lengthMultiplier": 4,
+          "maxLength": 268435456
+        }
+      ]
+    },
+    {
+      "name": "PanelControl",
+      "fields": [
+        {
+          "name": "magic",
+          "type": "u32",
+          "equal": 1347306569
+        },
+        {
+          "name": "version",
+          "type": "u32"
+        },
+        {
+          "name": "enabled",
+          "type": "u32"
+        },
+        {
+          "name": "reserved0",
+          "type": "u32"
+        },
+        {
+          "name": "reserved1",
+          "type": "u32"
+        }
+      ]
+    },
+    {
+      "name": "PanelTouch",
+      "fields": [
+        {
+          "name": "magic",
+          "type": "u32",
+          "equal": 1129595977
+        },
+        {
+          "name": "finger",
+          "type": "u32"
+        },
+        {
+          "name": "phase",
+          "type": "u32"
+        },
+        {
+          "name": "x",
+          "type": "f32"
+        },
+        {
+          "name": "y",
+          "type": "f32"
+        }
+      ]
+    },
+    {
+      "name": "PanelText",
+      "fields": [
+        {
+          "name": "magic",
+          "type": "u32",
+          "equal": 1481917513
+        },
+        {
+          "name": "length",
+          "type": "u32"
+        },
+        {
+          "name": "session",
+          "type": "u32"
+        },
+        {
+          "name": "operation",
+          "type": "u32"
+        },
+        {
+          "name": "reserved2",
+          "type": "u32"
+        },
+        {
+          "name": "text",
+          "type": "bytes",
+          "lengthField": "length",
+          "maxLength": 1048576
+        }
+      ]
+    },
+    {
+      "name": "AudioHeader",
+      "fields": [
+        {
+          "name": "magic",
+          "type": "u32",
+          "equal": 1430340681
+        },
+        {
+          "name": "rate",
+          "type": "u32",
+          "min": 8000,
+          "max": 192000
+        },
+        {
+          "name": "channels",
+          "type": "u32",
+          "min": 1,
+          "max": 2
+        },
+        {
+          "name": "bits",
+          "type": "u32"
+        }
+      ]
+    },
+    {
+      "name": "PanelPower",
+      "fields": [
+        {
+          "name": "magic",
+          "type": "u32",
+          "equal": 1464878153
+        },
+        {
+          "name": "powered",
+          "type": "u32"
+        },
+        {
+          "name": "frameRate",
+          "type": "u32"
+        },
+        {
+          "name": "brightness",
+          "type": "u32"
+        }
+      ]
+    },
+    {
+      "name": "PanelFocus",
+      "fields": [
+        {
+          "name": "magic",
+          "type": "u32",
+          "equal": 1179206729
+        },
+        {
+          "name": "session",
+          "type": "u32"
+        },
+        {
+          "name": "display",
+          "type": "u32"
+        },
+        {
+          "name": "length",
+          "type": "u32"
+        },
+        {
+          "name": "data",
+          "type": "bytes",
+          "lengthField": "length",
+          "maxLength": 1048576
+        }
+      ]
+    },
+    {
+      "name": "PanelSensorRate",
+      "fields": [
+        {
+          "name": "magic",
+          "type": "u32",
+          "equal": 1381188681
+        },
+        {
+          "name": "sensor",
+          "type": "u32"
+        },
+        {
+          "name": "interval",
+          "type": "u32"
+        },
+        {
+          "name": "reserved0",
+          "type": "u32"
+        }
+      ]
+    },
+    {
+      "name": "PanelForeground",
+      "fields": [
+        {
+          "name": "magic",
+          "type": "u32",
+          "equal": 1195787337
+        },
+        {
+          "name": "length",
+          "type": "u32"
+        },
+        {
+          "name": "reserved0",
+          "type": "u32"
+        },
+        {
+          "name": "reserved1",
+          "type": "u32"
+        },
+        {
+          "name": "bundle",
+          "type": "bytes",
+          "lengthField": "length",
+          "maxLength": 1048576
+        }
+      ]
+    },
+    {
+      "name": "PanelTextOutput",
+      "fields": [
+        {
+          "name": "magic",
+          "type": "u32",
+          "equal": 1481917513
+        },
+        {
+          "name": "length",
+          "type": "u32"
+        },
+        {
+          "name": "session",
+          "type": "u32"
+        },
+        {
+          "name": "operation",
+          "type": "u32"
+        },
+        {
+          "name": "text",
+          "type": "bytes",
+          "lengthField": "length",
+          "maxLength": 1048576
+        }
+      ]
+    },
+    {
+      "name": "PanelFocusInput",
+      "fields": [
+        {
+          "name": "magic",
+          "type": "u32",
+          "equal": 1179206729
+        },
+        {
+          "name": "session",
+          "type": "u32"
+        },
+        {
+          "name": "display",
+          "type": "u32"
+        },
+        {
+          "name": "length",
+          "type": "u32"
+        },
+        {
+          "name": "reserved2",
+          "type": "u32"
+        },
+        {
+          "name": "data",
+          "type": "bytes",
+          "lengthField": "length",
+          "maxLength": 1048576
+        }
+      ]
+    },
+    {
+      "name": "PanelMotionVector",
+      "fields": [
+        {
+          "name": "magic",
+          "type": "u32",
+          "equal": 1314079817
+        },
+        {
+          "name": "sensor",
+          "type": "u32"
+        },
+        {
+          "name": "x",
+          "type": "f32"
+        },
+        {
+          "name": "y",
+          "type": "f32"
+        },
+        {
+          "name": "z",
+          "type": "f32"
+        }
+      ]
+    },
+    {
+      "name": "PanelDeviceMotion",
+      "fields": [
+        {
+          "name": "magic",
+          "type": "u32",
+          "equal": 1296319561
+        },
+        {
+          "name": "x",
+          "type": "f32"
+        },
+        {
+          "name": "y",
+          "type": "f32"
+        },
+        {
+          "name": "z",
+          "type": "f32"
+        },
+        {
+          "name": "w",
+          "type": "f32"
+        },
+        {
+          "name": "rx",
+          "type": "f32"
+        },
+        {
+          "name": "ry",
+          "type": "f32"
+        },
+        {
+          "name": "rz",
+          "type": "f32"
+        },
+        {
+          "name": "ax",
+          "type": "f32"
+        },
+        {
+          "name": "ay",
+          "type": "f32"
+        },
+        {
+          "name": "az",
+          "type": "f32"
+        },
+        {
+          "name": "reserved0",
+          "type": "u32"
+        }
+      ]
+    },
+    {
+      "name": "EditorState",
+      "fields": [
+        {
+          "name": "flags",
+          "type": "u32"
+        },
+        {
+          "name": "keyboardType",
+          "type": "u32"
+        },
+        {
+          "name": "returnKeyType",
+          "type": "u32"
+        },
+        {
+          "name": "selectionStart",
+          "type": "u32"
+        },
+        {
+          "name": "selectionEnd",
+          "type": "u32"
+        },
+        {
+          "name": "markedStart",
+          "type": "u32"
+        },
+        {
+          "name": "markedEnd",
+          "type": "u32"
+        },
+        {
+          "name": "length",
+          "type": "u32"
+        },
+        {
+          "name": "text",
+          "type": "bytes",
+          "lengthField": "length",
+          "maxLength": 1048576
+        }
+      ]
+    },
+    {
+      "name": "EditorRange",
+      "fields": [
+        {
+          "name": "first",
+          "type": "u32"
+        },
+        {
+          "name": "second",
+          "type": "u32"
+        }
+      ]
+    }
+  ]
+}

@@ -4,7 +4,7 @@
 
 ## APK 构建
 
-从仓库根目录使用 `./gradlew :app:assembleDebug`。Gradle 通过 `buildAmapGpu` 编译 Android 图形组件，`stageGpuBundle` 准备客体图形资源。源码路径优先级和当前固件限制见[依赖说明](../../docs/dependencies.md)。宿主和客体 bundle 应来自同一套打过补丁的 reims-vgpu 源码。
+从仓库根目录使用 `./gradlew :app:assembleDebug`。Gradle 通过 `buildRuntimeGpu` 编译 Android 图形组件，`stageGpuBundle` 准备客体图形资源。源码路径优先级和当前固件限制见[依赖说明](../../docs/dependencies.md)。宿主和客体 bundle 应来自同一套打过补丁的 reims-vgpu 源码。
 
 Android 面板通过 `kernel/display_link.h` 中的协议传递 AHardwareBuffer 句柄和同步栅栏。显示中继把它们交给 `libruntime_display.so`，SurfaceControl 直接显示，无需 CPU 读回。面板连接仍传递触控和显示控制，IDNP 模式 2 关闭像素传输。单独抓取像素时使用 `--capture-panel`。
 

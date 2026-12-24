@@ -14,6 +14,10 @@ add_compile_options(-Wall -Wextra -Wno-unused-parameter -fno-exceptions -fno-rtt
 # Atomic operations must not call host runtime dispatch helpers either.
 set_source_files_properties(kernel/avc.cpp PROPERTIES COMPILE_OPTIONS "-ffixed-x18;-mno-outline-atomics")
 
+add_library(runtime_ipc STATIC ipc/unix.c ipc/descriptor.c ipc/transport.cpp)
+set_target_properties(runtime_ipc PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(runtime_ipc PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+
 add_executable(ikernel
   kernel/main.cpp
   kernel/avc.cpp
@@ -61,18 +65,27 @@ add_executable(ikernel
   kernel/sensors.cpp
   kernel/torch.cpp
   kernel/wifi.cpp
-  kernel/hostlink.cpp
+  kernel/hostlink/protocol.c
+  kernel/hostlink/tcp.cpp
+  kernel/hostlink/panel.cpp
+  kernel/hostlink/battery.cpp
+  kernel/hostlink/wifi.cpp
+  kernel/hostlink/torch.cpp
+  kernel/hostlink/audio.cpp
+  kernel/hostlink/bluetooth.cpp
   kernel/threads.cpp
   kernel/kevent.cpp
 )
-target_include_directories(ikernel PRIVATE kernel)
+target_include_directories(ikernel PRIVATE kernel ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_options(ikernel PRIVATE -static)
+target_link_libraries(ikernel PRIVATE runtime_ipc)
 
 add_library(runtime_display SHARED display/display.c video/video.c)
 target_include_directories(runtime_display PRIVATE kernel)
-target_link_libraries(runtime_display PRIVATE android log dl)
+target_link_libraries(runtime_display PRIVATE runtime_ipc android log dl)
 
 # Package the relay as an executable in the APK's extracted native library directory.
 add_executable(displayrelay display/display-relay.c)
 set_target_properties(displayrelay PROPERTIES OUTPUT_NAME libdisplayrelay.so)
 target_include_directories(displayrelay PRIVATE kernel)
+target_link_libraries(displayrelay PRIVATE runtime_ipc)

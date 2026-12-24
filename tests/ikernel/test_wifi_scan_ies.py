@@ -40,6 +40,6 @@ public class Check {
   check(WifiScanIes.encode(null).length==0);
  }
 }''')
-            source = ROOT / 'app/src/debug/java/dev/iosruntime/ikernel/WifiScanIes.java'
+            source = ROOT / 'app/src/main/java/dev/iosruntime/ikernel/WifiScanIes.java'
             subprocess.run(['javac', '-d', tmp, str(stub), str(source), str(test)], check=True)
             subprocess.run(['java', '-cp', tmp, 'dev.iosruntime.ikernel.Check'], check=True)

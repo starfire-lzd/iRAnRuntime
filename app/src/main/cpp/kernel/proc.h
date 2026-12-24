@@ -3,6 +3,7 @@
 // Guest processes: one host process each. The process table lives in the shared arena;
 // guest pids are this kernel's own (launchd is 1), mapped to host pids.
 #pragma once
+#include "../../../../../guest/runtime-manager/resource-policy.h"
 #include <cstddef>
 #include <cstdint>
 
@@ -102,6 +103,8 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a);
 // memorystatus clean-process path) and wake its parent's child-event waiters.
 // Returns 0 or a Darwin errno.
 int terminate_process(int32_t pid);
+int resource_policy(int32_t pid, bool set, runtime_resource_policy* policy);
+bool gpu_execution_allowed();
 trap::Sys getppid();
 // The canonical guest path of a process's executable (false: no such process).
 bool path_of(int32_t pid, char* out, size_t cap);
@@ -336,7 +339,14 @@ trap::Sys set_darwin_role(int32_t pid, int32_t darwin_role);
 trap::Sys get_darwin_role(int32_t pid);
 bool task_role_of_pid(int32_t pid, int32_t* role);
 bool set_task_role_of_pid(int32_t pid, int32_t role);
+// Holds only guest user execution; host syscalls finish and release shared locks.
 trap::Sys suspend_resume(int32_t pid, bool suspend);
+int32_t* process_suspend_word();
+bool begin_guest_execution();
+void wait_cpu_budget(ThreadHost* thread);
+void end_guest_execution();
+void wait_process_resume(const ThreadHost* thread);
+void wake_process_suspend();
 // task_suspend/task_resume on a task port (MIG), by task index.
 int task_suspend_resume(int task, bool suspend);
 

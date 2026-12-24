@@ -62,6 +62,7 @@ namespace idroid { extern char g_exe_path[1024]; }
 namespace idroid::iokit {
 
 // Optional CLI override for the built-in panel geometry (--panel WxH[@PPI]); 0 falls back to identity::get().
+bool g_barometer = false;
 uint32_t g_panel_width = 0;
 uint32_t g_panel_height = 0;
 uint32_t g_panel_ppi = 0;
@@ -1075,14 +1076,15 @@ void set_prop(Value& dict, const char* key, Value val) {
   dict.dict.emplace_back(key, std::move(val));
 }
 
+Value* find_mut(Value& dict, const char* key) {
+  if (dict.t != Value::kDict) return nullptr;
+  for (auto& kv : dict.dict)
+    if (kv.first == key) return &kv.second;
+  return nullptr;
+}
+
 void sync_display_timing() {
   if (!g_panel_width && !g_panel_height && hostlink::g_refresh_hz <= 0) return;
-  auto find_mut = [](Value& dict, const char* key) -> Value* {
-    if (dict.t != Value::kDict) return nullptr;
-    for (auto& kv : dict.dict)
-      if (kv.first == key) return &kv.second;
-    return nullptr;
-  };
   const uint32_t w = kPanelWidth;
   const uint32_t h = kPanelHeight;
   const uint32_t ppi = kPanelPpi ? kPanelPpi : 227;
@@ -1322,6 +1324,8 @@ void configure_platform() {
   }
 }
 
+void configure_motion_services();
+
 void load() {
   if (g_loaded.load(std::memory_order_acquire)) return;
   Hold hold(g_load_lock);
@@ -1381,6 +1385,7 @@ void load() {
     g_nodes[touch.parent].children.push_back(g_external_touch.node);
     g_nodes.push_back(std::move(touch));
   }
+  configure_motion_services();
   add_network_stack();
   add_smc();
   add_haptics();
@@ -1907,6 +1912,7 @@ constexpr uint64_t kFastPathBytes = 0x10000;
 
 void release_fast_path(Connection& c) {
   if (!c.fast_path) return;
+  ILOG(kTrap, "IOHID FastPath release");
   vm::deallocate(reinterpret_cast<uint64_t>(c.fast_path), kFastPathBytes);
   c.fast_path = nullptr;
 }
@@ -2982,6 +2988,7 @@ constexpr uint32_t kUsageStylus = 0x20;
 // Apple's motion page, and the sensor page's device orientation.
 constexpr uint32_t kUsagePageAppleVendor = 0xFF00, kUsagePageAppleVendorMotion = 0xFF0C, kUsagePageSensor = 0x20;
 constexpr uint32_t kUsageAccel = 0x03, kUsageGyro = 0x09, kUsageCompass = 0x0A;
+constexpr uint32_t kUsageAtmosphericPressure = 0x31;
 constexpr uint32_t kUsageDeviceMotion = 0x05, kUsageDeviceOrientation = 0x8A;
 // The ring/silent switch: a key of the telephony page (Ringer) on a telephony device, down
 // when the switch is at ring. backboardd reads its position at start with copyEvent and
@@ -3713,6 +3720,7 @@ constexpr MotionSensor kMotionSensors[] = {
     {hostlink::kGyro, kUsagePageAppleVendor, kUsageGyro, 20},
     {hostlink::kMagnetometer, kUsagePageAppleVendor, kUsageCompass, 21},
     {hostlink::kDeviceMotion, kUsagePageAppleVendorMotion, kUsageDeviceMotion, 1},
+    {hostlink::kPressure, kUsagePageSensor, kUsageAtmosphericPressure, 31},
     {hostlink::kOrientation, kUsagePageSensor, kUsageDeviceOrientation, 10}};
 
 const MotionSensor* motion_sensor_of(uint32_t page, uint32_t usage) {
@@ -3730,6 +3738,30 @@ int hid_node_of(uint32_t page, uint32_t usage) {
       return static_cast<int>(n);
   }
   return -1;
+}
+
+void configure_motion_services() {
+  // IOHIDLib maps memory type 0 only when the service advertises a nonzero QueueSize.
+  const int node = hid_node_of(kUsagePageAppleVendorMotion, kUsageDeviceMotion);
+  if (node >= 0) set_prop(g_nodes[node].props, "QueueSize", make_num(kFastPathBytes, 32));
+  if (!g_barometer || hid_node_of(kUsagePageSensor, kUsageAtmosphericPressure) >= 0) return;
+  const int sensor = hid_node_of(kUsagePageAppleVendor, kUsageAccel);
+  if (sensor < 0) return;
+  Node pressure = g_nodes[sensor];
+  pressure.name = "barometer";
+  pressure.children.clear();
+  for (const auto& n : g_nodes) pressure.id = std::max(pressure.id, n.id);
+  ++pressure.id;
+  Value& props = pressure.props;
+  find_mut(props, "Product")->s = "Barometer";
+  set_prop(props, "PrimaryUsagePage", make_num(kUsagePageSensor, 32));
+  set_prop(props, "PrimaryUsage", make_num(kUsageAtmosphericPressure, 32));
+  Value& pair = find_mut(props, "DeviceUsagePairs")->arr.front();
+  set_prop(pair, "DeviceUsagePage", make_num(kUsagePageSensor, 32));
+  set_prop(pair, "DeviceUsage", make_num(kUsageAtmosphericPressure, 32));
+  set_prop(props, "ReportInterval", make_num(0, 32));
+  g_nodes[pressure.parent].children.push_back(static_cast<int>(g_nodes.size()));
+  g_nodes.push_back(std::move(pressure));
 }
 
 const MotionSensor* motion_sensor_of(int node) {
@@ -4442,6 +4474,25 @@ void input_from_host(const hostlink::Input& in) {
       }
       HidService* d = hid_service_for(m.page, m.usage);
       if (!d) return;
+      if (m.sensor == hostlink::kPressure) {
+        if (!(in.x > 0 && in.x < 32768)) return;
+        struct {
+          HidEventHeader h;
+          uint32_t size, type, options, depth;
+          int32_t pressure;
+          uint32_t sequence;
+        } __attribute__((packed)) q{};
+        static uint32_t sequence;
+        q.h.timestamp = mach_time_of(d->input_time, in.time_ns);
+        q.h.sender = g_nodes[d->node].id;
+        q.h.event_count = 1;
+        q.size = sizeof q - sizeof q.h;
+        q.type = m.event_type;
+        q.pressure = static_cast<int32_t>(in.x * 65536.0);
+        q.sequence = ++sequence;
+        hid_enqueue(*d, &q, sizeof q);
+        return;
+      }
       const double k = m.sensor == hostlink::kGyro ? 180 / M_PI : 1;
       motion_from_host(*d, m.event_type, in.x * k, in.y * k, in.z * k, in.time_ns);
     }
@@ -5449,10 +5500,12 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         // 0 opens, 1 closes, 2 copies the latest event into the mapping (u32 size, the
         // event), none when the host's device motion is not on (a quarter of a second old).
         if (selector > 2) { out.ret = kIOReturnUnsupported; return true; }
+        if (selector < 2) ILOG(kTrap, "IOHID FastPath selector=%u", selector);
         if (selector == 2 && cn.fast_path) {
           shm::Hold hold(g_latest_motion->lock);
           const uint64_t now = now_ns();
           if (g_latest_motion->time_ns && now - g_latest_motion->time_ns < 250000000ull) {
+            ILOG(kTrap, "IOHID FastPath copy age_ns=%llu", (unsigned long long)(now - g_latest_motion->time_ns));
             memcpy(cn.fast_path + 1, &g_latest_motion->event, sizeof g_latest_motion->event);
             __atomic_store_n(cn.fast_path, static_cast<uint32_t>(sizeof g_latest_motion->event), __ATOMIC_RELEASE);
           } else {

@@ -1,0 +1,257 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#import <UIKit/UIKit.h>
+#import <CoreLocation/CoreLocation.h>
+#import <unistd.h>
+#import <dlfcn.h>
+#import <pthread.h>
+#import <sys/resource.h>
+#import <time.h>
+
+@interface NSObject (BoardProbeInterfaces)
++ (id)currentProcess;
++ (id)attributeWithReason:(unsigned)reason flags:(unsigned)flags;
++ (id)attributeWithDuration:(NSTimeInterval)duration warningDuration:(NSTimeInterval)warning
+               startPolicy:(NSUInteger)start endPolicy:(NSUInteger)end;
++ (id)limitationForRole:(NSUInteger)role withPercentage:(NSUInteger)percentage
+             duration:(NSTimeInterval)duration violationPolicy:(NSUInteger)policy;
+- (id)initWithExplanation:(NSString *)name target:(id)target attributes:(NSArray *)attributes;
+- (BOOL)acquireWithError:(NSError **)error;
+- (void)invalidate;
+- (BOOL)invalidateSyncWithError:(NSError **)error;
+- (void)setExpirationWarningHandler:(void (^)(void))handler;
+- (void)setInvalidationHandler:(void (^)(id assertion, NSError *error))handler;
+@end
+
+static double mainWall, mainCPU;
+
+static double monotonicSeconds(void) {
+    struct timespec value;
+    clock_gettime(CLOCK_MONOTONIC, &value);
+    return value.tv_sec + value.tv_nsec / 1e9;
+}
+
+static double cpuSeconds(void) {
+    struct rusage usage = {0};
+    getrusage(RUSAGE_SELF, &usage);
+    return usage.ru_utime.tv_sec + usage.ru_utime.tv_usec / 1e6 +
+        usage.ru_stime.tv_sec + usage.ru_stime.tv_usec / 1e6;
+}
+
+static void *compute(void *context) {
+    double end = *(double *)context;
+    volatile uint64_t value = 1;
+    while (monotonicSeconds() < end)
+        for (unsigned i = 0; i < 10000; ++i) value = value * 1664525 + 1013904223;
+    return NULL;
+}
+
+static void sampleCPU(NSString *phase) {
+    double wall = monotonicSeconds(), cpu = cpuSeconds(), end = wall + 1.5;
+    pthread_t workers[2];
+    int first = pthread_create(&workers[0], NULL, compute, &end);
+    int second = pthread_create(&workers[1], NULL, compute, &end);
+    if (!first) pthread_join(workers[0], NULL);
+    if (!second) pthread_join(workers[1], NULL);
+    double elapsed = monotonicSeconds() - wall, consumed = cpuSeconds() - cpu;
+    NSLog(@"BoardProbe cpu phase=%@ wall=%.3f cpu=%.3f ratio=%.3f threads=%d,%d",
+        phase, elapsed, consumed, consumed / elapsed, first, second);
+}
+
+static id assertionFor(NSString *name, NSArray *attributes) {
+    return [[NSClassFromString(@"RBSAssertion") alloc] initWithExplanation:name
+        target:[NSClassFromString(@"RBSTarget") currentProcess] attributes:attributes];
+}
+
+@interface ProbeSceneDelegate : UIResponder <UIWindowSceneDelegate, CLLocationManagerDelegate>
+@property(nonatomic, strong) UIWindow *window;
+@property(nonatomic, strong) CLLocationManager *manager;
+@property(nonatomic, strong) UILabel *status;
+@property(nonatomic) UIBackgroundTaskIdentifier task;
+@property(nonatomic) NSUInteger updates;
+@property(nonatomic, strong) id deadlineAssertion;
+@property(nonatomic) BOOL nativeRunning;
+@property(nonatomic) BOOL cpuRunning;
+@end
+
+@implementation ProbeSceneDelegate
+- (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session options:(UISceneConnectionOptions *)options {
+    (void)session; (void)options;
+    self.task = UIBackgroundTaskInvalid;
+    self.manager = [CLLocationManager new];
+    self.manager.delegate = self;
+    self.window = [[UIWindow alloc] initWithWindowScene:(UIWindowScene *)scene];
+    UIViewController *controller = [UIViewController new];
+    controller.view.backgroundColor = UIColor.systemBackgroundColor;
+    self.status = [UILabel new];
+    self.status.text = @"BoardProbe";
+    self.status.textAlignment = NSTextAlignmentCenter;
+    self.status.numberOfLines = 3;
+    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[self.status]];
+    stack.axis = UILayoutConstraintAxisVertical;
+    stack.spacing = 24;
+    NSArray *titles = @[@"开始后台定位", @"停止定位", @"申请短任务", @"结束短任务", @"原生断言与到期回调", @"CPU 上限对比", @"切换屏幕常亮"];
+    for (NSString *title in titles) {
+        UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
+        [button setTitle:title forState:UIControlStateNormal];
+        button.tag = [titles indexOfObject:title];
+        [button addTarget:self action:@selector(run:) forControlEvents:UIControlEventTouchUpInside];
+        [button.heightAnchor constraintEqualToConstant:52].active = YES;
+        [stack addArrangedSubview:button];
+    }
+    stack.translatesAutoresizingMaskIntoConstraints = NO;
+    [controller.view addSubview:stack];
+    [NSLayoutConstraint activateConstraints:@[
+        [stack.centerXAnchor constraintEqualToAnchor:controller.view.centerXAnchor],
+        [stack.centerYAnchor constraintEqualToAnchor:controller.view.centerYAnchor],
+        [stack.widthAnchor constraintEqualToAnchor:controller.view.widthAnchor multiplier:0.9]]];
+    self.window.rootViewController = controller;
+    [self.window makeKeyAndVisible];
+    struct rusage usage = {0};
+    getrusage(RUSAGE_SELF, &usage);
+    NSLog(@"BoardProbe main-to-window pid=%d wall_ms=%.1f cpu_ms=%.1f maxrss_bytes=%ld",
+        getpid(), (monotonicSeconds() - mainWall) * 1000, (cpuSeconds() - mainCPU) * 1000,
+        usage.ru_maxrss);
+}
+- (void)endTask {
+    if (self.task == UIBackgroundTaskInvalid) return;
+    [UIApplication.sharedApplication endBackgroundTask:self.task];
+    self.task = UIBackgroundTaskInvalid;
+}
+- (void)run:(UIButton *)button {
+    switch (button.tag) {
+        case 0:
+            [self.manager requestWhenInUseAuthorization];
+            self.manager.allowsBackgroundLocationUpdates = YES;
+            [self.manager startUpdatingLocation];
+            break;
+        case 1:
+            [self.manager stopUpdatingLocation];
+            break;
+        case 2:
+            if (self.task == UIBackgroundTaskInvalid) {
+                __weak ProbeSceneDelegate *owner = self;
+                self.task = [UIApplication.sharedApplication beginBackgroundTaskWithName:@"BoardProbe"
+                    expirationHandler:^{ NSLog(@"BoardProbe expired"); [owner endTask]; }];
+            }
+            break;
+        case 3: [self endTask]; break;
+        case 4: [self runNativeAssertions]; break;
+        case 5: [self runCPU]; break;
+        case 6: {
+            UIApplication *app = UIApplication.sharedApplication;
+            app.idleTimerDisabled = !app.idleTimerDisabled;
+            NSLog(@"BoardProbe idleTimerDisabled=%d", app.idleTimerDisabled);
+            break;
+        }
+    }
+    NSLog(@"BoardProbe pid=%d action=%ld task=%lu", getpid(), (long)button.tag, (unsigned long)self.task);
+    self.status.text = button.currentTitle;
+}
+- (void)runNativeAssertions {
+    if (self.nativeRunning) return;
+    self.nativeRunning = YES;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        for (NSNumber *reason in @[@2, @3, @4, @5, @7, @8, @9, @12, @13, @19, @21, @23]) {
+            id attribute = [NSClassFromString(@"RBSLegacyAttribute") attributeWithReason:reason.unsignedIntValue flags:1];
+            id assertion = assertionFor([NSString stringWithFormat:@"BoardProbe legacy %@", reason], @[attribute]);
+            NSError *error = nil;
+            BOOL acquired = [assertion acquireWithError:&error];
+            NSLog(@"BoardProbe legacy reason=%@ acquired=%d error=%@", reason, acquired, error);
+            if (acquired) {
+                error = nil;
+                BOOL revoked = [assertion invalidateSyncWithError:&error];
+                NSLog(@"BoardProbe legacy reason=%@ revoked=%d error=%@", reason, revoked, error);
+            }
+        }
+        id legacy = [NSClassFromString(@"RBSLegacyAttribute") attributeWithReason:4 flags:1];
+        id duration = [NSClassFromString(@"RBSDurationAttribute") attributeWithDuration:6
+            warningDuration:2 startPolicy:1 endPolicy:1];
+        id assertion = assertionFor(@"BoardProbe duration6 warning2", @[legacy, duration]);
+        double start = monotonicSeconds();
+        __block NSUInteger warnings = 0, invalidations = 0;
+        NSObject *callbackLock = [NSObject new];
+        __weak ProbeSceneDelegate *owner = self;
+        [assertion setExpirationWarningHandler:^{
+            @synchronized (callbackLock) { ++warnings; }
+            NSLog(@"BoardProbe duration warning elapsed=%.3f count=%lu", monotonicSeconds() - start,
+                (unsigned long)warnings);
+        }];
+        [assertion setInvalidationHandler:^(id invalidated, NSError *failure) {
+            (void)invalidated;
+            @synchronized (callbackLock) { ++invalidations; }
+            NSLog(@"BoardProbe duration invalidated elapsed=%.3f count=%lu error=%@",
+                monotonicSeconds() - start, (unsigned long)invalidations, failure);
+        }];
+        NSError *error = nil;
+        BOOL acquired = [assertion acquireWithError:&error];
+        NSLog(@"BoardProbe duration acquired=%d error=%@", acquired, error);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            owner.deadlineAssertion = acquired ? assertion : nil;
+        });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+            @synchronized (callbackLock) {
+                NSLog(@"BoardProbe duration result acquired=%d warnings=%lu invalidations=%lu",
+                    acquired, (unsigned long)warnings, (unsigned long)invalidations);
+                owner.status.text = [NSString stringWithFormat:@"原生到期：预警 %lu，失效 %lu",
+                    (unsigned long)warnings, (unsigned long)invalidations];
+            }
+            [assertion invalidate];
+            owner.deadlineAssertion = nil;
+            owner.nativeRunning = NO;
+        });
+    });
+}
+- (void)runCPU {
+    if (self.cpuRunning) return;
+    self.cpuRunning = YES;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        sampleCPU(@"baseline");
+        id limitation = [NSClassFromString(@"RBSCPUMaximumUsageLimitation") limitationForRole:4
+            withPercentage:20 duration:0.1 violationPolicy:0];
+        id assertion = assertionFor(@"BoardProbe CPU20", @[limitation]);
+        NSError *error = nil;
+        BOOL acquired = [assertion acquireWithError:&error];
+        NSLog(@"BoardProbe cpu acquired=%d error=%@", acquired, error);
+        if (acquired) {
+            sampleCPU(@"limit20");
+            error = nil;
+            BOOL revoked = [assertion invalidateSyncWithError:&error];
+            NSLog(@"BoardProbe cpu revoked=%d error=%@", revoked, error);
+            if (revoked) sampleCPU(@"restored");
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.cpuRunning = NO;
+            self.status.text = acquired ? @"CPU 对比完成，查看日志" : @"CPU 上限申请失败，查看日志";
+        });
+    });
+}
+- (void)locationManager:(CLLocationManager *)manager didUpdateLocations:(NSArray<CLLocation *> *)locations {
+    (void)manager;
+    self.updates += locations.count;
+    self.status.text = [NSString stringWithFormat:@"位置回调 %lu", (unsigned long)self.updates];
+}
+- (void)locationManagerDidChangeAuthorization:(CLLocationManager *)manager {
+    NSLog(@"BoardProbe authorization=%d", manager.authorizationStatus);
+}
+- (void)sceneDidDisconnect:(UIScene *)scene {
+    (void)scene;
+    [self.manager stopUpdatingLocation];
+    [self endTask];
+    [self.deadlineAssertion invalidate];
+    self.deadlineAssertion = nil;
+}
+@end
+
+@interface ProbeDelegate : UIResponder <UIApplicationDelegate>
+@end
+@implementation ProbeDelegate
+@end
+
+int main(int argc, char **argv) {
+    @autoreleasepool {
+        mainWall = monotonicSeconds();
+        mainCPU = cpuSeconds();
+        dlopen("/System/Library/PrivateFrameworks/RunningBoardServices.framework/RunningBoardServices", RTLD_NOW);
+        return UIApplicationMain(argc, argv, nil, NSStringFromClass(ProbeDelegate.class));
+    }
+}

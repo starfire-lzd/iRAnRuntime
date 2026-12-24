@@ -16,3 +16,23 @@
 - 显示断开时释放该屏的输入路由、图层和场景。其他屏仍在使用的进程及窗口继续运行。
 
 验收条件见[实施路线图](runtime-roadmap.md)。
+
+## Android 显示连接
+
+DisplayLink 对接 `app/src/main/cpp/display/display.c`，由显示模块独占抽象 UDS `@androidruntime-display`。GPU 侧的 display-relay 通过 SOCK_SEQPACKET 传递 AHardwareBuffer 句柄与同步栅栏。显示模块将缓冲区提交给 SurfaceControl，沿用原有释放回调和帧时序。HostLink 的电源与刷新率事件由面板转交给显示模块，不承载正式界面的像素数据。
+
+暂时离开面板时分离 Surface，保留当前会话。工作区退出时停止接入、唤醒阻塞读取、回收本次会话的缓冲区及性能提示会话。再次启动时重新监听。
+
+## 手机任务切换与场景输出
+
+每个 IPA 文档任务单独创建面板，主屏由 BackBoard 合成。切换目标应用时，DisplayLink 隐藏旧缓冲区，继续遵守原有释放栅栏。场景宿主在同一笔无动画事务中隐藏旧图层并显示目标图层。手机启动请求收到目标 PID、代次、内容上下文匹配的渲染确认后才完成，Android 同时要求前台快照。返回已处于前台的静态场景时，先挂接 Surface 再重新提交场景。
+
+### 独立场景输出的验证边界
+
+K70 上的 BackBoard 会话中，UIKitProbe 与 TextProbe 有各自的窗口 CAContext。以 1170×2532 BGRA IOSurface 为目标，分别用父上下文与应用图层、子上下文与应用图层、父上下文与根图层调用 CARenderServerRenderLayerWithTransform，均返回失败。CARenderServerRenderDisplay 对 LCD 返回成功，但两个应用前台时采样均为不透明黑色，屏幕上的实际页面有白底、文字和控件。当前未取得独立的原生场景像素输出。正式呈现沿用共享合成帧，保留已有 GPU 零拷贝通道。
+
+## 手机与虚拟副屏
+
+首页通过 RuntimeControl 发送副屏应用标识和尺寸。RuntimeSceneHost 为副屏分配独立的显示标识、工作区和场景，按 PID 与进程代次关联可见性。同一应用调整副屏尺寸时，更新现有场景的窗口尺寸和图层边界，保留场景标识和输入状态。关闭副屏只移除对应的场景和可见性引用。
+
+两屏共享一张 Guest 合成缓冲区。主、副图层各缩放一半，分别置于左右半区并垂直居中。Android 将左右裁剪区分别提交给主屏和虚拟屏的 Surface，合并两路释放栅栏后归还缓冲区。触控按目标屏映射回合成区域。两路共享源帧分辨率和回收时机。

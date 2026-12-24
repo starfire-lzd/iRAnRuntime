@@ -1,0 +1,470 @@
+{
+  "constants": {},
+  "messages": [
+    {
+      "name": "WifiReport",
+      "fields": [
+        {
+          "name": "magic",
+          "type": "u32",
+          "equal": 1180124233
+        },
+        {
+          "name": "powered",
+          "type": "u32"
+        },
+        {
+          "name": "associated",
+          "type": "u32"
+        },
+        {
+          "name": "rssi",
+          "type": "i32"
+        },
+        {
+          "name": "frequency",
+          "type": "u32"
+        },
+        {
+          "name": "linkSpeed",
+          "type": "u32"
+        },
+        {
+          "name": "ipv4",
+          "type": "u32"
+        },
+        {
+          "name": "mask",
+          "type": "u32"
+        },
+        {
+          "name": "gateway",
+          "type": "u32"
+        },
+        {
+          "name": "ssidLength",
+          "type": "u32"
+        },
+        {
+          "name": "ssid",
+          "type": "bytes",
+          "count": 32
+        },
+        {
+          "name": "bssid",
+          "type": "bytes",
+          "count": 6
+        },
+        {
+          "name": "security",
+          "type": "u8"
+        },
+        {
+          "name": "reserved",
+          "type": "u8"
+        },
+        {
+          "name": "interfaceFlags",
+          "type": "u32"
+        },
+        {
+          "name": "p2pFlags",
+          "type": "u32"
+        }
+      ]
+    },
+    {
+      "name": "WifiNetwork",
+      "fields": [
+        {
+          "name": "magic",
+          "type": "u32",
+          "equal": 1314341961
+        },
+        {
+          "name": "powered",
+          "type": "u32"
+        },
+        {
+          "name": "associated",
+          "type": "u32"
+        },
+        {
+          "name": "rssi",
+          "type": "i32"
+        },
+        {
+          "name": "frequency",
+          "type": "u32"
+        },
+        {
+          "name": "linkSpeed",
+          "type": "u32"
+        },
+        {
+          "name": "ipv4",
+          "type": "u32"
+        },
+        {
+          "name": "mask",
+          "type": "u32"
+        },
+        {
+          "name": "gateway",
+          "type": "u32"
+        },
+        {
+          "name": "ssidLength",
+          "type": "u32"
+        },
+        {
+          "name": "ssid",
+          "type": "bytes",
+          "count": 32
+        },
+        {
+          "name": "bssid",
+          "type": "bytes",
+          "count": 6
+        },
+        {
+          "name": "security",
+          "type": "u8"
+        },
+        {
+          "name": "reserved",
+          "type": "u8"
+        },
+        {
+          "name": "interfaceFlags",
+          "type": "u32"
+        },
+        {
+          "name": "p2pFlags",
+          "type": "u32"
+        },
+        {
+          "name": "defaultIpv4",
+          "type": "u32"
+        },
+        {
+          "name": "defaultMask",
+          "type": "u32"
+        },
+        {
+          "name": "defaultGateway",
+          "type": "u32"
+        },
+        {
+          "name": "defaultFlags",
+          "type": "u32"
+        }
+      ]
+    },
+    {
+      "name": "WifiCommand",
+      "fields": [
+        {
+          "name": "magic",
+          "type": "u32",
+          "equal": 1129792585
+        },
+        {
+          "name": "sequence",
+          "type": "u32"
+        },
+        {
+          "name": "operation",
+          "type": "u32"
+        },
+        {
+          "name": "argument",
+          "type": "u32"
+        },
+        {
+          "name": "ssidLength",
+          "type": "u8"
+        },
+        {
+          "name": "security",
+          "type": "u8"
+        },
+        {
+          "name": "bssid",
+          "type": "bytes",
+          "count": 6
+        },
+        {
+          "name": "passphraseLength",
+          "type": "u8"
+        },
+        {
+          "name": "reserved",
+          "type": "bytes",
+          "count": 3
+        },
+        {
+          "name": "ssid",
+          "type": "bytes",
+          "count": 32
+        },
+        {
+          "name": "passphrase",
+          "type": "bytes",
+          "count": 64
+        }
+      ]
+    },
+    {
+      "name": "WifiScanHeader",
+      "fields": [
+        {
+          "name": "magic",
+          "type": "u32",
+          "equal": 1398228041
+        },
+        {
+          "name": "sequence",
+          "type": "u32"
+        },
+        {
+          "name": "count",
+          "type": "u32"
+        }
+      ]
+    },
+    {
+      "name": "WifiTimedScanHeader",
+      "fields": [
+        {
+          "name": "magic",
+          "type": "u32",
+          "equal": 1415005257
+        },
+        {
+          "name": "sequence",
+          "type": "u32"
+        },
+        {
+          "name": "count",
+          "type": "u32"
+        }
+      ]
+    },
+    {
+      "name": "WifiLegacyScanEntry",
+      "fields": [
+        {
+          "name": "rssi",
+          "type": "i32"
+        },
+        {
+          "name": "frequency",
+          "type": "u32"
+        },
+        {
+          "name": "capability",
+          "type": "u16"
+        },
+        {
+          "name": "security",
+          "type": "u8"
+        },
+        {
+          "name": "ssidLength",
+          "type": "u8"
+        },
+        {
+          "name": "ssid",
+          "type": "bytes",
+          "count": 32
+        },
+        {
+          "name": "bssid",
+          "type": "bytes",
+          "count": 6
+        },
+        {
+          "name": "ieLength",
+          "type": "u16"
+        },
+        {
+          "name": "ies",
+          "type": "bytes",
+          "count": 512
+        }
+      ]
+    },
+    {
+      "name": "WifiScanEntry",
+      "fields": [
+        {
+          "name": "rssi",
+          "type": "i32"
+        },
+        {
+          "name": "frequency",
+          "type": "u32"
+        },
+        {
+          "name": "capability",
+          "type": "u16"
+        },
+        {
+          "name": "security",
+          "type": "u8"
+        },
+        {
+          "name": "ssidLength",
+          "type": "u8"
+        },
+        {
+          "name": "ssid",
+          "type": "bytes",
+          "count": 32
+        },
+        {
+          "name": "bssid",
+          "type": "bytes",
+          "count": 6
+        },
+        {
+          "name": "ieLength",
+          "type": "u16"
+        },
+        {
+          "name": "ies",
+          "type": "bytes",
+          "count": 512
+        },
+        {
+          "name": "observedMicros",
+          "type": "u64"
+        },
+        {
+          "name": "sampledBootNanos",
+          "type": "u64"
+        }
+      ]
+    },
+    {
+      "name": "WifiDiscoveryHeader",
+      "fields": [
+        {
+          "name": "magic",
+          "type": "u32",
+          "equal": 1146569801
+        },
+        {
+          "name": "sequence",
+          "type": "u32"
+        },
+        {
+          "name": "count",
+          "type": "u32"
+        }
+      ]
+    },
+    {
+      "name": "WifiDiscoveryEntry",
+      "fields": [
+        {
+          "name": "host",
+          "type": "bytes",
+          "count": 128
+        },
+        {
+          "name": "name",
+          "type": "bytes",
+          "count": 64
+        },
+        {
+          "name": "type",
+          "type": "bytes",
+          "count": 48
+        },
+        {
+          "name": "ipv4",
+          "type": "u32"
+        },
+        {
+          "name": "port",
+          "type": "u16"
+        },
+        {
+          "name": "reserved",
+          "type": "u16"
+        }
+      ]
+    },
+    {
+      "name": "WifiP2p",
+      "fields": [
+        {
+          "name": "magic",
+          "type": "u32",
+          "equal": 1347896393
+        },
+        {
+          "name": "flags",
+          "type": "u32"
+        },
+        {
+          "name": "ssidLength",
+          "type": "u32"
+        },
+        {
+          "name": "ssid",
+          "type": "bytes",
+          "count": 32
+        },
+        {
+          "name": "passphrase",
+          "type": "bytes",
+          "count": 64
+        },
+        {
+          "name": "ownerMac",
+          "type": "bytes",
+          "count": 6
+        },
+        {
+          "name": "clientMac",
+          "type": "bytes",
+          "count": 6
+        },
+        {
+          "name": "frequency",
+          "type": "u32"
+        },
+        {
+          "name": "peerCount",
+          "type": "u32"
+        },
+        {
+          "name": "interfaceName",
+          "type": "bytes",
+          "count": 16
+        }
+      ]
+    },
+    {
+      "name": "WifiJoinResult",
+      "fields": [
+        {
+          "name": "magic",
+          "type": "u32",
+          "equal": 1247233097
+        },
+        {
+          "name": "sequence",
+          "type": "u32"
+        },
+        {
+          "name": "result",
+          "type": "u32"
+        }
+      ]
+    }
+  ]
+}

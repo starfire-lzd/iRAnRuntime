@@ -1457,8 +1457,15 @@ Sys do_fcntl(const uint64_t* a) {
       if (!range.length || range.offset >= st.st_size) return Sys::ok();
       return host(fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, range.offset, range.length));
     }
+    case 44: {  // F_RDADVISE (Darwin radvisory)
+      struct Advice { int64_t offset; int32_t count; } advice;
+      Hold guard(fd_slot(fd));
+      if (!copy_in(&advice, arg, sizeof advice)) return Sys::fail(d::EFAULT_);
+      if (advice.offset < 0 || advice.count <= 0) return Sys::fail(d::EINVAL_);
+      int error = posix_fadvise(fd, advice.offset, advice.count, POSIX_FADV_WILLNEED);
+      return error ? Sys::fail(d::err(error)) : Sys::ok();
+    }
     case 48:   // F_NOCACHE
-    case 44:   // F_RDADVISE
     case 45:   // F_RDAHEAD
     case 51:   // F_FULLFSYNC
     case 85:   // F_BARRIERFSYNC

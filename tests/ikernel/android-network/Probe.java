@@ -10,6 +10,7 @@ import java.nio.charset.StandardCharsets;
 
 public class Probe extends android.app.Activity {
     private AndroidWifiBridge bridge;
+    private HostLinkTcpProxy proxy;
     private NsdManager nsd;
     private final NsdManager.RegistrationListener registration = new NsdManager.RegistrationListener() {
         public void onServiceRegistered(NsdServiceInfo info) { android.util.Log.i("NetworkProbe", "registered"); }
@@ -52,13 +53,23 @@ public class Probe extends android.app.Activity {
             info.setPort(45939);
             nsd.registerService(info, NsdManager.PROTOCOL_DNS_SD, registration);
         }
-        bridge = new AndroidWifiBridge(this, 48959);
+        String socketPath = getIntent().getStringExtra("wifi-socket");
+        if (socketPath == null || socketPath.isEmpty())
+            socketPath = new java.io.File(getFilesDir(), "wifi.sock").getAbsolutePath();
+        android.util.Log.i("NetworkProbe", "wifi socket=" + socketPath);
+        int tcpPort = getIntent().getIntExtra("wifi-tcp-port", 0);
+        if (tcpPort > 0) {
+            try { proxy = new HostLinkTcpProxy(socketPath, tcpPort); }
+            catch (IOException error) { throw new IllegalStateException("Cannot open WiFi probe adapter", error); }
+        }
+        bridge = new AndroidWifiBridge(this, socketPath);
         new Thread(bridge::run).start();
         new android.os.Handler(getMainLooper()).postDelayed(this::finish, 180000);
     }
     protected void onDestroy() {
         if (nsd != null) nsd.unregisterService(registration);
         bridge.close();
+        if (proxy != null) proxy.close();
         super.onDestroy();
     }
 }

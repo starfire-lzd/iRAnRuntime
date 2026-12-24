@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <sys/stat.h>
 #include <dlfcn.h>
+#include "../runtime-panel-input/panel-input.h"
 
 @interface UIApplication (RuntimeTouch)
 - (UIEvent *)_touchesEventForWindow:(UIWindow *)window;
@@ -31,12 +32,8 @@
 - (void)_setIsFirstTouchForView:(BOOL)first;
 @end
 
-static const char *const kRuntimeTouchPath = "/private/var/tmp/runtime-panel-touch";
-static const char *const kRuntimeForegroundPath = "/private/var/tmp/runtime-foreground-bundle";
 static UIEvent *gEvent;
 static UITouch *gTouch;
-static uint64_t gOffset;
-static dispatch_source_t gTimer;
 
 static void report(NSString *message) {
     fprintf(stderr, "[CarPlayTouch] %s\n", message.UTF8String);
@@ -75,9 +72,7 @@ static UIWindow *currentWindow(UIApplication *app) {
 static void injectTouch(uint32_t phase, uint32_t finger, float nx, float ny) {
     if (CFRunLoopGetCurrent() != CFRunLoopGetMain()) return;
     NSString *bundle = [[NSBundle mainBundle] bundleIdentifier];
-    NSString *foreground = [NSString stringWithContentsOfFile:@(kRuntimeForegroundPath)
-                                                     encoding:NSUTF8StringEncoding error:nil];
-    foreground = [foreground stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    NSString *foreground = runtimePanelForeground;
     if (!foreground.length || ![foreground isEqualToString:bundle]) return;
     if (nx < 0.1f) return;
 
@@ -153,28 +148,24 @@ static void injectTouch(uint32_t phase, uint32_t finger, float nx, float ny) {
 
 __attribute__((constructor)) static void startTouchBridge(void) {
     NSString *bundle = [[NSBundle mainBundle] bundleIdentifier];
-    if (![bundle isEqualToString:@"com.autonavi.amap"]) return;
-    struct stat st;
-    if (stat(kRuntimeTouchPath, &st) == 0 && st.st_size > 0)
-        gOffset = (uint64_t)st.st_size;
-    gTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
-    dispatch_source_set_timer(gTimer, dispatch_time(DISPATCH_TIME_NOW, 0), 16 * NSEC_PER_MSEC, 4 * NSEC_PER_MSEC);
-    dispatch_source_set_event_handler(gTimer, ^{
-        int fd = open(kRuntimeTouchPath, O_RDONLY);
-        if (fd < 0) return;
-        struct stat st;
-        if (fstat(fd, &st) != 0 || st.st_size <= 0) { close(fd); return; }
-        if ((uint64_t)st.st_size < gOffset) gOffset = 0;
-        while (gOffset + 16 <= (uint64_t)st.st_size) {
-            struct __attribute__((packed)) { uint32_t finger, phase; float x, y; } record;
-            ssize_t got = pread(fd, &record, sizeof record, (off_t)gOffset);
-            if (got != (ssize_t)sizeof record) break;
-            gOffset += sizeof record;
-            if (record.finger < 5 && record.phase <= 3)
-                injectTouch(record.phase, record.finger, record.x, record.y);
+    NSDictionary *manifest = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"UIApplicationSceneManifest"];
+    NSDictionary *configurations = manifest[@"UISceneConfigurations"];
+    BOOL supportsCarPlay = NO;
+    for (NSString *role in configurations) {
+        if ([role hasPrefix:@"CPTemplateApplication"] && [configurations[role] isKindOfClass:NSArray.class] &&
+            [configurations[role] count]) supportsCarPlay = YES;
+    }
+    if (!supportsCarPlay) return;
+    runtimePanelStart(^(uint32_t phase, uint32_t finger, float x, float y) {
+        injectTouch(phase, finger, x, y);
+    }, ^{
+        if (gTouch && gEvent) {
+            [gTouch setPhase:UITouchPhaseCancelled];
+            [UIApplication.sharedApplication sendEvent:gEvent];
+            [gEvent _removeTouch:gTouch];
         }
-        close(fd);
+        gTouch = nil;
+        gEvent = nil;
     });
-    dispatch_resume(gTimer);
     report([NSString stringWithFormat:@"loaded bundle=%@", bundle]);
 }

@@ -99,7 +99,7 @@ int main(){
             root = Path(tmp)
             (root / 'wifi.h').write_text(header)
             (root / 'check.cpp').write_text(harness + fill + current + checks)
-            subprocess.run(['c++', '-std=c++17', str(root / 'check.cpp'), '-o', str(root / 'check')], check=True)
+            subprocess.run(['c++', '-std=c++17', '-I', str(KERNEL), str(root / 'check.cpp'), '-o', str(root / 'check')], check=True)
             subprocess.run([str(root / 'check')], check=True)
 
 

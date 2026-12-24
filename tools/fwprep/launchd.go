@@ -851,7 +851,7 @@ func ownJobs(root string, lds map[string]any) bool {
 	if err == nil && services != nil {
 		// Started with the system, not by its first DNS-SD request: libc's lookups reach
 		// mDNSResponder through its own socket, and resolve only once idroid-dns has published
-		// en0's service with its server (guest/dns/idroid-dns.c).
+		// en0's service with its server (guest/runtime-services/dns/idroid-dns.c).
 		job := map[string]any{
 			"Label":            "dev.idroid.dns",
 			"ProgramArguments": []any{"/usr/libexec/idroid-dns"},

@@ -2,9 +2,16 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 set -euo pipefail
 : "${ANDROID_SERIAL:?select the Android device}"
-panel=${1:?Usage: test-panel-back.sh DEVICE_PANEL_PORT EXPECT_HANDLED_0_OR_1}
+panel=${1:?Usage: test-panel-back.sh DEVICE_PANEL_SOCKET_OR_tcp:PORT EXPECT_HANDLED_0_OR_1}
 expected=${2:?expected handled result: 0 or 1}
-port=$(adb -s "$ANDROID_SERIAL" forward tcp:0 "tcp:$panel")
+case "$panel" in
+    /*) remote="localfilesystem:$panel" ;;
+    tcp:*) remote="$panel" ;;
+    *)
+        [[ $panel =~ ^[0-9]+$ ]] || { echo 'Expected a shell UDS path, tcp:PORT or diagnostic port number.' >&2; exit 2; }
+        remote="tcp:$panel" ;;
+esac
+port=$(adb -s "$ANDROID_SERIAL" forward tcp:0 "$remote")
 trap 'adb -s "$ANDROID_SERIAL" forward --remove "tcp:$port" >/dev/null' EXIT
 python3 - "$port" "$expected" <<'PY'
 import socket

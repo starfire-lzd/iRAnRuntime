@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package dev.iosruntime.ikernel;
+import dev.iosruntime.ipc.FilesystemLocalServer;
 
 import android.graphics.ImageFormat;
 import android.graphics.Rect;
@@ -10,16 +11,13 @@ import android.media.MediaCodecInfo;
 import android.media.MediaCodecInfo.CodecCapabilities;
 import android.media.MediaCodecList;
 import android.media.MediaFormat;
-import android.net.LocalServerSocket;
 import android.net.LocalSocket;
-import android.net.LocalSocketAddress;
 import android.os.Build;
 import android.os.SystemClock;
 import android.system.ErrnoException;
 import android.system.Os;
 import android.system.OsConstants;
 import android.system.StructPollfd;
-import android.system.StructStat;
 import android.util.Log;
 
 import java.io.Closeable;
@@ -27,7 +25,6 @@ import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.EOFException;
 import java.io.File;
-import java.io.FileDescriptor;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.HashSet;
@@ -40,7 +37,7 @@ final class VideoDecoderLink implements Closeable {
     private final File path;
     private final boolean mac;
     private final int available;
-    private LocalSocket bound;
+    private FilesystemLocalServer server;
     private final HashSet<LocalSocket> current = new HashSet<>(); // guarded by this
     private volatile boolean closed;
 
@@ -106,55 +103,29 @@ final class VideoDecoderLink implements Closeable {
 
     synchronized void start() throws IOException {
         if (Build.VERSION.SDK_INT < 29) throw new IOException("Hardware codec identification requires API 29");
-        if (closed || bound != null) throw new IllegalStateException("Link already used");
-        // An app process killed without close() can leave its socket name behind.
-        try {
-            StructStat old = Os.lstat(path.getPath());
-            if (!OsConstants.S_ISSOCK(old.st_mode) || old.st_uid != android.os.Process.myUid() || !path.delete())
-                throw new IOException("Video socket path in use");
-        } catch (ErrnoException e) {
-            if (e.errno != OsConstants.ENOENT) throw new IOException(e);
-        }
-        LocalSocket socket = new LocalSocket(LocalSocket.SOCKET_STREAM);
-        try {
-            socket.bind(new LocalSocketAddress(path.getPath(), LocalSocketAddress.Namespace.FILESYSTEM));
-            bound = socket;
-            LocalServerSocket listener = new LocalServerSocket(socket.getFileDescriptor());
-            new Thread(() -> serve(listener), "video-link").start();
-        } catch (IOException | RuntimeException e) {
-            if (bound != null) path.delete();
-            bound = null;
-            socket.close();
-            throw e;
-        }
-    }
-
-    private static void shutdown(LocalSocket socket) {
-        FileDescriptor fd = socket.getFileDescriptor();
-        if (fd != null) {
-            try { Os.shutdown(fd, OsConstants.SHUT_RDWR); } catch (ErrnoException ignored) {}
-        }
+        if (closed || server != null) throw new IllegalStateException("Link already used");
+        server = new FilesystemLocalServer(path);
+        new Thread(this::serve, "video-link").start();
     }
 
     @Override public synchronized void close() {
         if (closed) return;
         closed = true;
-        for (LocalSocket peer : current) shutdown(peer);
-        if (bound != null) {
-            shutdown(bound); // wake accept(); the listener thread owns the descriptors
-            path.delete();
+        if (server != null) {
+            try { server.close(); } catch (IOException error) { Log.w(TAG, "Video listener close", error); }
         }
     }
 
-    private void serve(LocalServerSocket listener) {
+    private void serve() {
         try {
             while (!closed) {
-                LocalSocket peer = listener.accept();
+                LocalSocket peer = server.accept();
                 synchronized (this) {
                     // The macOS wallpaper player prepares the next loop while
                     // the current one is still playing. Never queue a new
                     // request behind a paused player.
                     if (closed || current.size() >= (mac ? 2 : 1)) {
+                        server.release(peer);
                         peer.close();
                         continue;
                     }
@@ -166,8 +137,6 @@ final class VideoDecoderLink implements Closeable {
             if (!closed) Log.w(TAG, "Video listener stopped");
         } finally {
             close();
-            try { listener.close(); } catch (IOException ignored) {}
-            try { bound.close(); } catch (IOException ignored) {}
         }
     }
 
@@ -177,7 +146,6 @@ final class VideoDecoderLink implements Closeable {
 
     private void servePeer(LocalSocket socket) {
         try {
-            if (socket.getPeerCredentials().getUid() != android.os.Process.myUid()) return;
             socket.setSoTimeout(5000); // LocalSocket sets both SO_RCVTIMEO and SO_SNDTIMEO
             try {
                 socket.setSendBufferSize(4 * 1024 * 1024);
@@ -208,6 +176,7 @@ final class VideoDecoderLink implements Closeable {
             if (!closed) Log.w(TAG, "Video session ended: " + e);
         } finally {
             finished(socket);
+            server.release(socket);
             try { socket.close(); } catch (IOException ignored) {}
         }
     }

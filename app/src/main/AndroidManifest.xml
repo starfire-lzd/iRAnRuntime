@@ -2,6 +2,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <uses-permission android:name="android.permission.ACTIVITY_RECOGNITION" />
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
@@ -11,14 +12,46 @@
     <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
     <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30" />
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     <application android:label="AndroidRuntime"
         android:theme="@android:style/Theme.Material.Light.NoActionBar">
         <service android:name=".AndroidTrustService" android:exported="false" android:process=":trust" />
-        <activity android:name=".HostActivity" android:exported="true"
-                  android:launchMode="singleTask">
+        <receiver android:name=".RuntimeUpdateReceiver" android:exported="false" android:process=":native_panel">
+            <intent-filter><action android:name="android.intent.action.MY_PACKAGE_REPLACED" /></intent-filter>
+        </receiver>
+        <service android:name=".RuntimeService" android:exported="false"
+                 android:foregroundServiceType="specialUse|location" android:process=":native_panel">
+            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                      android:value="Runs the selected iOS workspace and its GPU host" />
+        </service>
+        <activity android:name=".IpaTaskActivity" android:exported="true"
+                  android:documentLaunchMode="intoExisting" android:screenOrientation="portrait"
+                  android:process=":native_panel" />
+        <activity android:name=".NativePanelActivity"
+                  android:launchMode="singleTop"
+                  android:exported="false"
+                  android:screenOrientation="portrait"
+                  android:process=":native_panel" android:enableOnBackInvokedCallback="true"
+                  android:windowSoftInputMode="adjustNothing" android:label="AndroidRuntime"
+                  android:icon="@drawable/runtime_launcher">
+        </activity>
+        <activity android:name=".RuntimeHomeActivity" android:exported="true"
+                  android:process=":native_panel" android:launchMode="singleTop">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="content" android:mimeType="application/octet-stream" />
+                <data android:mimeType="application/zip" />
+                <data android:mimeType="application/x-itunes-ipa" />
+                <data android:mimeType="application/x-ipa" />
             </intent-filter>
         </activity>
     </application>

@@ -30,6 +30,7 @@
 #define MC_SP       256
 #define MC_PC       264
 #define MC_PSTATE   272
+#define TH_PROCESS_SUSPEND 5288
 #define TH_FAST_FPSR 5264  // fast_fpsr, beside fast_q in ThreadHost (signals.h)
 
 // void idroid_enter_guest_regs(const uint64_t regs[11])  x0..x7, sp, pc, x18
@@ -136,6 +137,11 @@ idroid_fast_svc_entry:
     // the slow path must run whenever auto-reaping is on.
     ldr  w15, [x17, #TH_SUSPEND]
     cbnz w15, .Lfast_svc_slow
+    ldr  x15, [x17, #TH_PROCESS_SUSPEND]
+    cbz  x15, .Lfast_time_process_ready
+    ldr  w15, [x15]
+    cbnz w15, .Lfast_svc_slow
+.Lfast_time_process_ready:
     adrp x15, g_need_reap_children
     ldrb w15, [x15, :lo12:g_need_reap_children]
     cbnz w15, .Lfast_svc_slow

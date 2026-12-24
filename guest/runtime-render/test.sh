@@ -17,19 +17,29 @@ esac
 
 "$here/build.sh" "$output/runtime-render-test"
 "$repo/guest/runtime-manager/build.sh" "$output/runtime-manager-render-test"
-adb shell "test -x '$device/ikernel' && test -d '$device/root/usr/local/bin'"
-adb push "$output/runtime-render-test" "$output/runtime-manager-render-test" \
-    "$device/root/usr/local/bin/" >/dev/null
-adb shell "cd '$device' && chmod 755 root/usr/local/bin/runtime-render-test \
-    root/usr/local/bin/runtime-manager-render-test && mkdir -p render-provider-test"
-
+python3 - "$repo/guest/runtime-manager/providers.plist" "$output/render-providers.plist" <<'PYPROVIDERS'
+import plistlib, sys
+from pathlib import Path
+providers = plistlib.loads(Path(sys.argv[1]).read_bytes())
+providers['Providers'].append({'Label': 'dev.iosruntime.render-probe',
+    'Program': '/usr/local/bin/runtime-render-test',
+    'ProgramArguments': ['/usr/local/bin/runtime-render-test', 'com.apple.CARenderServer'],
+    'MachServices': {'com.apple.CARenderServer': True}})
+Path(sys.argv[2]).write_bytes(plistlib.dumps(providers))
+PYPROVIDERS
+probe_args=$(python3 -c 'import json,sys; print(json.dumps(["--lookup-probe"]+sys.argv[1:]))' ${pixels:+"$pixels"})
 status=0
-adb shell "cd '$device' && timeout 15 ./ikernel --pid 1 --root '$device/root' \
-    --scratch '$device/render-provider-test' --panel-port 0 --log trap \
-    --only runtime-manager-render-test,runtime-render-test \
-    /usr/local/bin/runtime-manager-render-test \
-    --provider com.apple.CARenderServer /usr/local/bin/runtime-render-test \
-    --app /usr/local/bin/runtime-render-test --lookup-probe $pixels" >"$log" 2>&1 || status=$?
+IOSRUNTIME_DEVICE_ROOT="$device" IOSRUNTIME_KEEP_DEVICE_ROOT=1 \
+    IOSRUNTIME_PROVIDERS_PLIST="$output/render-providers.plist" \
+    IOSRUNTIME_PROBE_PROGRAM="$output/runtime-render-test" IOSRUNTIME_PROBE_ARGS_JSON="$probe_args" \
+    IOSRUNTIME_TEST_SECONDS=15 RUNTIME_MANAGER="$output/runtime-manager-render-test" \
+    bash "$here/test-backboard.sh" > "$output/render-run.log" 2>&1 || status=$?
+run=$(sed -n 's/^Logs: //p' "$output/render-run.log" | head -1)
+[[ -n $run && -f $run/guest.log ]] || { cat "$output/render-run.log"; exit 1; }
+cp "$run/guest.log" "$log"
+target=$(tr -d '\r\n' < "$run/device-root")
+cleanup_probe_root() { adb -s "$ANDROID_SERIAL" shell "rm -rf '$target'" >/dev/null 2>&1 || true; }
+trap cleanup_probe_root EXIT
 sed -n '/^\[pid [0-9]* fd 2\] RuntimeRender /p' "$log"
 echo "Log: $log"
 if [ "$status" -ne 0 ]; then
@@ -38,7 +48,7 @@ fi
 
 if [[ -n $pixels ]]; then
     for color in blue red; do
-        adb pull "$device/root/private/var/tmp/runtime-render-$color.ppm"             "$output/runtime-render-$color.ppm"
+        adb -s "$ANDROID_SERIAL" pull "$target/root/private/var/tmp/runtime-render-$color.ppm"             "$output/runtime-render-$color.ppm"
     done
 fi
 

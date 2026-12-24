@@ -253,6 +253,24 @@ void park(ThreadHost* th, ucontext_t* uc) {
   errno = saved;
 }
 
+void leave_guest_execution(ThreadHost* th) {
+  if (__atomic_exchange_n(&th->guest_execution, 0, __ATOMIC_SEQ_CST))
+    proc::end_guest_execution();
+}
+
+void enter_guest_execution(ThreadHost* th, ucontext_t* uc) {
+  if (load(&th->guest_execution)) return;
+  for (;;) {
+    if (load(&th->suspend_count) > 0 || load(&th->terminating)) park(th, uc);
+    proc::wait_cpu_budget(th);
+    if (proc::begin_guest_execution()) {
+      __atomic_store_n(&th->guest_execution, 1, __ATOMIC_SEQ_CST);
+      return;
+    }
+    proc::wait_process_resume(th);
+  }
+}
+
 // Darwin arm64 signal ABI structures (public XNU/Darwin layouts for 64-bit arm64).
 struct DarwinSigInfo {
   int32_t signo;
@@ -569,6 +587,7 @@ __attribute__((noinline)) void deliver_pending_guest_signal(ThreadHost* th, ucon
 // call_state is 1 in a call, 2 once a suspender has taken the call's registers as the
 // thread's (the thread is then stopped without a signal, which would interrupt the call).
 inline void call_enter(ThreadHost* th, ucontext_t* uc) {
+  leave_guest_execution(th);
   th->in_call = uc;
   __atomic_store_n(&th->call_state, 1, __ATOMIC_SEQ_CST);
 }
@@ -586,12 +605,16 @@ inline void call_leave(ThreadHost* th, ucontext_t* uc) {
       static_cast<uint32_t>(g_sigchld_autoreap.load(std::memory_order_relaxed)) |
       th->can_restart | th->has_sigsuspend_restore;
   if (__builtin_expect(work != 0, 0)) deliver_pending_guest_signal(th, uc);
+  enter_guest_execution(th, uc);
+  if (guest_signal_has_pending(th)) deliver_pending_guest_signal(th, uc);
 }
 
 }  // namespace
 
 void stop_if_suspended(ThreadHost* th, ucontext_t* uc) {
-  if (load(&th->suspend_count) > 0 || load(&th->terminating)) park(th, uc);
+  leave_guest_execution(th);
+  enter_guest_execution(th, uc);
+  if (guest_signal_has_pending(th)) deliver_pending_guest_signal(th, uc);
 }
 
 int thread_suspend_port(uint32_t port) {
@@ -602,6 +625,7 @@ int thread_suspend_port(uint32_t port) {
   }
   if (th == g_tls_th) return 4;  // suspending oneself: nothing would resume it here
   if (__atomic_fetch_add(&th->suspend_count, 1, __ATOMIC_SEQ_CST) > 0) return 0;
+  proc::wake_process_suspend();
   for (int tries = 0; tries < 500; ++tries) {
     if (load(&th->stopped)) return 0;
     int32_t in = 1;
@@ -635,6 +659,7 @@ int thread_terminate_port(uint32_t port) {
     // Where a suspended thread would stand, it ends instead (one parked already, now).
     __atomic_fetch_add(&th->suspend_count, 1, __ATOMIC_SEQ_CST);
     futex(&th->suspend_count, FUTEX_WAKE_PRIVATE, INT32_MAX);
+    proc::wake_process_suspend();
     tid = th->host_tid;
   }
   if (th == g_tls_th) return 0;  // ends as this call returns
@@ -962,6 +987,7 @@ int thread_info_port(uint32_t port, int32_t flavor, uint32_t* out, uint32_t* cou
 void thread_retire() {
   ThreadHost* th = g_tls_th ? g_tls_th : current_thread();
   if (!th) return;
+  leave_guest_execution(th);
   g_tls_th = nullptr;
   dump_signal_mask(SIG_BLOCK);
   live_remove(th);
@@ -1061,6 +1087,8 @@ ThreadHost* thread_prepare() {
   th->can_restart = 0;
   th->thread_port_key = 0;
   th->location_wait = nullptr;
+  th->guest_execution = 0;
+  th->process_suspend_word = proc::process_suspend_word();
   g_tls_th = th;
   live_add(th);
   stack_t ss{};
@@ -1518,8 +1546,12 @@ void dump_guest_threads(siginfo_t* si, ucontext_t* uc) {
 extern "C" ThreadHost* idroid_thread_host_for_enter() {
   // Always prefer host TLS (set in thread_prepare): calling current_thread() from a
   // regular bionic pthread stack could probe its guard page at (sp & ~(256KiB - 1)).
-  if (g_tls_th) return g_tls_th;
-  return current_thread();
+  ThreadHost* th = g_tls_th ? g_tls_th : current_thread();
+  if (th) {
+    th->process_suspend_word = proc::process_suspend_word();
+    enter_guest_execution(th, nullptr);
+  }
+  return th;
 }
 
 extern "C" void idroid_fast_svc_dispatch(ThreadHost* th, ucontext_t* uc) {
@@ -2125,6 +2157,8 @@ void guest_signals_on_fork(ThreadHost* th) {
   __atomic_store_n(&g_need_reap_children, 0, __ATOMIC_RELAXED);
   memset(g_pending_sender_pid, 0, sizeof g_pending_sender_pid);
   if (th) {
+    th->guest_execution = 0;
+    th->process_suspend_word = proc::process_suspend_word();
     th->pending_sigs = 0;
     th->has_sigsuspend_restore = 0;
     th->can_restart = 0;

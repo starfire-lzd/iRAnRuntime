@@ -7,7 +7,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 class TrustLifecycleTest(unittest.TestCase):
     def test_panel_binding_survives_background(self):
-        source = (ROOT / 'app/src/debug/java/dev/iosruntime/ikernel/NativePanelActivity.java').read_text()
+        source = (ROOT / 'app/src/main/java/dev/iosruntime/ikernel/NativePanelActivity.java').read_text()
         self.assertIn('trustBound = bindService(new Intent(this, AndroidTrustService.class),', source)
         self.assertIn('trustConnection, BIND_AUTO_CREATE)', source)
         destroy = source.index('@Override protected void onDestroy()')

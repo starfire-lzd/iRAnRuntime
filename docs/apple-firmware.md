@@ -6,6 +6,8 @@
 
 清单快照为 2026-12-18，固件目标为 iPhone14,7、iOS 27.2.1 / 24B156。所有明细路径均相对于 `local/firmware/root/`。目录中的苹果来源文件包括准备工具处理后的版本，不能视为原始 IPSW 的逐字节副本。
 
+快照之后从同版 OS 卷补入的 [VirtualAudio.plugin 和调音资源](dependencies.md#原生虚拟音频设备) 位于 `Library/Audio/`，不计入下表。
+
 ## 文件明细与证据口径
 
 [apple-firmware-files.tsv](apple-firmware-files.tsv) 列出路径、来源分类、角色、逻辑字节数、证据等级、打包证据和文件级运行证据。明细不包含文件内容、用户应用 Data、密钥或证书内容，也不包含高德 IPA 和 Android/GPU 宿主的二进制。
@@ -68,7 +70,7 @@
 
 [deploy-root.sh](../tools/ikernel/deploy-root.sh) 的 `--root` 将准备后的根目录整体传输；`--from-package` 复制 dyld、整个共享缓存目录和 ICU，`--system-resources` 再加入指定的系统资源。它没有根据 317/346 个镜像名单裁剪共享缓存。
 
-[run-amap.sh](../scripts/run-amap.sh) 指定固件根目录和 IPA，[test-backboard.sh](../guest/runtime-render/test-backboard.sh) 为测试根目录复制整个 `System/`、`usr/lib/`、ICU、langid，并加入选定的系统服务、框架资源及自研组件。[resume-amap.sh](../scripts/resume-amap.sh) 复用已准备的根目录和应用 Data，并分配新的 scratch；这不是一次新的最小依赖计算。
+[run-app.sh](../scripts/run-app.sh) 的 `--capture-panel --ipa PATH` 隔离探针指定固件根目录和 IPA，[test-backboard.sh](../guest/runtime-render/test-backboard.sh) 为测试根目录复制整个 `System/`、`usr/lib/`、ICU、langid，并加入选定的系统服务、框架资源及自研组件。[resume-app.sh](../scripts/resume-app.sh) 的 `--capture-only` 复用已准备的根目录和应用 Data，并分配新的 scratch；这不是一次新的最小依赖计算。
 
 桌面 APK 的 [package-runtime-assets.py](../scripts/package-runtime-assets.py) 使用 `add_tree(firmware)` 收集整个本地固件根目录，再覆盖项目服务和图形 bundle。固件目录内的本地诊断文件也会被这项全量收集覆盖；它们在明细中与苹果文件分开。当前 APK 的范围由本地输入决定，不能将整个 APK 的大小归因于苹果固件。
 
