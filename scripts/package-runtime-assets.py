@@ -68,6 +68,77 @@ def expand_system_extensions(sources, firmware):
                 sources[(Path(relative) / path.relative_to(directory)).as_posix()] = path
 
 
+def normalize_cryptex_layout(sources, staging):
+    original = 'System/Cryptexes/OS'
+    destination = 'private/preboot/Cryptexes/OS'
+    source = sources.get(original)
+    if source is None or source.is_symlink() or not source.is_dir():
+        return
+    # 固件 Cryptex 的实体内容属于 preboot 卷，系统卷保留访问链接。
+    for relative in tuple(sources):
+        if relative == original or relative.startswith(original + '/'):
+            sources[destination + relative[len(original):]] = sources.pop(relative)
+    for relative in ('private', 'private/preboot', 'private/preboot/Cryptexes'):
+        if relative not in sources:
+            directory = staging / relative
+            directory.mkdir(parents=True, exist_ok=True)
+            directory.chmod(0o755)
+            sources[relative] = directory
+    link = staging / original
+    link.parent.mkdir(parents=True, exist_ok=True)
+    if not link.is_symlink():
+        link.symlink_to('../../private/preboot/Cryptexes/OS')
+    sources[original] = link
+
+
+def add_browser_engine_metadata(sources, staging):
+    framework = 'System/Library/Frameworks/BrowserEngineKit.framework'
+    metadata = framework + '/Info.plist'
+    if metadata in sources:
+        return
+    prefix = 'System/Library/ExtensionKit/Extensions/'
+    points = set()
+    platform = {}
+    for relative, source in sorted(sources.items()):
+        if not relative.startswith(prefix) or not relative.endswith('.appex/Info.plist'):
+            continue
+        info = plistlib.loads(source.read_bytes())
+        point = info.get('EXAppExtensionAttributes', {}).get('EXExtensionPointIdentifier', '')
+        if point.startswith('com.apple.web-browser-engine.'):
+            points.add(point)
+            for key in ('CFBundleSupportedPlatforms', 'DTPlatformName'):
+                if key in info:
+                    platform.setdefault(key, info[key])
+    if not points:
+        return
+    # 裁剪固件保留了系统扩展，却可能没有框架的扩展点声明；lsd 注册扩展需要这些声明。
+    directory = staging / framework
+    directory.mkdir(parents=True, exist_ok=True)
+    directory.chmod(0o755)
+    target = directory / 'Info.plist'
+    content = plistlib.dumps({
+        'CFBundleIdentifier': 'com.apple.BrowserEngineKit',
+        'CFBundleExecutable': 'BrowserEngineKit',
+        'CFBundleName': 'BrowserEngineKit',
+        'CFBundlePackageType': 'FMWK',
+        **platform,
+        'NSExtensionSDK': {point: {
+            'EXExtensionPointIsPublic': True,
+            'NSExtension': {
+                'NSExtensionPointIdentifier': point,
+                'NSExtensionAttributes': {
+                    'NSExtensionPointName': point,
+                    'NSExtensionPointVersion': '1.0',
+                },
+            },
+        } for point in sorted(points)},
+    }, fmt=plistlib.FMT_BINARY)
+    if not target.exists() or target.read_bytes() != content:
+        target.write_bytes(content)
+    sources.setdefault(framework, directory)
+    sources[metadata] = target
+
+
 def main():
     repo = Path(__file__).resolve().parents[1]
     firmware, services, output, staging = map(Path, sys.argv[1:5])
@@ -86,6 +157,7 @@ def main():
     for name, target in {'etc': 'private/etc', 'var': 'private/var', 'tmp': 'private/var/tmp'}.items():
         link = staging / name
         if not link.is_symlink(): link.symlink_to(target)
+    (staging / 'private/preboot').mkdir(parents=True, exist_ok=True)
     state_file.write_text(json.dumps(state))
     desktop = repo / 'local/carplay'
     # CoreAnimation's HDRProcessor looks for this framework directory during GPU
@@ -133,6 +205,8 @@ def main():
                                 'System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver'))
     expand_system_extensions(sources, firmware)
     add_tree(desktop / 'resources')
+    normalize_cryptex_layout(sources, staging)
+    add_browser_engine_metadata(sources, staging)
     # The trimmed firmware has no contact autofill database. AutoFillUI requires
     # the mapping table even for ordinary text fields.
     autofill = 'System/Library/PrivateFrameworks/AutoFillUI.framework'

@@ -638,6 +638,7 @@ static NSDictionary *viewEndpoints(NSNumber *pid, NSSet *requested) {
     NSString *service = extensionServices[pid] ?: viewServices[pid];
     if (!service) return nil;
     NSMutableSet *identifiers = [NSMutableSet setWithObjects:service, @"com.apple.frontboard.workspace-service", nil];
+    if (extensionServices[pid]) [identifiers addObject:[service stringByAppendingString:@".xpc-session"]];
     if (requested) [identifiers intersectSet:requested];
     if (!identifiers.count) return nil;
     NSString *alias = [NSString stringWithFormat:@"runtime.viewservice.%d", pid.intValue];

@@ -13,7 +13,7 @@ Debug 和 Release 首页都从应用私有目录 `files/runtime/root/private/var
 
 同一对端的低频消息按协议类型或操作码分发。面板由 ikernel 监听，显示电源、键盘焦点和触控共用同一条 Android 连接。TextInputService 以 PanelControl 版本 2、订阅号 3 注册。PanelFocusInput 携带屏幕、会话和 EditorState，零会话清空对应屏幕。面板向重新连接的查看端重放有效焦点，向当前会话所属服务转发 PanelText，断开服务时清空其焦点。编辑和触控事件只投递一次。网络连接在首个 Guest 进程启动前初始化，网络状态和扫描、Wi-Fi Direct、mDNS 共享该连接，通过操作码路由，扫描和发现结果携带命令序号。暂停其中一个服务不关闭其他服务的通道。
 
-音频 PCM 与蓝牙 RFCOMM 都是持续字节流，各自独立处理背压。LocationService 汇总各应用的位置与罗盘需求，MotionService 根据 hl-panel 的采样间隔通过 hl-location 汇总运动订阅。
+音频 PCM 与蓝牙 RFCOMM 都是持续字节流，各自独立处理背压。蓝牙 HostLink 每条连接先发送生成协议中的 `BluetoothPeer` 首部，携带实际远端蓝牙地址；该首部只在 Android 与 Guest 之间传输，不进入 RFCOMM。RuntimeServices 消费首部后以远端地址创建原生 ACC 连接，再原样转发 iAP2 字节。LocationService 汇总各应用的位置与罗盘需求，MotionService 根据 hl-panel 的采样间隔通过 hl-location 汇总运动订阅。
 
 ## 音频输出
 

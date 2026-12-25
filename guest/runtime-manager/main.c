@@ -1029,13 +1029,19 @@ static int run_manager(Service *services, size_t count, char **probe, const char
     g_manager_port = manager;
     app_persona = &mobile;
     pid_t probe_pid = 0;
+    int status = 0;
+    bool probe_pending = probe_bundle != NULL;
     // Standalone bundle probes have no SceneHost connection to initiate registration.
     if (probe_bundle) {
         RBRecord request = {.role = RB_HOST};
         int error = start_catalog_sync(&request, MACH_PORT_NULL);
-        if (error) return 126;
+        if (error) {
+            fprintf(stderr, "RuntimeManager probe catalog sync: %s\n", strerror(error));
+            status = 126 << 8;
+            stopping = true;
+        }
     }
-    for (size_t i = 0; i < count; ++i) {
+    for (size_t i = 0; !stopping && i < count; ++i) {
         if (!service_job(&services[i])->autostart || (probe && !strcmp(service_job(&services[i])->program ?: "", "/usr/local/bin/runtime-scene-host"))) continue;
         if (activate_service(&services[i], services, count, manager)) return 126;
     }
@@ -1043,15 +1049,10 @@ static int run_manager(Service *services, size_t count, char **probe, const char
         if (spawn_managed(&probe_pid, probe, environ, manager, &mobile)) return 126;
         rb_started(RB_APP, probe_pid);
     }
-    if (probe_bundle) {
-        if (launch_registered(probe_bundle, probe_library)) return 126;
-        probe_pid = find_application(probe_bundle)->pid;
-    }
     fprintf(stderr, "RuntimeManager pid=%d services=%zu applications=%zu\n", getpid(), count, application_count);
     NativeMessage small_message;
     NativeMessage *message = &small_message;
     mach_msg_size_t capacity = sizeof small_message;
-    int status = 0;
     bool terminating = false, services_stopping = false;
     for (;;) {
         if (probe && wait_child(probe_pid, &status, WNOHANG) == probe_pid) break;
@@ -1096,7 +1097,19 @@ static int run_manager(Service *services, size_t count, char **probe, const char
             int install_status = 0;
             pid_t result = wait_child(catalog_sync.pid, &install_status, WNOHANG);
             if (result) {
-                finish_catalog_sync(result < 0 || !WIFEXITED(install_status) || WEXITSTATUS(install_status) ? EIO : 0);
+                int error = result < 0 || !WIFEXITED(install_status) || WEXITSTATUS(install_status) ? EIO : 0;
+                finish_catalog_sync(error);
+                if (probe_pending && !stopping) {
+                    probe_pending = false;
+                    if (!error) error = launch_registered(probe_bundle, probe_library);
+                    if (error) {
+                        fprintf(stderr, "RuntimeManager probe %s: %s\n", probe_bundle, strerror(error));
+                        status = 126 << 8;
+                        stopping = true;
+                    } else {
+                        probe_pid = find_application(probe_bundle)->pid;
+                    }
+                }
             } else if (stopping || time(NULL) >= catalog_sync.deadline) {
                 kill(catalog_sync.pid, SIGKILL);
             }

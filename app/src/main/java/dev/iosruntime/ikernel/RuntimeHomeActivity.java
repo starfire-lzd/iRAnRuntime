@@ -150,6 +150,17 @@ public final class RuntimeHomeActivity extends Activity {
             RuntimeService.setDevice(false, error -> complete(error == null ? null : new java.io.IOException(error)));
             return;
         }
+        if (!android.provider.Settings.canDrawOverlays(this)) {
+            new android.app.AlertDialog.Builder(this)
+                    .setTitle("允许显示车载连接卡片")
+                    .setMessage("无线连接需要在桌面上显示配对和连接确认。请在系统设置中允许 AndroidRuntime 显示在其他应用上层，然后返回并启动无线连接。")
+                    .setNegativeButton("取消", null)
+                    .setPositiveButton("前往设置", (dialog, which) -> startActivity(new Intent(
+                            android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                            android.net.Uri.parse("package:" + getPackageName()))))
+                    .show();
+            return;
+        }
         if (!settings().contains("bluetooth-address")) {
             BluetoothAdapter adapter = getSystemService(BluetoothManager.class).getAdapter();
             String address = null;

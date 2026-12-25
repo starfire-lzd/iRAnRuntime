@@ -11,6 +11,8 @@ testing; native accessoryd still validates the real Apple MFi chain.
 """
 import argparse
 import hashlib
+import json
+from pathlib import Path
 import socket
 import struct
 import ssl
@@ -23,6 +25,12 @@ SYNC_PAYLOAD = bytes([
     0x01, 0x05, 0x10, 0x00, 0x07, 0xD0, 0x00, 0x16,
     0x1E, 0x03, 0x01, 0x00, 0x02,
 ])
+
+
+def bluetooth_peer_metadata(address: str) -> bytes:
+    schema = Path(__file__).resolve().parents[2] / "scripts/hostlink-bluetooth.json"
+    magic = json.loads(schema.read_text())["constants"]["HL_BLUETOOTH_MAGIC"]
+    return struct.pack("<IQ", magic, int(address.replace(":", ""), 16))
 
 
 def checksum(data: bytes) -> int:
@@ -217,12 +225,14 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, required=True)
+    parser.add_argument("--peer-address", required=True, help="Bluetooth address represented by this accessory peer")
     parser.add_argument("--timeout", type=float, default=5.0)
     parser.add_argument("--auth-cert", help="PEM/DER accessory cert for pinned auth test")
     parser.add_argument("--auth-key", help="PEM private key signing the challenge")
     args = parser.parse_args()
     with socket.create_connection((args.host, args.port), timeout=args.timeout) as sock:
         sock.settimeout(args.timeout)
+        sock.sendall(bluetooth_peer_metadata(args.peer_address))
         sock.sendall(build_packet(0x80, 100, 0, payload=SYNC_PAYLOAD))
         synack = parse_packet(recv_packet(sock))
         if synack["control"] != 0xC0 or len(synack["payload"]) != len(SYNC_PAYLOAD):

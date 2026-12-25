@@ -135,19 +135,12 @@ final class AppManager {
         new Thread(() -> {
             synchronized (LOCK) {
                 try {
-                    synchronize(control, initialBundle == null ? "" : initialBundle);
+                    synchronize(control, "");
                 } catch (Exception error) {
                     done.accept("应用目录同步失败：" + error);
                     return;
                 }
                 done.accept(null);
-                if (initialBundle != null) {
-                    try {
-                        synchronize(control, "");
-                    } catch (Exception error) {
-                        android.util.Log.w("AppManager", "其余应用目录同步失败", error);
-                    }
-                }
             }
         }, "Restore application catalog").start();
     }

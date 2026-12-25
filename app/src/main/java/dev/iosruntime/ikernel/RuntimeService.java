@@ -84,6 +84,26 @@ public final class RuntimeService extends Service {
     private boolean initialLaunch = true;
     private String initialBundle;
     private RuntimeControl control;
+    private final android.os.Handler mainHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+    private PromptLink promptLink;
+
+    private synchronized void startPromptLink() {
+        if (stopping || promptLink != null) return;
+        promptLink = new PromptLink(this, mainHandler);
+        promptLink.start();
+    }
+
+    private synchronized void closePromptLink() {
+        if (promptLink == null) return;
+        promptLink.close();
+        promptLink = null;
+    }
+
+    static boolean promptAvailable() {
+        RuntimeService owner = session;
+        if (owner == null) return false;
+        synchronized (owner) { return owner.promptLink != null && owner.promptLink.isAvailable(); }
+    }
     private final GpuHost gpu = new GpuHost();
     private volatile Process guest;
     private Thread worker;
@@ -132,6 +152,7 @@ public final class RuntimeService extends Service {
             android.util.Log.i("AndroidRuntime", "Runtime assets ready in "
                     + (android.os.SystemClock.elapsedRealtime() - start) + " ms");
             if (stopping) return;
+            if (wireless) startPromptLink();
             HostEndpoints endpoints = new HostEndpoints(base);
             control = new RuntimeControl(root, getMainExecutor(), this::updateProcesses);
             control.observeDisplay(this::updateDisplay);
@@ -140,8 +161,12 @@ public final class RuntimeService extends Service {
             boolean initialDevice = wireless;
             session = this;
             AppManager apps = new AppManager(this);
-            control.setConnectedListener(() -> apps.restore(control, initialLaunch ? initialBundle : null,
-                    error -> getMainExecutor().execute(() -> {
+            control.setConnectedListener(() -> {
+                if (initialLaunch && initialDevice) getMainExecutor().execute(() -> {
+                    if (session == this && !stopping)
+                        setDevice(true, result -> { if (result != null) progress(result); });
+                });
+                apps.restore(control, initialLaunch ? initialBundle : null, error -> getMainExecutor().execute(() -> {
                 if (session != this || stopping) return;
                 if (error != null) { progress(error); return; }
                 progress("运行环境已就绪");
@@ -150,8 +175,8 @@ public final class RuntimeService extends Service {
                 if (initialBundle != null) control.request(initialBundle, false, result -> {
                     if (result != null) progress(result);
                 });
-                if (initialDevice) setDevice(true, result -> { if (result != null) progress(result); });
-            })));
+                }));
+            });
             control.start();
             File libs = new File(getApplicationInfo().nativeLibraryDir);
             File scratch = new File(base, "run");
@@ -208,6 +233,7 @@ public final class RuntimeService extends Service {
             new android.os.Handler(getMainLooper()).post(() ->
                     android.widget.Toast.makeText(this, error.toString(), android.widget.Toast.LENGTH_LONG).show());
         } finally {
+            closePromptLink();
             closeLocationBridge();
             session = null;
             if (control != null) control.close();
@@ -325,9 +351,12 @@ public final class RuntimeService extends Service {
     static void setDevice(boolean connected, java.util.function.Consumer<String> done) {
         RuntimeService owner = session;
         if (owner == null || stopping) { done.accept("运行环境尚未就绪"); return; }
+        if (connected) owner.startPromptLink();
         owner.control.setDevice(connected, error -> {
+            if (error != null && connected) owner.closePromptLink();
             if (error == null && session == owner) {
                 wireless = connected;
+                if (!connected) owner.closePromptLink();
                 RuntimeStorage.settings(owner).edit().putBoolean("wireless", connected).apply();
                 NativePanelActivity.refreshDevices();
                 stateChanged();
@@ -381,6 +410,7 @@ public final class RuntimeService extends Service {
         gpu.close();
     }
     @Override public void onDestroy() {
+        closePromptLink();
         if (running) {
             stopping = true;
             status = "正在停止";

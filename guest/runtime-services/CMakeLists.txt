@@ -5,6 +5,8 @@ set(service_arc_sources
     mobilegestalt/service.m
     permissions/service.m
     carplay-prompt/main.m
+    carplay-prompt/sharing.m
+    carplay-prompt/remote-alert.m
     acc-transport/main.m
     motion/source.m
     location/service.m

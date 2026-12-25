@@ -3,6 +3,7 @@
 #include <stdint.h>
 #include <stddef.h>
 
+#define HL_BLUETOOTH_MAGIC 0x50424449
 #define HL_EDIT_COMMIT 0x00000001
 #define HL_EDIT_COMPOSE 0x00000002
 #define HL_EDIT_FINISH 0x00000003
@@ -64,6 +65,12 @@
 #define HL_WIFI_PORT_OFFSET 0x00000002
 #define HL_IAP2_PORT_OFFSET 0x00000003
 #define HL_PANEL_FOREGROUND_MAGIC 0x47464449
+#define HL_BLUETOOTH_PEER_MIN_BYTES 0x0000000c
+typedef struct HL_BluetoothPeer {
+    uint32_t magic;
+    uint64_t address;
+} HL_BluetoothPeer;
+
 #define HL_BATTERY_REPORT_MIN_BYTES 0x00000028
 typedef struct HL_BatteryReport {
     uint32_t magic;
@@ -432,6 +439,9 @@ extern "C" {
 
 uint64_t hl_get_uint(const uint8_t *data, size_t bytes);
 void hl_put_uint(uint8_t *data, uint64_t value, size_t bytes);
+size_t hl_size_BluetoothPeer(const HL_BluetoothPeer *value);
+size_t hl_read_BluetoothPeer(const uint8_t *data, size_t length, HL_BluetoothPeer *value);
+size_t hl_write_BluetoothPeer(uint8_t *data, size_t capacity, const HL_BluetoothPeer *value);
 size_t hl_size_BatteryReport(const HL_BatteryReport *value);
 size_t hl_read_BatteryReport(const uint8_t *data, size_t length, HL_BatteryReport *value);
 size_t hl_write_BatteryReport(uint8_t *data, size_t capacity, const HL_BatteryReport *value);

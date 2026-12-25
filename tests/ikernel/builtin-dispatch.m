@@ -63,6 +63,7 @@ int main(void) {
         await(^BOOL{return atomic_load(&trust_running)&&atomic_load(&board_running)&&atomic_load(&gestalt_running)&&atomic_load(&location_running)&&atomic_load(&motion_running)&&atomic_load(&permissions_running)&&atomic_load(&text_running);});
         check(runtime_builtin_handles("com.apple.locationd.registration")&&runtime_builtin_handles("com.apple.locationd.synchronous"));
         check(runtime_builtin_handles("dev.iosruntime.motion")&&atomic_load(&motion_starts)==1);
+        check(runtime_builtin_handles("com.apple.SharingServices"));
         check(!atomic_load(&prompt_running)&&!atomic_load(&acc_running));
         runtime_builtin_stop("com.apple.remote-text-editing-legacy");
         await(^BOOL{return !atomic_load(&text_running);});

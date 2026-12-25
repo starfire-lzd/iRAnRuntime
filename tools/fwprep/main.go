@@ -79,6 +79,7 @@ func usage() {
 	fmt.Fprintln(os.Stderr, `usage: fwprep install -firmware DIR -root DIR -ikernel PATH [-device MODEL]
        fwprep ls IMAGE [PATH]
        fwprep extract IMAGE DEST [PATH]
+       fwprep extract -paths FILE IMAGE DEST
        fwprep dmg IMAGE DEST
        fwprep mac-apps HOME NAME.dmg
        fwprep decrypt IMAGE.aea OUT

@@ -118,13 +118,7 @@ public final class NativePanelActivity extends Activity {
         if (stopped) return;
         if (connected) {
             startCarplayBridges();
-            if (promptLink == null) {
-                promptLink = new PromptLink(this);
-                promptLink.start();
-                promptLink.setResumed(resumed);
-            }
         } else {
-            if (promptLink != null) { promptLink.close(); promptLink = null; }
             if (wirelessDevices != null) { wirelessDevices.close(); wirelessDevices = null; }
             wifiBridge = null;
             bluetoothBridge = null;
@@ -386,7 +380,6 @@ public final class NativePanelActivity extends Activity {
         });
     }
 
-    private PromptLink promptLink;
 
     private void startCarplayBridges() {
         if (wifiBridge != null) return;
@@ -614,7 +607,6 @@ public final class NativePanelActivity extends Activity {
         if (stopped || !restoreInstallation()) return;
         resumed = true;
         RuntimeControl.observeIdleSleep(idleSleepObserver, true);
-        if (promptLink != null) promptLink.setResumed(true);
         if (getIntent().getBooleanExtra("carplay_bridges_only", false) && !bridgeLocationBound && !isFinishing()) {
             if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
                 Log.e("CarplayBridges", "Existing fine location permission required");
@@ -637,7 +629,6 @@ public final class NativePanelActivity extends Activity {
         resumed = false;
         RuntimeControl.observeIdleSleep(idleSleepObserver, false);
         idleSleepObserver.accept(false);
-        if (promptLink != null) promptLink.setResumed(false);
         if (locationBridge != null) locationBridge.pause(this);
         // Keep the last frame attached until Android captures the task snapshot.
         if (virtualPanel != null) virtualPanel.setResumed(false);
@@ -691,7 +682,6 @@ public final class NativePanelActivity extends Activity {
             DisplayLink.setSurface(null);
             if (!RuntimeService.running && !switching && !isChangingConfigurations()) DisplayLink.stop();
         }
-        if (promptLink != null) promptLink.close();
         if (wirelessDevices != null) wirelessDevices.close();
         locationBridge.unbind(this);
         devices.close();

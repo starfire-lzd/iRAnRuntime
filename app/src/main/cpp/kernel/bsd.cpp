@@ -964,7 +964,8 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
   }
   if (!strcmp(host_path, hostlink::kBtDevice)) {
     if ((lflags & O_ACCMODE) != O_RDWR) return Sys::fail(d::EACCES_);
-    if (strcmp(g_exe_path, "/usr/local/bin/runtime-acc-transport") &&
+    if (strcmp(g_exe_path, "/usr/local/bin/runtime-services") &&
+        strcmp(g_exe_path, "/usr/local/bin/runtime-acc-transport") &&
         strcmp(g_exe_path, "/usr/sbin/bluetoothd"))
       return Sys::fail(d::EPERM_);
     return host(hostlink::bt_open(lflags & O_CLOEXEC));

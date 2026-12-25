@@ -9,6 +9,14 @@ spec.loader.exec_module(iap2_probe)
 
 
 class Iap2ProbeTest(unittest.TestCase):
+    def test_bluetooth_peer_metadata_carries_remote_address(self):
+        import json
+        import struct
+        magic = json.loads((ROOT / "scripts/hostlink-bluetooth.json").read_text())["constants"]["HL_BLUETOOTH_MAGIC"]
+        packet = iap2_probe.bluetooth_peer_metadata("12:34:56:78:9A:BC")
+        self.assertEqual(len(packet), 12)
+        self.assertEqual(struct.unpack("<IQ", packet), (magic, 0x123456789ABC))
+
     def test_syn_packet_matches_link_format(self):
         packet = iap2_probe.build_packet(0x80, 100, 0, payload=iap2_probe.SYNC_PAYLOAD)
         self.assertEqual(packet[:4], b"\xff\x5a\x00\x17")

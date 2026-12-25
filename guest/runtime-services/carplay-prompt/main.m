@@ -9,9 +9,12 @@
 #include <errno.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stdbool.h>
 #include <sys/socket.h>
 #include <time.h>
 #include "service.h"
+#include "sharing.h"
+#include "remote-alert.h"
 
 static void rt_log(NSString *fmt, ...) {
     va_list args;
@@ -70,7 +73,10 @@ static BOOL rt_send(int fd, uint32_t command, uint32_t identifier, BOOL accepted
 @property(nonatomic, strong) dispatch_queue_t queue;
 @property(nonatomic) BOOL invalidated;
 @property(nonatomic) uint32_t nextIdentifier;
+@property(nonatomic, strong) NSNumber *statusIdentifier;
 - (void)invalidateRequests;
+- (void)clearStatus;
+- (void)showStatus:(NSString *)kind cancel:(void (^)(void))cancel;
 @end
 
 @implementation RTPromptPresenter
@@ -87,21 +93,43 @@ static BOOL rt_send(int fd, uint32_t command, uint32_t identifier, BOOL accepted
     NSDictionary *request = self.requests[identifier];
     if (!request) return;
     [self.requests removeObjectForKey:identifier];
+    if ([identifier isEqual:self.statusIdentifier]) self.statusIdentifier = nil;
     dispatch_block_t timeout = request[@"timeout"];
     if (timeout) dispatch_block_cancel(timeout);
     if (self.socket >= 0) rt_send(self.socket, CP_PROMPT_CANCEL, identifier.unsignedIntValue, NO, nil);
     rt_log(@"prompt=%@ response=%@", request[@"kind"], accepted ? @"accepted" : @"declined");
     void (^handler)(BOOL) = request[@"handler"];
-    handler(accepted);
+    if (handler) handler(accepted);
+}
+- (void)clearStatus {
+    if (!self.statusIdentifier) return;
+    [self.requests removeObjectForKey:self.statusIdentifier];
+    if (self.socket >= 0) rt_send(self.socket, CP_PROMPT_CANCEL, self.statusIdentifier.unsignedIntValue, NO, nil);
+    self.statusIdentifier = nil;
+}
+- (void)showStatus:(NSString *)kind cancel:(void (^)(void))cancel {
+    dispatch_async(self.queue, ^{
+        if (self.invalidated || self.socket < 0) return;
+        [self clearStatus];
+        NSNumber *identifier = @(++self.nextIdentifier);
+        NSMutableDictionary *request = [@{@"kind": kind} mutableCopy];
+        if (cancel) request[@"handler"] = [^(BOOL accepted) { if (!accepted) cancel(); } copy];
+        self.requests[identifier] = request;
+        self.statusIdentifier = identifier;
+        if (!rt_send(self.socket, CP_PROMPT_REQUEST, identifier.unsignedIntValue, NO, kind))
+            [self clearStatus];
+    });
 }
 - (void)invalidateRequests {
     self.invalidated = YES;
+    [self clearStatus];
     for (NSNumber *identifier in self.requests.allKeys) [self finishRequest:identifier accepted:NO];
 }
 - (void)confirmPrompt:(NSString *)kind handler:(void (^)(BOOL response))handler {
     if (!handler) return;
     dispatch_async(self.queue, ^{
         if (self.invalidated || self.socket < 0) { handler(NO); return; }
+        [self clearStatus];
         NSNumber *identifier = @(++self.nextIdentifier);
         __weak RTPromptPresenter *active = self;
         dispatch_block_t timeout = dispatch_block_create(0, ^{ [active finishRequest:identifier accepted:NO]; });
@@ -128,6 +156,7 @@ static BOOL rt_send(int fd, uint32_t command, uint32_t identifier, BOOL accepted
 }
 - (void)presentWaitingOnMessagingPrompt {
     rt_log(@"prompt=waitingOnMessaging");
+    [self showStatus:@"waitingOnMessaging" cancel:nil];
 }
 - (void)presentAllowWhileLockedPromptForVehicleName:(NSString *)name responseHandler:(void (^)(BOOL response))handler {
     rt_log(@"prompt=allowWhileLocked vehicle=%@", name);
@@ -152,6 +181,7 @@ static BOOL rt_send(int fd, uint32_t command, uint32_t identifier, BOOL accepted
 - (void)presentWaitingOnStartSessionPromptWithResponseHandler:(void (^)(void))handler {
     // The handler is carkitd's dismiss/cancel callback; keep it pending while waiting for StartSession.
     rt_log(@"prompt=waitingOnStartSession pending");
+    [self showStatus:@"waitingOnStartSession" cancel:handler];
 }
 - (void)presentEnhancedIntegrationPromptForVehicleName:(NSString *)name responseHandler:(void (^)(BOOL response))handler {
     rt_log(@"prompt=enhancedIntegration vehicle=%@", name);
@@ -167,6 +197,7 @@ static BOOL rt_send(int fd, uint32_t command, uint32_t identifier, BOOL accepted
 }
 - (void)presentAssetProgressPromptForVehicleName:(NSString *)name cancelHandler:(void (^)(void))cancelHandler {
     rt_log(@"prompt=assetProgress vehicle=%@", name);
+    [self showStatus:@"assetProgress" cancel:cancelHandler];
 }
 - (void)presentAssetUnavailablePromptWithDescription:(NSString *)description responseHandler:(void (^)(BOOL response))handler {
     rt_log(@"prompt=assetUnavailable description=%@", description);
@@ -182,6 +213,7 @@ static BOOL rt_send(int fd, uint32_t command, uint32_t identifier, BOOL accepted
 }
 - (void)presentSetupCarKeysPromptForVehicleName:(NSString *)name carKeyInfo:(id)info cancelHandler:(void (^)(void))cancelHandler {
     rt_log(@"prompt=setupCarKeys vehicle=%@", name);
+    [self showStatus:@"setupCarKeys" cancel:cancelHandler];
 }
 - (void)presentCheckForSoftwareUpdatesWithCompletionHandler:(void (^)(BOOL response))handler {
     rt_log(@"prompt=checkForSoftwareUpdates");
@@ -195,6 +227,7 @@ static BOOL g_directorRequested;
 static dispatch_queue_t g_prompt_queue;
 static unsigned g_prompt_generation;
 static atomic_int g_prompt_running;
+static atomic_bool g_prompt_ready;
 static pthread_t g_prompt_reader;
 static BOOL g_reader_started;
 static pthread_mutex_t g_transport_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -246,10 +279,18 @@ static void connectDirector(void) {
     rt_log(@"connection start attempt=%d pid=%d", attempt, getpid());
     id<CRSetupPromptDirectorService> director = [connection remoteObjectProxyWithErrorHandler:^(NSError *error) {
         rt_log(@"connection error=%@ attempt=%d", error, attempt);
+        dispatch_async(g_prompt_queue, ^{
+            if (activeConnection && g_connection == activeConnection && g_prompt_generation == generation)
+                runtime_prompt_alert_ready(NO, error);
+        });
         [activeConnection invalidate];
     }];
     [director presenterIsReadyWithCompletion:^(BOOL accepted, NSError *error) {
         rt_log(@"presenterIsReady ok accepted=%d error=%@ attempt=%d", accepted, error, attempt);
+        dispatch_async(g_prompt_queue, ^{
+            if (activeConnection && g_connection == activeConnection && g_prompt_generation == generation)
+                runtime_prompt_alert_ready(accepted, error);
+        });
     }];
 }
 
@@ -283,6 +324,17 @@ static void *readPrompts(void *unused) {
                     if (!cp_read_PromptHeader(packet, sizeof packet, &message) || message.length) break;
                     dispatch_sync(g_prompt_queue, ^{
                         if (!atomic_load(&g_prompt_running)) return;
+                        if (message.command == CP_PROMPT_STATE) {
+                            atomic_store(&g_prompt_ready, message.value == 1);
+                            if (!message.value) {
+                                runtime_sharing_reset();
+                                runtime_prompt_alert_disconnect();
+                            }
+                        }
+                        if (message.command == CP_PROMPT_PRESENTED)
+                            runtime_prompt_alert_shown(message.requestId, message.value == 1);
+                        if (message.command == CP_PROMPT_DISMISSED)
+                            runtime_prompt_alert_dismissed(message.requestId, nil);
                         if (message.command == CP_PROMPT_CONNECT) {
                             g_directorRequested = YES;
                             connectDirector();
@@ -293,6 +345,9 @@ static void *readPrompts(void *unused) {
                     });
                 }
             }
+            atomic_store(&g_prompt_ready, false);
+            runtime_sharing_reset();
+            runtime_prompt_alert_disconnect();
             dispatch_sync(g_prompt_queue, ^{ disconnectDirector(); });
             pthread_mutex_lock(&g_transport_lock);
             g_prompt_fd = -1;
@@ -315,9 +370,36 @@ int runtime_prompt_start(void) {
         ++g_prompt_generation;
         g_directorRequested = NO;
     });
+    int error = runtime_sharing_start(^BOOL { return atomic_load(&g_prompt_ready); });
+    if (error) return error;
+    unsigned generation = g_prompt_generation;
+    error = runtime_prompt_alert_start(^BOOL { return atomic_load(&g_prompt_ready); }, ^(uint32_t token) {
+        dispatch_async(g_prompt_queue, ^{
+            if (g_prompt_generation != generation || !atomic_load(&g_prompt_running)) return;
+            g_directorRequested = YES;
+            if (!rt_send(prompt_fd(), CP_PROMPT_PRESENT, token, NO, @"carplaySetup")) {
+                runtime_prompt_alert_shown(token, NO);
+                return;
+            }
+            connectDirector();
+        });
+    }, ^(uint32_t token) {
+        dispatch_async(g_prompt_queue, ^{
+            if (g_prompt_generation != generation) return;
+            rt_send(prompt_fd(), CP_PROMPT_DISMISS, token, NO, nil);
+            g_directorRequested = NO;
+            disconnectDirector();
+        });
+    });
+    if (error) { runtime_sharing_stop(); return error; }
     atomic_store(&g_prompt_running, 1);
-    int error = pthread_create(&g_prompt_reader, NULL, readPrompts, NULL);
-    if (error) { atomic_store(&g_prompt_running, 0); return error; }
+    error = pthread_create(&g_prompt_reader, NULL, readPrompts, NULL);
+    if (error) {
+        atomic_store(&g_prompt_running, 0);
+        runtime_prompt_alert_stop();
+        runtime_sharing_stop();
+        return error;
+    }
     g_reader_started = YES;
     rt_log(@"start pid=%d", getpid());
     return 0;
@@ -325,6 +407,9 @@ int runtime_prompt_start(void) {
 
 void runtime_prompt_stop(void) {
     if (!g_reader_started) return;
+    atomic_store(&g_prompt_ready, false);
+    runtime_prompt_alert_stop();
+    runtime_sharing_stop();
     atomic_store(&g_prompt_running, 0);
     pthread_mutex_lock(&g_transport_lock);
     if (g_prompt_fd >= 0) shutdown(g_prompt_fd, SHUT_RDWR);

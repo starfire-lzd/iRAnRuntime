@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-add_executable(runtime-scene-host main.m control.m
+add_executable(runtime-scene-host main.m control.m remote-alert.m
     "${GUEST_ROOT}/runtime-panel-input/foreground.m"
     "${HOSTLINK_DIR}/protocol.c" control-protocol.c)
 target_compile_options(runtime-scene-host PRIVATE "$<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>" -O0)

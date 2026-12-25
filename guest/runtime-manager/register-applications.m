@@ -4,6 +4,11 @@
 #import <unistd.h>
 #import <errno.h>
 
+@interface LSApplicationExtensionRecord : NSObject
+- (instancetype)initWithBundleIdentifier:(NSString *)identifier error:(NSError **)error;
+- (BOOL)eligibleForRedaction;
+@end
+
 @interface ICLAppExtensionRecord : NSObject
 - (instancetype)initWithLegacyRecordDictionary:(NSDictionary *)record;
 @end
@@ -237,8 +242,14 @@ int main(int argc, char **argv) {
             id record = [[NSClassFromString(@"ICLAppExtensionRecord") alloc] initWithLegacyRecordDictionary:info];
             BOOL registered = [workspace registerBuiltinStandaloneExtension:record personaUniqueStrings:nil
                 operationUUID:NSUUID.UUID requestContext:context saveObserver:nil registrationError:&error];
-            if (error) NSLog(@"registration error %@",error);
-            fprintf(stderr, "RuntimeInstaller system extension=%s registered=%d\n", name.UTF8String, registered);
+            NSError *lookupError = nil;
+            id found = registered ? [[NSClassFromString(@"LSApplicationExtensionRecord") alloc]
+                initWithBundleIdentifier:info[@"CFBundleIdentifier"] error:&lookupError] : nil;
+            BOOL eligible = found && [found eligibleForRedaction];
+            if (!found || !eligible) success = NO;
+            fprintf(stderr, "RuntimeInstaller system extension=%s registered=%d verified=%d eligible=%d error=%s\n",
+                name.UTF8String, registered, found != nil, eligible,
+                (error ?: lookupError).description.UTF8String);
         }
     }
     if (!SynchronizeApplications(workspace, catalog, removals)) success = NO;

@@ -2,6 +2,17 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>RemoteAlertProviders</key>
+	<array>
+		<dict>
+			<key>ServiceName</key>
+			<string>com.apple.CarPlaySetupApp</string>
+			<key>ViewControllerClassName</key>
+			<string>CARSetupContainerViewController</string>
+			<key>MachService</key>
+			<string>dev.iosruntime.remote-alert-presenter</string>
+		</dict>
+	</array>
 	<key>FirmwareJobs</key>
 	<array>
 		<string>com.apple.backboardd</string>
@@ -73,23 +84,11 @@
 		</dict>
 		<key>com.apple.carkitd</key>
 		<dict>
-			<key>EnvironmentVariables</key>
-			<dict>
-				<key>DYLD_INSERT_LIBRARIES</key>
-				<string>/usr/local/lib/libRuntimeCarPlayPairing.dylib:/usr/local/lib/libRuntimeCarPlaySession.dylib</string>
-			</dict>
 			<key>RuntimeRequiresDevice</key>
 			<true/>
 		</dict>
 		<key>com.apple.wifid</key>
 		<dict>
-			<key>EnvironmentVariables</key>
-			<dict>
-				<key>DYLD_INSERT_LIBRARIES</key>
-				<string>/usr/local/lib/libRuntimeCarPlayPairing.dylib</string>
-				<key>RUNTIME_WIFI_ITEMS</key>
-				<string>1</string>
-			</dict>
 			<key>RuntimeAddMachServices</key>
 			<dict>
 				<key>com.apple.wifi.manager</key>
@@ -106,8 +105,6 @@
 			<dict>
 				<key>RUNTIME_LISTENER_INTERFACE</key>
 				<string>en0</string>
-				<key>DYLD_INSERT_LIBRARIES</key>
-				<string>/usr/local/lib/libRuntimeCarPlaySession.dylib</string>
 			</dict>
 			<key>RuntimeOnDevice</key>
 			<true/>
@@ -183,6 +180,10 @@
 				<key>com.apple.remote-text-editing-legacy</key>
 				<dict><key>ResetAtClose</key><true/></dict>
 				<key>com.apple.tccd</key>
+				<dict><key>ResetAtClose</key><true/></dict>
+				<key>com.apple.SharingServices</key>
+				<dict><key>ResetAtClose</key><true/></dict>
+				<key>dev.iosruntime.remote-alert-presenter</key>
 				<dict><key>ResetAtClose</key><true/></dict>
 				<key>com.apple.locationd.registration</key>
 				<true/>
@@ -268,8 +269,6 @@
 				<string>0x1</string>
 				<key>__CFBundleIdentifier</key>
 				<string>com.apple.coreaccessories.ACCCarPlayService</string>
-				<key>DYLD_INSERT_LIBRARIES</key>
-				<string>/usr/local/lib/libRuntimeCarPlayService.dylib</string>
 			</dict>
 			<key>RuntimeRequiresDevice</key>
 			<true/>

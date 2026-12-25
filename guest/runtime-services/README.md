@@ -10,6 +10,8 @@ DNS、Trust 和 RuntimeBoard 共用宿主进程，分别通过 `guest/xpc/listen
 
 MobileGestalt 通过 Foundation 的 NSXPCListener 提供查询。设备订阅与进程监督共用 RuntimeManager 的 Mach 控制协议。订阅成功时返回当前接入状态，后续事件驱动配对提示及配件传输的启动和停止。服务宿主重建后重新订阅。
 
+[配对提示模块](carplay-prompt/README.md)通过 `com.apple.SharingServices` 接收原生 SFClient 的卡片显示事务，与 Android 提示通道共用生命周期。
+
 ## 子服务目录
 
 新增子服务按职责在 `guest/runtime-services/` 下建立子目录，集中放置服务入口、协议处理和业务状态。[LocationService 定位子服务](location/README.md) 使用 `location/`，负责罗盘校准查询。[MotionService 运动子服务](motion/README.md) 使用 `motion/`，通过 IOHID 交付传感器样本。宿主统一管理服务表和启停顺序，通用 XPC 与跨环境 IPC 库保持独立。

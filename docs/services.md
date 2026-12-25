@@ -8,7 +8,9 @@
 | GPU | 图形加速和资源 | GpuHost 管理驱动选择、GPU 进程和就绪检测，ikernel 使用 GPU 命令通道 |
 | [Display](display.md) | 缓冲区交付与呈现 | DisplayLink 管理 Surface 和显示连接，display-relay 转交缓冲区句柄与同步栅栏 |
 | [RuntimeControl](runtime.md#runtimecontrol-应用控制) | 应用、进程与场景控制 | 连接 RuntimeSceneHost，按请求编号接收结果和进程快照 |
-| PromptLink | CarPlay 配对确认 | 无线面板监听 carplay-prompt.sock，提示服务按请求编号处理选择与取消，60 秒超时 |
+| PromptLink | Android 桌面配对卡片 | RuntimeService 监听 carplay-prompt.sock，以悬浮卡片处理逐次选择与取消；离开运行面板后继续显示，确认请求 60 秒超时 |
+| [SharingServices](../guest/runtime-services/carplay-prompt/README.md) | RuntimeServices 内的配对卡片显示协调 | 监听 `com.apple.SharingServices`，处理原生 SFClient 的 prox-card 事务；提示通道就绪时接受单个请求方，连接或面板断开时释放 |
+| RemoteAlert | SceneHost 内的原生系统界面服务 | 复用 SBRemoteAlertHandleServer 的 BoardServices 协议与鉴权；按 providers 声明选择实际提示提供方，Android 卡片显示与原生 presenter 就绪后才回报激活 |
 | AndroidTrustService | 证书验证 | Android 绑定服务监听 runtime-trust.sock，接收 RuntimeServices 中 Trust 模块的验证请求 |
 | RuntimeAssets、RuntimeService、RuntimeUpdateReceiver | Android 主源集，释放随包资源、管理工作区进程 | [Android 实现](../app/src/main/java/dev/iosruntime/ikernel/) 读取资源清单，启动 GPU、视频解码与 ikernel，停止时回收进程组；更新接收器处理 APK 更新后的运行状态 |
 | [IpaTaskActivity](android-navigation.md) | IPA 独立任务和固定快捷方式 | 文档根页和面板按数据容器 UUID 恢复安装身份，RuntimeService 收到任务移除时经 RuntimeControl 关闭对应手机场景 |
@@ -36,15 +38,14 @@
 | H264H7.videoencoder | Guest 系统插件，向 VideoToolbox 注册 `ftvc` 显示编码器及通用 `avc1`、`hvc1` 编码器 | [视频编码](../guest/runtime-video/README.md)，通过 `/dev/idroid-video-encoder`、`avc.sock` 和 VideoEncoderLink 使用 Android MediaCodec |
 | carkitd、airplayd | Guest 原生，车载连接和投屏 | [车载专项说明](carplay-runtime.md)，依赖实际连接和媒体通道 |
 
-## CarPlay 进程内桥接
+## CarPlay 服务与进程内桥接
 
-正式注入由 RuntimeManager 的补充声明和应用场景声明决定，不按应用包名添加适配。
+车载后台服务不设置 `DYLD_INSERT_LIBRARIES`。RuntimeServices 的 ACC 模块读写 `/dev/idroid-bt`，将 Android RFCOMM 字节交给原生 accessoryd；carkitd、airplayd 和 ACCCarPlayService 执行各自的原生服务入口，Keychain 请求交给 securityd。RuntimeManager 已处理嵌入式 XPC 的服务信息查询和 check-in。
+
+应用侧桥接按场景能力声明加载，不按应用包名添加适配。
 
 | 动态库 | 加载位置 | 职责 |
 | --- | --- | --- |
-| RuntimeCarPlayPairing | carkitd、wifid | 接管 SecItem 增删改查；carkitd 写入本地配对记录，wifid 使用进程内记录 |
-| RuntimeCarPlaySession | carkitd | 将 CRSetupLauncher 的设置请求发送到 carplay-prompt.sock；传输失败沿用原生入口 |
-| RuntimeCarPlayService | ACCCarPlayService | 将嵌入式 XPC 监听接入 RuntimeManager 的 Mach 服务，并将连接时间事件放到独立串行队列 |
 | RuntimeTouch | 声明 CarPlay 模板场景的应用 | 从面板接收触摸，在目标 CPWindow 中投递 UIKit 事件 |
 | RuntimeCarPlayApp | 声明 CarPlay 模板场景的应用 | 接通场景与本地模板宿主，提供窗口及地图、列表、搜索模板提交 |
 
@@ -52,16 +53,16 @@ airplayd 使用原生会话实现，不注入 Session 库。其服务声明通�
 
 ### 系统层收敛顺序
 
-1. **Keychain 交还原生 securityd。** 服务声明、Keychains 目录和 AppleKeyStore 已有基础。先用无注入 SecItem 客户端验证增删改查、跨进程读取和进程重启后的持久化；缺口落在 securityd 依赖的内核与 AKS 层，通过后撤销 carkitd 和 wifid 的 Pairing 注入。
-2. **提示启动接入系统服务。** RuntimeServices 已持有原生 setupPromptDirector 的 presenter。Session 仅保留原生请求到宿主的启动通知；需实现对应的原生启动入口，再撤销该注入，保留按请求登记和逐次用户确认的时序。
+1. **验证原生 Keychain。** 核对 SecItem 增删改查、跨进程读取和进程重启后的持久化；缺口落在 securityd 依赖的内核与 AKS 层。
+2. **提示启动接入系统服务。** RuntimeServices 提供 Sharing 的 prox-card 事务和原生 setupPromptDirector 的 presenter。SceneHost 在现有 FrontBoard 域提供 RemoteAlert；`RemoteAlertProviders` 将原生定义路由到实际提示提供方，桌面卡片通过 Android 悬浮窗显示，保留按请求登记和逐次用户确认的时序。
 3. **触摸统一交给 BackBoard。** 通用 HID 输入已有实现，CarPlay 仍依赖进程内 CPWindow。补齐车载显示的 HID 路由、焦点与 windowScene 后，撤销 RuntimeTouch。
 4. **模板宿主收进场景服务。** SceneHost 已能创建 CarPlay 场景，但尚不能替代本地 CPTemplateProviding。补齐真实 listener endpoint 和模板宿主协议后，将模板管理收进系统服务，撤销 RuntimeCarPlayApp。
 
-RuntimeCarPlayService 的监听适配应随通用嵌入式 XPC 启动支持一起收敛。目前 RuntimeManager 按 Mach 服务启动 ACCCarPlayService，尚未提供原生嵌入式服务的启动握手；仅删掉监听适配会失去服务入口。连接时间事件的串行调度仍属于该服务的行为适配。
+嵌入式服务的配置响应与 check-in 按实际请求补齐通用 XPC 语义。ACCCarPlayService 的连接时间事件与会话处理分别验证。
 
 ### 已知限制
 
-原生 securityd 的 SecItem 行为、车载 HID 路由和完整模板端点尚未完成无注入验收，现有功能桥接继续保留。独立桌面探针的渲染和触摸结果不能替代正式 APK 的车载验收。
+原生 Keychain 持久化、配对提示启动、嵌入式配件服务、车载 HID 路由和完整模板端点尚未完成端到端验收。RuntimeCarPlayPairing、RuntimeCarPlaySession 和 RuntimeCarPlayService 保留源码与构建产物，正式后台服务不加载它们。独立桌面探针的渲染和触摸结果不能替代正式 APK 的车载验收。
 
 ## 如何追踪一个组件
 
@@ -80,3 +81,5 @@ RuntimeServices 是 RuntimeManager 监督的单一服务宿主。DNS、信任服
 ## 已知限制
 
 NativePanelActivity 持有硬件桥，RuntimeService 持有 GPU 和 Guest。返回首页保留面板实例和会话，停止或启动失败结束面板并清理资源；系统销毁面板后的无线恢复仍需设备验收。
+
+原生网页组件的扩展点资源、LaunchServices 注册及验证入口见 [原生网页组件](../guest/runtime-webkit/README.md)。

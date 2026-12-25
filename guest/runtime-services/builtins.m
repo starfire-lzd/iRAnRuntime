@@ -35,7 +35,8 @@ static BuiltinService services[] = {
     {.name = "dev.iosruntime.motion", .start = runtime_motion_start, .stop = runtime_motion_stop, .boot = true},
     {.name = "com.apple.tccd", .start = runtime_permissions_start, .stop = runtime_permissions_stop, .boot = true},
     {.name = RUNTIME_TEXT_MACH, .start = runtime_text_start, .stop = runtime_text_stop, .boot = true},
-    {.name = "dev.iosruntime.carplay-prompt", .start = runtime_prompt_start, .stop = runtime_prompt_stop, .device = true},
+    {.name = "com.apple.SharingServices", .alias = "dev.iosruntime.remote-alert-presenter",
+     .start = runtime_prompt_start, .stop = runtime_prompt_stop, .device = true},
     {.name = "dev.iosruntime.acc-transport", .start = runtime_acc_start, .stop = runtime_acc_stop, .device = true},
 };
 static atomic_bool device_connected;

@@ -27,12 +27,14 @@
 @interface TestLayer : NSObject
 @property(nonatomic) uint32_t contextId;
 @property(nonatomic) uint64_t renderID;
+@property(nonatomic) double level;
 @property(nonatomic) BOOL keyboard;
+@property(nonatomic) BOOL keyboardProxy;
 @end
 @implementation TestLayer
 - (uint32_t)contextID { return self.contextId; }
 - (BOOL)isKeyboardLayer { return self.keyboard; }
-- (BOOL)isKeyboardProxyLayer { return NO; }
+- (BOOL)isKeyboardProxyLayer { return self.keyboardProxy; }
 @end
 @interface TestLayerManager : NSObject
 @property(nonatomic, copy) NSArray *layers;
@@ -106,6 +108,20 @@ int main(void) {
         assert(runtimeBindSceneContext(host, runtimeSceneContentContext(manager, host.contextId, contentRenderIDs)));
         assert(host.contextId == 31);
         assert([[contentRenderIDs objectForKey:manager] unsignedLongLongValue] == 300);
+        TestLayer *overlay = [TestLayer new], *proxy = [TestLayer new];
+        overlay.contextId = 60; overlay.renderID = 600; overlay.level = 10;
+        proxy.contextId = 70; proxy.renderID = 700; proxy.keyboardProxy = YES;
+        // A transparent window requires its original window below it, including at equal levels.
+        manager.layers = @[old, fresh, keyboard, proxy];
+        assert(([runtimeSceneContentLayers(manager) isEqualToArray:@[old, fresh]]));
+        manager.layers = @[overlay, old, fresh, keyboard, proxy];
+        assert(([runtimeSceneContentLayers(manager) isEqualToArray:@[old, fresh, overlay]]));
+        manager.layers = @[old, overlay];
+        assert(([runtimeSceneContentLayers(manager) isEqualToArray:@[old, overlay]]));
+        manager.layers = @[keyboard, proxy];
+        assert(runtimeSceneContentLayers(manager).count == 0);
+        manager.layers = @[resumed, old, overlay];
+        assert(([runtimeSceneContentLayers(manager) isEqualToArray:@[resumed, old, overlay]]));
         manager.layers = @[keyboard];
         assert(runtimeSceneContentContext(manager, host.contextId, contentRenderIDs) == 0);
         assert(!runtimeBindSceneContext(host, runtimeSceneContentContext(manager, host.contextId, contentRenderIDs)));

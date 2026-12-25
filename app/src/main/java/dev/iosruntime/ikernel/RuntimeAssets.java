@@ -61,6 +61,24 @@ final class RuntimeAssets {
         JSONObject current = new JSONObject(bundled);
         JSONObject previous = installedFile.isFile()
                 ? new JSONObject(new String(Files.readAllBytes(installedFile.toPath()), StandardCharsets.UTF_8)) : new JSONObject();
+        ArrayList<String> retired = new ArrayList<>();
+        Iterator<String> previousPaths = previous.keys();
+        while (previousPaths.hasNext()) {
+            String path = previousPaths.next();
+            JSONObject old = previous.getJSONObject(path);
+            if (!old.optBoolean("seed", false) && (!current.has(path)
+                    || !old.getString("kind").equals(current.getJSONObject(path).getString("kind"))))
+                retired.add(path);
+        }
+        retired.sort((left, right) -> Integer.compare(Paths.get(right).getNameCount(), Paths.get(left).getNameCount()));
+        for (String path : retired) {
+            checkInterrupted();
+            try {
+                Files.deleteIfExists(new File(root, path).toPath());
+            } catch (DirectoryNotEmptyException retained) {
+                // Unmanaged files and seeded data keep their containing directory.
+            }
+        }
         ArrayList<String> directories = new ArrayList<>();
         Iterator<String> directoryPaths = current.keys();
         while (directoryPaths.hasNext()) {
@@ -129,13 +147,6 @@ final class RuntimeAssets {
                 Os.chmod(target.getPath(), entry.getInt("mode"));
                 Files.setLastModifiedTime(destination, java.nio.file.attribute.FileTime.fromMillis(entry.getLong("mtime") / 1000000));
             }
-        }
-        paths = previous.keys();
-        while (paths.hasNext()) {
-            checkInterrupted();
-            String path = paths.next();
-            if (!current.has(path) && !previous.getJSONObject(path).optBoolean("seed", false) && !"directory".equals(previous.getJSONObject(path).getString("kind")))
-                Files.deleteIfExists(new File(root, path).toPath());
         }
         Path keychains = new File(root, "private/var/Keychains").toPath();
         Path library = new File(root, "Library/Keychains").toPath();

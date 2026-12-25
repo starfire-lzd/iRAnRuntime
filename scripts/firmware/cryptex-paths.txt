@@ -1,0 +1,10 @@
+System/Library/Caches/com.apple.dyld
+System/Library/ExtensionKit/Extensions/GPUExtension.appex
+System/Library/ExtensionKit/Extensions/NetworkingExtension.appex
+System/Library/ExtensionKit/Extensions/WebContentCaptivePortalExtension.appex
+System/Library/ExtensionKit/Extensions/WebContentEnhancedSecurityExtension.appex
+System/Library/ExtensionKit/Extensions/WebContentExtension.appex
+System/Library/Frameworks/WebKit.framework
+System/Library/PrivateFrameworks/PlugInKitDaemon.framework/PlugInKitDaemon
+System/Library/PrivateFrameworks/WebKitLegacy.framework
+usr/lib/libobjc-trampolines.dylib

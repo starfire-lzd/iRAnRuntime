@@ -5,7 +5,12 @@
     "CP_PROMPT_CONNECT": 2,
     "CP_PROMPT_REQUEST": 3,
     "CP_PROMPT_RESPONSE": 4,
-    "CP_PROMPT_CANCEL": 5
+    "CP_PROMPT_CANCEL": 5,
+    "CP_PROMPT_STATE": 6,
+    "CP_PROMPT_PRESENT": 7,
+    "CP_PROMPT_PRESENTED": 8,
+    "CP_PROMPT_DISMISS": 9,
+    "CP_PROMPT_DISMISSED": 10
   },
   "messages": [
     {

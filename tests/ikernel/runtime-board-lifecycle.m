@@ -74,8 +74,35 @@ static void testAfter(dispatch_time_t when, dispatch_queue_t queue, dispatch_blo
 @implementation FakeDomainAttribute
 @end
 
+@interface FakeMachEndpoint : NSObject
+@property(nonatomic, copy) NSString *name;
+@property(nonatomic) BOOL nonLaunching;
+@property(nonatomic, strong) xpc_object_t port;
+- (id)_initWithName:(NSString *)name nonLaunching:(BOOL)nonLaunching port:(xpc_object_t)port;
+@end
+@implementation FakeMachEndpoint
+- (id)_initWithName:(NSString *)name nonLaunching:(BOOL)nonLaunching port:(xpc_object_t)port {
+    if ((self = [super init])) {
+        self.name = name;
+        self.nonLaunching = nonLaunching;
+        self.port = port;
+    }
+    return self;
+}
+@end
+
+static mach_port_t endpointPort;
+static NSString *endpointAlias;
+static kern_return_t testBootstrapLookUp(mach_port_t bootstrap, const char *name, mach_port_t *port) {
+    (void)bootstrap;
+    endpointAlias = @(name);
+    *port = endpointPort;
+    return mach_port_mod_refs(mach_task_self(), endpointPort, MACH_PORT_RIGHT_SEND, 1);
+}
+
 static Class testClassFromString(NSString *name) {
     if ([name isEqual:@"RBSDomainAttribute"]) return FakeDomainAttribute.class;
+    if ([name isEqual:@"RBSMachEndpoint"]) return FakeMachEndpoint.class;
     return [name isEqual:@"BSAuditToken"] ? FakeAuditToken.class : NSClassFromString(name);
 }
 #define runtime_xpc_listener_start testListenerStart
@@ -87,6 +114,7 @@ static Class testClassFromString(NSString *name) {
 #define mach_msg testMachMsg
 #define dispatch_after testAfter
 #define NSClassFromString testClassFromString
+#define bootstrap_look_up testBootstrapLookUp
 #include "../../guest/runtime-services/board/execution.c"
 #import "../../guest/runtime-services/board/service.m"
 #undef runtime_xpc_listener_start
@@ -97,6 +125,37 @@ static Class testClassFromString(NSString *name) {
 #undef mach_msg
 #undef dispatch_after
 #undef NSClassFromString
+#undef bootstrap_look_up
+
+static void checkExtensionEndpoints(void) {
+    assert(!mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &endpointPort));
+    assert(!mach_port_insert_right(mach_task_self(), endpointPort, endpointPort, MACH_MSG_TYPE_MAKE_SEND));
+    for (NSString *bundle in @[@"com.apple.WebKit.WebContent", @"com.apple.WebKit.GPU", @"com.apple.WebKit.Networking"]) {
+        extensionServices[@20] = bundle;
+        viewServices[@20] = [bundle stringByAppendingString:@".viewservice"];
+        NSString *session = [bundle stringByAppendingString:@".xpc-session"];
+        NSDictionary *values = viewEndpoints(@20, nil);
+        assert([endpointAlias isEqual:@"runtime.viewservice.20"]);
+        assert(values.count == 3);
+        assert(values[bundle] && values[session] == values[bundle]);
+        assert(values[@"com.apple.frontboard.workspace-service"] == values[bundle]);
+        FakeMachEndpoint *endpoint = values[bundle];
+        assert([endpoint.name isEqual:bundle] && !endpoint.nonLaunching && endpoint.port);
+        NSDictionary *requested = viewEndpoints(@20, [NSSet setWithObject:session]);
+        assert(requested.count == 1 && requested[session]);
+    }
+    [extensionServices removeObjectForKey:@20];
+    viewServices[@20] = @"example.legacy.viewservice";
+    NSDictionary *legacy = viewEndpoints(@20, nil);
+    assert(legacy.count == 2 && legacy[@"example.legacy.viewservice"]);
+    assert(legacy[@"com.apple.frontboard.workspace-service"] == legacy[@"example.legacy.viewservice"]);
+    assert(!legacy[@"example.legacy.viewservice.xpc-session"]);
+    assert(!viewEndpoints(@20, [NSSet setWithObject:@"example.legacy.viewservice.xpc-session"]));
+    [viewServices removeObjectForKey:@20];
+    assert(!mach_port_mod_refs(mach_task_self(), endpointPort, MACH_PORT_RIGHT_RECEIVE, -1));
+    assert(!mach_port_deallocate(mach_task_self(), endpointPort));
+    endpointPort = MACH_PORT_NULL;
+}
 
 int main(void) {
     @autoreleasepool {
@@ -119,6 +178,7 @@ int main(void) {
         FakeListener *first = listeners.firstObject;
         __block __weak id peer;
         dispatch_sync(boardQueue, ^{
+            checkExtensionEndpoints();
             first.peer = first.callbacks.open(NULL, NULL);
             peer = (__bridge id)first.peer;
             requestLaunch(NULL, NULL, nil, @"same.application");

@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #import <Foundation/Foundation.h>
 #import <Security/Security.h>
-#import <objc/message.h>
-#import <objc/runtime.h>
 #include <unistd.h>
 
 static void rt_log(NSString *format, ...) {
@@ -19,31 +17,6 @@ static void rt_log(NSString *format, ...) {
 static NSRecursiveLock *g_keychain_lock;
 static NSMutableArray<NSDictionary *> *g_keychain_items;
 static BOOL g_wifi_items;
-
-static id RTValueForEntitlement(id self, SEL _cmd, id entitlement) {
-    (void)self;
-    (void)_cmd;
-    if ([entitlement isKindOfClass:[NSString class]] &&
-        [entitlement isEqualToString:@"com.apple.private.carkit.setupPromptDirector"]) {
-        return @YES;
-    }
-    return nil;
-}
-
-static void RTSwizzleEntitlementClass(const char *name) {
-    Class cls = objc_getClass(name);
-    if (!cls) return;
-    Method method = class_getInstanceMethod(cls, sel_registerName("valueForEntitlement:"));
-    if (!method) return;
-    method_setImplementation(method, (IMP)RTValueForEntitlement);
-    fprintf(stderr, "[CarPlayPairing] entitlement swizzle class=%s\n", name);
-}
-
-static void RTSwizzleEntitlements(void) {
-    RTSwizzleEntitlementClass("LSApplicationRecord");
-    RTSwizzleEntitlementClass("LSBundleRecord");
-    RTSwizzleEntitlementClass("LSApplicationProxy");
-}
 
 static NSString *const kKeychainPath = @"/private/var/tmp/runtime-keychain.plist";
 
@@ -312,171 +285,10 @@ __attribute__((used)) static struct {
     (const void *)RTKeychainDelete, (const void *)SecItemDelete
 };
 
-#pragma mark - Setup prompt presenter
-
-@protocol CRSetupPromptDirectorService <NSObject>
-- (void)presenterIsReadyWithCompletion:(void (^)(NSError *error))completion;
-- (void)presenterDidDismissWithCompletion:(void (^)(NSError *error))completion;
-- (void)presenterRequestsAssetProgressWithCompletion:(void (^)(id progress))completion;
-@end
-
-@protocol CRSetupPromptPresenterService <NSObject>
-- (void)presentBluetoothConfirmationPromptForVehicleName:(NSString *)name numericCode:(id)code responseHandler:(void (^)(id response))handler;
-- (void)presentBluetoothContactsSyncPromptWithResponseHandler:(void (^)(id response))handler;
-- (void)presentBluetoothFailedPromptForVehicleName:(NSString *)name isTimeout:(BOOL)timeout responseHandler:(void (^)(id response))handler;
-- (void)presentAllowWhileLockedPromptForVehicleName:(NSString *)name responseHandler:(void (^)(id response))handler;
-- (void)presentRouteSharingInfoPromptForBrand:(id)brand reason:(id)reason responseHandler:(void (^)(id response))handler;
-- (void)presentRouteSharingPermissionPromptForVehicleName:(NSString *)name brand:(id)brand responseHandler:(void (^)(id response))handler;
-- (void)presentUseWirelessPromptWithWirelessEnablement:(NSUInteger)enablement declineVariant:(NSUInteger)variant responseHandler:(void (^)(id response))handler;
-- (void)presentConnectPromptWithBluetoothOnlyOption:(BOOL)bluetoothOnly wirelessEnablement:(NSUInteger)enablement responseHandler:(void (^)(id response))handler;
-- (void)presentWaitingOnStartSessionPromptWithResponseHandler:(void (^)(id response))handler;
-- (void)presentEnhancedIntegrationPromptForVehicleName:(NSString *)name responseHandler:(void (^)(id response))handler;
-- (void)presentAssetSupportingUseWirelessPromptWithWirelessEnablement:(NSUInteger)enablement declineVariant:(NSUInteger)variant responseHandler:(void (^)(id response))handler;
-- (void)presentAssetSupportingConnectPromptWithBluetoothOnlyOption:(BOOL)bluetoothOnly wirelessEnablement:(NSUInteger)enablement responseHandler:(void (^)(id response))handler;
-- (void)presentAssetProgressPromptForVehicleName:(NSString *)name cancelHandler:(void (^)(void))cancelHandler;
-- (void)presentAssetUnavailablePromptWithDescription:(NSString *)description responseHandler:(void (^)(id response))handler;
-- (void)presentOnboardingPromptForVehicleName:(NSString *)name features:(NSUInteger)features appClipIDs:(id)clips confirmationHandler:(void (^)(id response))handler;
-- (void)presentAssetReadySoonPromptForVehicleName:(NSString *)name confirmationHandler:(void (^)(id response))handler;
-- (void)presentSetupCarKeysPromptForVehicleName:(NSString *)name carKeyInfo:(id)info cancelHandler:(void (^)(void))cancelHandler;
-- (void)presentCheckForSoftwareUpdatesWithCompletionHandler:(void (^)(id response))handler;
-@end
-
-@interface RTPromptPresenter : NSObject <CRSetupPromptPresenterService>
-@end
-
-@implementation RTPromptPresenter
-
-- (void)acceptPrompt:(NSString *)kind handler:(void (^)(id response))handler {
-    rt_log(@"prompt=%@ response=accepted", kind);
-    if (handler)
-        handler(@"accepted");
-}
-
-- (void)presentBluetoothConfirmationPromptForVehicleName:(NSString *)name numericCode:(id)code responseHandler:(void (^)(id response))handler {
-    rt_log(@"prompt=bluetoothConfirmation");
-    [self acceptPrompt:@"bluetoothConfirmation" handler:handler];
-}
-- (void)presentBluetoothContactsSyncPromptWithResponseHandler:(void (^)(id response))handler {
-    [self acceptPrompt:@"bluetoothContactsSync" handler:handler];
-}
-- (void)presentBluetoothFailedPromptForVehicleName:(NSString *)name isTimeout:(BOOL)timeout responseHandler:(void (^)(id response))handler {
-    rt_log(@"prompt=bluetoothFailed");
-    if (handler)
-        handler(nil);
-}
-- (void)presentAllowWhileLockedPromptForVehicleName:(NSString *)name responseHandler:(void (^)(id response))handler {
-    rt_log(@"prompt=allowWhileLocked");
-    [self acceptPrompt:@"allowWhileLocked" handler:handler];
-}
-- (void)presentRouteSharingInfoPromptForBrand:(id)brand reason:(id)reason responseHandler:(void (^)(id response))handler {
-    rt_log(@"prompt=routeSharingInfo");
-    [self acceptPrompt:@"routeSharingInfo" handler:handler];
-}
-- (void)presentRouteSharingPermissionPromptForVehicleName:(NSString *)name brand:(id)brand responseHandler:(void (^)(id response))handler {
-    rt_log(@"prompt=routeSharingPermission");
-    [self acceptPrompt:@"routeSharingPermission" handler:handler];
-}
-- (void)presentUseWirelessPromptWithWirelessEnablement:(NSUInteger)enablement declineVariant:(NSUInteger)variant responseHandler:(void (^)(id response))handler {
-    rt_log(@"prompt=useWireless");
-    [self acceptPrompt:@"useWireless" handler:handler];
-}
-- (void)presentConnectPromptWithBluetoothOnlyOption:(BOOL)bluetoothOnly wirelessEnablement:(NSUInteger)enablement responseHandler:(void (^)(id response))handler {
-    rt_log(@"prompt=connect");
-    [self acceptPrompt:@"connect" handler:handler];
-}
-- (void)presentWaitingOnStartSessionPromptWithResponseHandler:(void (^)(id response))handler {
-    rt_log(@"prompt=waitingOnStartSession");
-    if (handler)
-        handler(nil);
-}
-- (void)presentEnhancedIntegrationPromptForVehicleName:(NSString *)name responseHandler:(void (^)(id response))handler {
-    rt_log(@"prompt=enhancedIntegration");
-    [self acceptPrompt:@"enhancedIntegration" handler:handler];
-}
-- (void)presentAssetSupportingUseWirelessPromptWithWirelessEnablement:(NSUInteger)enablement declineVariant:(NSUInteger)variant responseHandler:(void (^)(id response))handler {
-    rt_log(@"prompt=assetUseWireless");
-    [self acceptPrompt:@"assetUseWireless" handler:handler];
-}
-- (void)presentAssetSupportingConnectPromptWithBluetoothOnlyOption:(BOOL)bluetoothOnly wirelessEnablement:(NSUInteger)enablement responseHandler:(void (^)(id response))handler {
-    rt_log(@"prompt=assetConnect");
-    [self acceptPrompt:@"assetConnect" handler:handler];
-}
-- (void)presentAssetProgressPromptForVehicleName:(NSString *)name cancelHandler:(void (^)(void))cancelHandler {
-    rt_log(@"prompt=assetProgress");
-}
-- (void)presentAssetUnavailablePromptWithDescription:(NSString *)description responseHandler:(void (^)(id response))handler {
-    rt_log(@"prompt=assetUnavailable");
-    [self acceptPrompt:@"assetUnavailable" handler:handler];
-}
-- (void)presentOnboardingPromptForVehicleName:(NSString *)name features:(NSUInteger)features appClipIDs:(id)clips confirmationHandler:(void (^)(id response))handler {
-    rt_log(@"prompt=onboarding");
-    if (handler)
-        handler(@"accepted");
-}
-- (void)presentAssetReadySoonPromptForVehicleName:(NSString *)name confirmationHandler:(void (^)(id response))handler {
-    rt_log(@"prompt=assetReadySoon");
-    if (handler)
-        handler(@"accepted");
-}
-- (void)presentSetupCarKeysPromptForVehicleName:(NSString *)name carKeyInfo:(id)info cancelHandler:(void (^)(void))cancelHandler {
-    rt_log(@"prompt=setupCarKeys");
-}
-- (void)presentCheckForSoftwareUpdatesWithCompletionHandler:(void (^)(id response))handler {
-    rt_log(@"prompt=softwareUpdates");
-    if (handler)
-        handler(nil);
-}
-@end
-
-static NSXPCConnection *g_prompt_connection;
-static RTPromptPresenter *g_prompt_presenter;
-
-static void RTPromptConnect(int attempt) {
-    if (attempt > 40)
-        return;
-    SEL initSelector = NSSelectorFromString(@"initWithMachServiceName:options:");
-    typedef id (*InitMachFn)(id, SEL, NSString *, NSUInteger);
-    NSXPCConnection *connection = ((InitMachFn)objc_msgSend)([NSXPCConnection alloc], initSelector,
-                                                             @"com.apple.carkit.setupPromptDirector.service", 0);
-    connection.remoteObjectInterface = [NSXPCInterface interfaceWithProtocol:@protocol(CRSetupPromptDirectorService)];
-    connection.exportedInterface = [NSXPCInterface interfaceWithProtocol:@protocol(CRSetupPromptPresenterService)];
-    RTPromptPresenter *presenter = [[RTPromptPresenter alloc] init];
-    connection.exportedObject = presenter;
-    connection.invalidationHandler = ^{
-        rt_log(@"promptConnection invalidated attempt=%d", attempt);
-        g_prompt_connection = nil;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            RTSwizzleEntitlements();
-            RTPromptConnect(attempt + 1);
-        });
-    };
-    connection.interruptionHandler = ^{
-        rt_log(@"promptConnection interrupted attempt=%d", attempt);
-    };
-    [connection resume];
-    g_prompt_connection = connection;
-    g_prompt_presenter = presenter;
-    rt_log(@"promptConnection start attempt=%d", attempt);
-    id<CRSetupPromptDirectorService> director = [connection remoteObjectProxyWithErrorHandler:^(NSError *error) {
-        (void)error;
-        rt_log(@"promptConnection failed");
-        [connection invalidate];
-    }];
-    [director presenterIsReadyWithCompletion:^(NSError *error) {
-        if (error) {
-            rt_log(@"presenterIsReady failed");
-            [connection invalidate];
-        } else {
-            rt_log(@"presenterIsReady ok attempt=%d", attempt);
-        }
-    }];
-}
-
 __attribute__((constructor)) static void RTCarPlayPairingInit(void) {
     g_wifi_items = getenv("RUNTIME_WIFI_ITEMS") && strcmp(getenv("RUNTIME_WIFI_ITEMS"), "1") == 0;
     g_keychain_lock = [[NSRecursiveLock alloc] init];
     g_keychain_items = nil;
     rt_log(@"init pid=%d", getpid());
-    // The setup prompt presenter runs in the separately entitled
-    // runtime-carplay-prompt helper; this library only provides keychain persistence.
+    // RuntimeServices owns the setup prompt presenter.
 }

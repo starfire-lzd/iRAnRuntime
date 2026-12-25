@@ -12,6 +12,16 @@ REPO = Path(__file__).resolve().parents[2]
 
 
 class CarPlayRuntimeLauncher(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "darwin", "requires macOS Foundation")
+    def test_setup_forwarding_and_native_fallback(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            binary = Path(temporary) / "setup-forwarding"
+            subprocess.run(["xcrun", "clang", "-fobjc-arc", "-framework", "Foundation",
+                            str(REPO / "tests/ikernel/carplay-setup-forwarding.m"),
+                            str(REPO / "guest/runtime-services/carplay-prompt/prompt-protocol.c"),
+                            str(REPO / "guest/ipc/unix.c"), "-o", str(binary)], check=True)
+            subprocess.run([str(binary)], check=True, timeout=10, capture_output=True)
+
     @unittest.skipUnless(sys.platform == "darwin", "requires macOS VideoToolbox")
     def test_video_plugin_registration_and_nv12(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -42,6 +52,8 @@ class CarPlayRuntimeLauncher(unittest.TestCase):
             subprocess.run(["ar", "rcs", str(ipc_archive), str(ipc_object)], check=True)
             subprocess.run(["xcrun", "clang", "-fobjc-arc", "-framework", "Foundation",
                             str(REPO / "tests/ikernel/carplay-prompt-confirmation.m"),
+                            str(REPO / "guest/runtime-services/carplay-prompt/sharing.m"),
+                            str(REPO / "guest/runtime-services/carplay-prompt/remote-alert.m"),
                             str(REPO / "guest/runtime-services/carplay-prompt/prompt-protocol.c"), str(ipc_archive),
                             "-o", str(binary)], check=True)
             result = subprocess.run([str(binary)], timeout=10, capture_output=True, text=True)
@@ -94,9 +106,9 @@ class CarPlayRuntimeLauncher(unittest.TestCase):
         self.assertIn(['NAME', 'com.apple.accessoryd', 'com.apple.accessoryd.mach', '1'], lines)
         self.assertIn(['ARG', 'com.apple.nehelper', '/usr/libexec/com.apple.nehelper'], lines)
         self.assertIn(['ARG', 'com.apple.configd', '-d'], lines)
-        self.assertIn('libRuntimeCarPlayPairing.dylib', raw['com.apple.carkitd']['EnvironmentVariables']['DYLD_INSERT_LIBRARIES'])
-        self.assertIn('libRuntimeCarPlaySession.dylib', raw['com.apple.airplayd']['EnvironmentVariables']['DYLD_INSERT_LIBRARIES'])
-        self.assertNotIn('libRuntimeVideo.dylib', raw['com.apple.airplayd']['EnvironmentVariables']['DYLD_INSERT_LIBRARIES'])
+        for label in ('com.apple.carkitd', 'com.apple.wifid', 'com.apple.airplayd',
+                      'com.apple.coreaccessories.ACCCarPlayService'):
+            self.assertNotIn('DYLD_INSERT_LIBRARIES', raw[label].get('EnvironmentVariables', {}))
         self.assertEqual(raw['com.apple.extensionkitservice']['EnvironmentVariables']['XPC_SERVICE_NAME'], 'com.apple.extensionkitservice')
         self.assertNotIn('RUNTIME_TRUST_ALL', str(raw))
 

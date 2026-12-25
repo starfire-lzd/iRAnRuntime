@@ -13,6 +13,55 @@ KERNEL = ROOT / 'app/src/main/cpp/kernel'
 
 
 class HostLinkBluetoothTest(unittest.TestCase):
+    def test_bluetooth_device_owners_and_access_mode(self):
+        source = (KERNEL / 'bsd.cpp').read_text()
+        start = source.index('  if (!strcmp(host_path, hostlink::kBtDevice)) {')
+        guard = source[start:source.index('  if (!strcmp(host_path, hostlink::kVolumeDevice))', start)]
+        harness = r'''
+#include <cassert>
+#include <cstring>
+#include <fcntl.h>
+namespace d { enum { EACCES_=13, EPERM_=1 }; }
+namespace Sys { static int fail(int error) { return -error; } }
+static const char *g_exe_path;
+static int opens, open_flags;
+namespace hostlink {
+static const char *kBtDevice = "/dev/idroid-bt";
+static int bt_open(int flags) { ++opens; open_flags = flags; return 42; }
+}
+static int host(int result) { return result; }
+static int device_open(const char *host_path, int lflags) {
+'''
+        runner = r'''
+return -2;
+}
+int main() {
+    for (const char *owner : {"/usr/local/bin/runtime-services",
+            "/usr/local/bin/runtime-acc-transport", "/usr/sbin/bluetoothd"}) {
+        g_exe_path = owner;
+        int before = opens;
+        assert(device_open("/dev/idroid-bt", O_RDWR) == 42);
+        assert(opens == before + 1 && open_flags == 0);
+        assert(device_open("/dev/idroid-bt", O_RDWR | O_CLOEXEC) == 42);
+        assert(opens == before + 2 && open_flags == O_CLOEXEC);
+        assert(device_open("/dev/idroid-bt", O_RDONLY) == -d::EACCES_);
+        assert(device_open("/dev/idroid-bt", O_WRONLY) == -d::EACCES_);
+        assert(opens == before + 2);
+    }
+    g_exe_path = "/Applications/Plain.app/Plain";
+    int before = opens;
+    assert(device_open("/dev/idroid-bt", O_RDWR) == -d::EPERM_);
+    assert(device_open("/dev/idroid-bt", O_RDONLY) == -d::EACCES_);
+    assert(opens == before);
+}
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            code, program = work / 'owner.cpp', work / 'owner'
+            code.write_text('#include <initializer_list>\n' + harness + guard + runner)
+            subprocess.run(['c++', '-std=c++17', str(code), '-o', str(program)], check=True)
+            subprocess.run([str(program)], check=True, timeout=5)
+
     def test_private_socket_and_explicit_tcp_streams(self):
         source = (KERNEL / 'hostlink/bluetooth.cpp').read_text()
         relay = source[source.index('void* bt_main('):source.index('\n}  // namespace')]

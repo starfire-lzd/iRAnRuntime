@@ -21,6 +21,8 @@ RuntimeManager 为该进程加入 CarPlay 触控和模板场景桥：
 
 独立探针使用 `--probe-app BUNDLE [DYLIB_PATH]` 启动已登记应用，或使用 `--probe-exec PATH [ARG...]` 执行诊断程序。前者可指定仅注入目标应用的绝对路径动态库；后者继承环境并跳过 SceneHost 自动启动。两者均使用同一固件与补充声明，测试根目录须部署 RuntimeServices。
 
+`--probe-app` 先异步完成应用目录的原生注册，再启动目标应用；等待期间继续处理 Bootstrap 请求。注册或启动失败返回 126，并沿统一退出路径回收服务。
+
 ### 应用目录同步
 
 RuntimeSceneHost 在控制连接建立及安装、更新、卸载后发送 `RB_SYNC_CATALOG`（5238）。请求使用 `RB_HOST`，Bundle ID 指定本次变更应用，空 Bundle ID 同步完整目录。Android 先原子提交 `runtime-users.json` 和待注销标识列表 `runtime-removed.json`，PID 1 按请求读取，不轮询目录文件。

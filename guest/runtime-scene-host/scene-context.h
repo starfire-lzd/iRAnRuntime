@@ -9,10 +9,22 @@
 - (BOOL)isKeyboardLayer;
 - (BOOL)isKeyboardProxyLayer;
 - (uint64_t)renderID;
+- (double)level;
 - (uint32_t)contextID;
 - (uint32_t)contextId;
 - (void)setContextId:(uint32_t)value;
 @end
+
+static inline NSArray *runtimeSceneContentLayers(id scene) {
+    NSMutableArray *content = [NSMutableArray array];
+    for (NSObject *layer in [[scene layerManager] layers]) {
+        if ([layer isKeyboardLayer] || [layer isKeyboardProxyLayer] || ![layer contextID]) continue;
+        NSUInteger index = 0;
+        while (index < content.count && [(NSObject *)content[index] level] <= [layer level]) index++;
+        [content insertObject:layer atIndex:index];
+    }
+    return content;
+}
 
 static inline uint32_t runtimeSceneContentContext(id scene, uint32_t current,
                                                   NSMapTable *contentRenderIDs) {

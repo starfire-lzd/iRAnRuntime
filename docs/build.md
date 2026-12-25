@@ -74,3 +74,37 @@ Guest IPC 提供 `runtime_ipc`（arm64）和 `runtime_ipc_arm64e` 两个 CMake �
 RuntimeManager 是 Guest PID 1，链接 XPC 静态库的 Bootstrap 端，读取 `/System/Library/xpc/launchd.plist` 与 `/usr/local/share/runtime/providers.plist`。自研服务模块由同一任务 `dev.iosruntime.services` 的独立 RuntimeServices 进程承载，PID 1 不链接其业务实现。
 
 单独构建使用 `./gradlew :app:buildRuntimeManager :app:buildRuntimeServices`。两个程序均为已签名的 arm64 文件，共用 XPC 归档，RuntimeServices 另链接 IPC。Release 从 runtime-manifest.json 和 runtime-files 下的 RTD 文件释放 Guest 资源。Debug 额外提供诊断程序及正式 Manager、Services 的副本。
+
+## 苹果资源一键准备
+
+新 checkout 在仓库根目录运行：
+
+```sh
+python3 scripts/prepare-resources.py
+./gradlew :app:assembleDebug
+```
+
+准备脚本自动构建宿主 fwprep，下载固定的 `iPhone14,7 / 24B156` IPSW，提取 OS 与 Cryptex 资源，处理整套 arm64e 共享缓存和设备树，再生成 `local/firmware/root/` 与 `local/carplay/`。依赖 Python 3、curl、Go、cgo 和 macOS 命令行开发工具；不需要连接设备，不调用 Android 版 ikernel。
+
+下载由 [download-firmware.py](../scripts/download-firmware.py) 完成，默认使用脚本中固定的苹果官方下载地址，原始 IPSW、镜像和续传文件留在 `local/firmware/downloads/`。准备过程还需要提取后的系统资源及临时空间，建议至少预留 35 GB。固件下载中断后重跑会续传 `.ipsw.part`；提取或缓存处理失败会清理临时产物，保留正式资源。共享缓存每次都从原始镜像提取后处理，避免对已重定位的缓存重复操作。
+
+已有正式资源时，显式指定 `--replace` 才会在准备成功后替换根目录和 CarPlay 资源。下载文件、GPU 目录和其他本地输入不受影响：
+
+```sh
+python3 scripts/prepare-resources.py --replace
+```
+
+已有同版 IPSW 或镜像时可以跳过下载；镜像目录需同时包含 BuildManifest.plist、两份 `.dmg.aea` 和设备树：
+
+```sh
+python3 scripts/prepare-resources.py --ipsw /path/to/Restore.ipsw
+python3 scripts/prepare-resources.py --images /path/to/downloads
+```
+
+更换下载源时，用 `--url URL` 指定同版 IPSW 地址。`--output DIR` 可将 `firmware/root/`、`firmware/downloads/` 和 `carplay/` 放到另一个父目录；标准 Gradle 构建使用默认的 `local/` 布局。
+
+### 资源范围
+
+[OS 清单](../scripts/firmware/os-paths.txt)和 [Cryptex 清单](../scripts/firmware/cryptex-paths.txt)声明需要的系统程序、框架资源、字体、国际化、音频调音数据、HID 插件、服务启动声明及 WebKit 扩展。fwprep 的 `extract -paths FILE IMAGE DEST` 按卷内相对路径一次遍历提取，目录项包含整棵子树，文件项保留原路径及执行权限。准备脚本将 CarPlay 桌面、网络与电源管理组件以及桌面框架资源分配到打包工具读取的 `local/carplay/` 布局。
+
+GPU 驱动和工具链按[依赖说明](dependencies.md)准备；GPU 源码与自研 Guest 程序仍由各自构建任务处理。苹果资源准备不包含用户 IPA、用户数据和设备采集文件。固件及派生资源保持 Git 忽略，不随源码提交。

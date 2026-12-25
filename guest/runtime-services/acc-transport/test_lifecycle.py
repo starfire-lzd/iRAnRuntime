@@ -50,7 +50,11 @@ int main(void) {
             int fds[2]; if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds)) return 1;
             peer = fds[0];
             if (runtime_acc_start() || runtime_acc_start()) return 2;
-            write(fds[1], "abc", 3);
+            HL_BluetoothPeer metadata = {.magic=HL_BLUETOOTH_MAGIC, .address=0x123456789abc};
+            uint8_t packet[HL_BLUETOOTH_PEER_MIN_BYTES + 3];
+            hl_write_BluetoothPeer(packet, sizeof packet, &metadata);
+            memcpy(packet + HL_BLUETOOTH_PEER_MIN_BYTES, "abc", 3);
+            write(fds[1], packet, sizeof packet);
             for (int i = 0; i < 200 && atomic_load(&received) < (round + 1) * 3; ++i) usleep(10000);
             if (atomic_load(&received) != (round + 1) * 3) return 3;
             if (round == 0) {
@@ -65,7 +69,8 @@ int main(void) {
                     if (active < 0) break;
                     usleep(10000);
                 }
-                write(fds[1], "xyz", 3);
+                memcpy(packet + HL_BLUETOOTH_PEER_MIN_BYTES, "xyz", 3);
+                write(fds[1], packet, sizeof packet);
                 for (int i = 0; i < 200 && atomic_load(&received) < 6; ++i) usleep(10000);
                 if (atomic_load(&received) != 6) return 6;
                 atomic_store(&received, 3);
@@ -81,8 +86,11 @@ int main(void) {
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / 'test.m').write_text(harness)
-            subprocess.run(['clang', '-fobjc-arc', '-fblocks', '-Wall', '-Wextra', '-Werror',
-                            str(root / 'test.m'), '-framework', 'Foundation', '-o', str(root / 'test')], check=True)
+            protocol = root / 'protocol.o'
+            subprocess.run(['clang', '-c', str(source.parents[2] / '../app/src/main/cpp/kernel/hostlink/protocol.c'),
+                            '-o', str(protocol)], check=True)
+            subprocess.run(['clang', '-fobjc-arc' , '-fblocks', '-Wall', '-Wextra', '-Werror',
+                            str(root / 'test.m'), str(protocol), '-framework', 'Foundation', '-o', str(root / 'test')], check=True)
             subprocess.run([str(root / 'test')], check=True, timeout=15)
 
 

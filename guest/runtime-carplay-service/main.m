@@ -40,25 +40,7 @@ static id rt_serviceListener(id self, SEL _cmd) {
 }
 
 static IMP rt_original_resume;
-static IMP rt_original_accept;
-static BOOL rt_accept(id self, SEL _cmd, id listener, id connection) {
-    rt_log([NSString stringWithFormat:@"shouldAccept delegate=%@ connection=%@",
-            NSStringFromClass([self class]), connection]);
-    BOOL accepted = ((BOOL (*)(id, SEL, id, id))rt_original_accept)(self, _cmd, listener, connection);
-    rt_log([NSString stringWithFormat:@"shouldAccept result=%d", accepted]);
-    return accepted;
-}
 static void rt_resume(id self, SEL _cmd) {
-    id delegate = nil;
-    @try { delegate = [self valueForKey:@"delegate"]; } @catch (NSException *e) { (void)e; }
-    rt_log([NSString stringWithFormat:@"resume listener=%@ delegate=%@", self, delegate]);
-    Class delegateClass = [delegate class];
-    SEL acceptSelector = NSSelectorFromString(@"listener:shouldAcceptNewConnection:");
-    Method accept = delegateClass ? class_getInstanceMethod(delegateClass, acceptSelector) : NULL;
-    if (accept && !rt_original_accept) {
-        rt_original_accept = method_setImplementation(accept, (IMP)rt_accept);
-        rt_log([NSString stringWithFormat:@"hooked shouldAccept on %@", NSStringFromClass(delegateClass)]);
-    }
     ((void (*)(id, SEL))rt_original_resume)(self, _cmd);
     rt_log(@"listener resumed; running dispatch main");
     dispatch_main();

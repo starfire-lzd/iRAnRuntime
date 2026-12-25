@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #import <Foundation/Foundation.h>
 #import "control.h"
+#import "remote-alert.h"
 #import "scene-layout.h"
 #import "scene-lifecycle.h"
 #import "scene-context.h"
@@ -236,6 +237,59 @@ static int dismissInterstitialOverlayForExperiment(void) {
 @property(nonatomic) BOOL hitTestsAsOpaque;
 @end
 
+@interface RuntimeSceneLayerGroup : CALayer
+@property(nonatomic) uint32_t contextId;
+@property(nonatomic, strong) NSMutableDictionary<NSNumber *, CALayer *> *contextLayers;
+- (void)synchronizeLayers:(NSArray *)layers primaryContext:(uint32_t)context;
+@end
+
+@implementation RuntimeSceneLayerGroup
+- (void)setContextId:(uint32_t)context {
+    if (_contextId == context) return;
+    _contextId = context;
+    CALayer *layer = [NSClassFromString(@"CALayerHost") layer];
+    layer.contextId = context;
+    layer.hitTestsAsOpaque = NO;
+    self.contextLayers = context ? [NSMutableDictionary dictionaryWithObject:layer forKey:@(context)] :
+                                  [NSMutableDictionary dictionary];
+    self.sublayers = context ? @[layer] : @[];
+    [self setNeedsLayout];
+}
+- (void)synchronizeLayers:(NSArray *)layers primaryContext:(uint32_t)context {
+    NSMutableDictionary *next = [NSMutableDictionary dictionary];
+    NSMutableArray *ordered = [NSMutableArray array];
+    for (id nativeLayer in layers) {
+        NSNumber *key = @([nativeLayer contextID]);
+        CALayer *layer = self.contextLayers[key];
+        if (!layer) {
+            layer = [NSClassFromString(@"CALayerHost") layer];
+            layer.contextId = key.unsignedIntValue;
+            layer.hitTestsAsOpaque = NO;
+        }
+        next[key] = layer;
+        [ordered addObject:layer];
+    }
+    _contextId = context;
+    self.contextLayers = next;
+    self.sublayers = ordered;
+    [self setNeedsLayout];
+}
+- (void)layoutSublayers {
+    [super layoutSublayers];
+    for (CALayer *layer in self.sublayers) layer.frame = self.bounds;
+}
+@end
+
+static void synchronizeSceneLayers(CALayer *layer, id scene, NSMapTable *contentRenderIDs) {
+    if (![layer isKindOfClass:RuntimeSceneLayerGroup.class] || !scene) return;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    uint32_t context = runtimeSceneContentContext(scene, layer.contextId, contentRenderIDs);
+    [(RuntimeSceneLayerGroup *)layer synchronizeLayers:runtimeSceneContentLayers(scene) primaryContext:context];
+    [CATransaction commit];
+    [CATransaction flush];
+}
+
 @protocol FBProcessManagerObserver <NSObject>
 - (void)processManager:(id)manager didAddProcess:(id<SceneClientProcess>)process;
 - (void)processManager:(id)manager didRemoveProcess:(id<SceneClientProcess>)process;
@@ -282,6 +336,7 @@ static int dismissInterstitialOverlayForExperiment(void) {
 @property(nonatomic) uint32_t secondaryGeneration;
 @property(nonatomic, strong) CALayer *hostLayer;
 @property(nonatomic, strong) id systemShellService;
+@property(nonatomic, strong) id remoteAlertManager;
 @property(nonatomic, strong) id<RuntimeLayoutPublishing> continuityPublisher;
 @property(nonatomic, strong) id sensorMode;
 @property(nonatomic) pid_t owner;
@@ -514,10 +569,25 @@ static void showLayerForPID(RuntimeSceneHost *host, pid_t pid) {
         for (NSNumber *key in self.scenesByPID) {
             if (self.scenesByPID[key] != scene || key.intValue != self.owner) continue;
             uint32_t current = [self.layersByPID[key] contextId];
-            if (runtimeSceneContentContext(scene, current, self.contentRenderIDs) != current)
+            uint32_t selected = runtimeSceneContentContext(scene, current, self.contentRenderIDs);
+            for (id layer in [manager layers])
+                sceneLog("RuntimeSceneHost foreground scene layer pid=%d class=%s renderID=%llu contextID=%u "
+                         "level=%.3f keyboard=%d proxy=%d current=%u selected=%u currentSelected=%d\n",
+                         key.intValue, class_getName(object_getClass(layer)),
+                         (unsigned long long)[layer renderID], [layer contextID], [(NSObject *)layer level],
+                         [layer isKeyboardLayer], [layer isKeyboardProxyLayer], current, selected,
+                         [layer contextID] == selected);
+            if (selected != current)
                 attachForegroundLayer(self, key.intValue, self.foregroundApp.generation, 0);
+            synchronizeSceneLayers(self.layersByPID[key], scene, self.contentRenderIDs);
             break;
         }
+        for (NSNumber *key in self.dashboardScenesByPID)
+            if (self.dashboardScenesByPID[key] == scene)
+                synchronizeSceneLayers(self.dashboardLayersByPID[key], scene, self.contentRenderIDs);
+        for (NSNumber *key in self.clusterScenesByPID)
+            if (self.clusterScenesByPID[key] == scene)
+                synchronizeSceneLayers(self.clusterLayersByPID[key], scene, self.contentRenderIDs);
         RuntimeDisplayScene *slot = self.pendingSecondary.scene == scene ? self.pendingSecondary :
             self.secondary.scene == scene ? self.secondary :
             self.pendingCarPlay.scene == scene ? self.pendingCarPlay :
@@ -528,10 +598,11 @@ static void showLayerForPID(RuntimeSceneHost *host, pid_t pid) {
             return;
         }
         uint32_t context = runtimeSceneContentContext(scene, slot.layer.contextId, self.contentRenderIDs);
-        if (context) {
+        if (slot.layer) {
             [CATransaction begin];
             [CATransaction setDisableActions:YES];
             BOOL changed = runtimeBindSceneContext(slot.layer, context);
+            synchronizeSceneLayers(slot.layer, scene, self.contentRenderIDs);
             [CATransaction commit];
             [CATransaction flush];
             if (changed) sceneLog("RuntimeSceneHost secondary refreshed pid=%d context=%u\n", slot.process.pid, context);
@@ -881,7 +952,7 @@ static void showLayerForPID(RuntimeSceneHost *host, pid_t pid) {
         ![hostClass instancesRespondToSelector:@selector(setContextId:)])
         return ENOTSUP;
     if (!existingLayer) {
-        CALayer *layer = [hostClass layer];
+        CALayer *layer = [RuntimeSceneLayerGroup layer];
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
         layer.frame = self.root.bounds;
@@ -908,6 +979,8 @@ static void showLayerForPID(RuntimeSceneHost *host, pid_t pid) {
         if (preview)
             [self.primaryRoot addSublayer:existingLayer];
     }
+    synchronizeSceneLayers(map[@(peer)], cluster ? self.clusterScenesByPID[@(peer)] :
+                           self.dashboardScenesByPID[@(peer)], self.contentRenderIDs);
     if (preview) {
         for (NSNumber *key in self.layersByPID)
             self.layersByPID[key].hidden = YES;
@@ -960,7 +1033,7 @@ static void showLayerForPID(RuntimeSceneHost *host, pid_t pid) {
     }
 
     if (!existingLayer) {
-        CALayer *layer = [hostClass layer];
+        CALayer *layer = [RuntimeSceneLayerGroup layer];
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
         layer.frame = self.root.bounds;
@@ -999,6 +1072,7 @@ static void showLayerForPID(RuntimeSceneHost *host, pid_t pid) {
         sceneLog("RuntimeSceneHost requested sensor %s assertion=%s\n", [[mode description] UTF8String], [[self.sensorMode description] UTF8String]);
     }
     id activeScene = self.scenesByPID[@(peer)] ?: self.foregroundScene;
+    synchronizeSceneLayers(self.layersByPID[@(peer)], activeScene, self.contentRenderIDs);
     [activeScene ui_setHitTestsAsOpaque:YES];
     self.lastCommit = commit;
     uint32_t parentCommit = self.context.commitId;
@@ -1550,11 +1624,11 @@ static void attachSecondaryScene(RuntimeSceneHost *host, RuntimeDisplayScene *sl
         if (error) { failSecondaryScene(host, slot, error); return; }
     }
     CGFloat scale = [(id<SceneDisplayConfiguration>)slot.displayConfiguration pointScale];
-    Class hostClass = NSClassFromString(@"CALayerHost");
-    CALayer *layer = [hostClass layer];
+    CALayer *layer = [RuntimeSceneLayerGroup layer];
     if (!layer) { failSecondaryScene(host, slot, ENOTSUP); return; }
     layer.bounds = CGRectMake(0, 0, slot.pixelSize.width / scale, slot.pixelSize.height / scale);
     layer.contextId = contextID;
+    synchronizeSceneLayers(layer, slot.scene, host.contentRenderIDs);
     layer.hitTestsAsOpaque = NO;
     slot.layer = layer;
     RuntimeDisplayScene *previous;
@@ -2261,7 +2335,8 @@ static BOOL configureSystemShell(void) {
             },
             @"com.apple.frontboard.layout-monitor": @{},
             @"com.apple.frontboard.system-service": @{},
-            @"com.apple.uis.applicationSupportService": @{}
+            @"com.apple.uis.applicationSupportService": @{},
+            @"com.apple.springboard.remote-alert-service": @{}
         }
     }};
     NSData *data = [NSJSONSerialization dataWithJSONObject:domains
@@ -2347,6 +2422,11 @@ int main(int argc, char **argv) {
         });
         __attribute__((objc_precise_lifetime)) id domain = initializeNativeWorkspace(host);
         if (!domain) return 1;
+        host.remoteAlertManager = runtime_remote_alert_start();
+        if (!host.remoteAlertManager) {
+            sceneLog("RuntimeSceneHost remote alert server unavailable\n");
+            return 1;
+        }
         dlopen("/System/Library/PrivateFrameworks/KeyboardArbiter.framework/KeyboardArbiter", RTLD_NOW);
         // UIKit owns the keyboard workspace and pairs it with the application scene.
         id keyboardWorkspace = [NSClassFromString(@"_UIKeyboardInputSceneWorkspace") sharedInstance];

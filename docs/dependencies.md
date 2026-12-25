@@ -18,9 +18,11 @@ GPU 源码查找优先级为 `IDROID_GPU_SRC`、`local.properties` 的 `gpu.src.
 
 Go 与 cgo 用于构建机的固件资源准备工具 `fwprep`，正式 APK 的 IPA 导入由 Android Host 进程内实现，不依赖 Go 可执行程序。`tools/fwprep/cmd/runtime-ipa` 及其 Go 单元测试保留为开发参考，可在 `tools/fwprep` 目录运行 `go test ./cmd/runtime-ipa`。Android 版 `fwprep` 仅用于独立固件探针，不随 APK 打包。
 
-## 当前限制
+## 苹果资源准备
 
-- 无线桌面及其系统资源仍是必需本地输入。用户 IPA 在设备内安装，不参与 APK 构建。
+执行 `python3 scripts/prepare-resources.py` 自动下载固定版本固件，并准备系统根目录与无线桌面资源；参数、空间需求和替换行为见[一键准备说明](build.md#苹果资源一键准备)。资源范围由 `scripts/firmware/` 的卷内路径清单维护。 固定来源为苹果官方 iPhone14,7 的 iOS 27.2.1 / 24B156 IPSW，下载地址记录在 `scripts/download-firmware.py`；苹果系统组件受其原有许可约束，仅在本机保存，供 Guest 系统资源和无线桌面使用。
+
+- 用户 IPA 在设备内安装，不参与 APK 构建。
 - 首次准备根目录时核对 `registry.bin`、已准备的 arm64e 共享缓存、ICU、`usr/share/langid`、FontServices、CoreUI、HID 插件和匹配的 reims 图形 bundle。固件目录应保留 dyld 和服务程序的执行权限。私有输入与设备日志留在本地。
 
 ## 原生 IOHID 和虚拟音频插件

@@ -3,6 +3,7 @@ import gzip
 import importlib.util
 import json
 import os
+import plistlib
 from pathlib import Path
 import tempfile
 import unittest
@@ -13,6 +14,116 @@ spec.loader.exec_module(packager)
 
 
 class RuntimeAssetPackaging(unittest.TestCase):
+    def test_old_cryptex_tree_is_packaged_on_preboot_without_changing_firmware(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            original = 'System/Cryptexes/OS'
+            destination = 'private/preboot/Cryptexes/OS'
+            firmware = root / 'firmware'
+            content = firmware / original
+            content.mkdir(parents=True)
+            executable = content / 'System/Library/Example'
+            executable.parent.mkdir(parents=True)
+            executable.write_bytes(b'cryptex executable')
+            executable.chmod(0o755)
+            sources = {original: content}
+            sources.update({path.relative_to(firmware).as_posix(): path for path in content.rglob('*')})
+            packager.normalize_cryptex_layout(sources, root / 'staging')
+            output = root / 'assets'
+            output.mkdir()
+            packager.package_files(sources, output)
+            entries = json.loads((output / 'runtime-manifest.json').read_text())
+            self.assertEqual(entries[original]['kind'], 'link')
+            self.assertEqual(entries[original]['target'], '../../private/preboot/Cryptexes/OS')
+            self.assertEqual(entries[destination]['kind'], 'directory')
+            relative = destination + '/System/Library/Example'
+            self.assertEqual(entries[relative]['mode'], 0o755)
+            self.assertEqual(gzip.decompress((output / 'runtime-files' / packager.asset_path(relative)).read_bytes()),
+                             b'cryptex executable')
+            self.assertFalse(any(path.startswith(original + '/') for path in entries))
+            self.assertEqual(sources[relative], executable)
+            self.assertTrue(content.is_dir() and not content.is_symlink())
+            self.assertEqual(executable.read_bytes(), b'cryptex executable')
+            self.assertFalse((firmware / destination).exists())
+
+    def test_preboot_cryptex_layout_is_preserved(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            firmware = root / 'firmware'
+            original = 'System/Cryptexes/OS'
+            destination = 'private/preboot/Cryptexes/OS'
+            content = firmware / destination
+            content.mkdir(parents=True)
+            (content / 'payload').write_bytes(b'native layout')
+            link = firmware / original
+            link.parent.mkdir(parents=True)
+            link.symlink_to('../../private/preboot/Cryptexes/OS')
+            sources = {original: link, destination: content, destination + '/payload': content / 'payload'}
+            before = sources.copy()
+            packager.normalize_cryptex_layout(sources, root / 'staging')
+            self.assertEqual(sources, before)
+            self.assertFalse((root / 'staging').exists())
+            output = root / 'assets'
+            output.mkdir()
+            packager.package_files(sources, output)
+            entries = json.loads((output / 'runtime-manifest.json').read_text())
+            self.assertEqual(entries[original]['target'], os.readlink(link))
+            self.assertEqual(gzip.decompress((output / 'runtime-files' /
+                packager.asset_path(destination + '/payload')).read_bytes()), b'native layout')
+
+    def test_browser_engine_extension_points_are_packaged_without_framework_metadata(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            sources = {}
+            for name, point in (
+                    ('WebContent', 'webcontent'), ('EnhancedWebContent', 'webcontent'),
+                    ('GPU', 'rendering'), ('Networking', 'networking'), ('Other', 'unrelated')):
+                relative = f'System/Library/ExtensionKit/Extensions/{name}.appex/Info.plist'
+                path = root / 'firmware' / relative
+                path.parent.mkdir(parents=True)
+                identifier = ('com.example.other' if point == 'unrelated' else
+                              'com.apple.web-browser-engine.' + point)
+                path.write_bytes(plistlib.dumps({'CFBundleSupportedPlatforms': ['iPhoneOS'],
+                    'DTPlatformName': 'iphoneos', 'CFBundleVersion': 'extension-version',
+                    'EXAppExtensionAttributes': {'EXExtensionPointIdentifier': identifier}}))
+                sources[relative] = path
+            packager.add_browser_engine_metadata(sources, root / 'staging')
+            output = root / 'assets'
+            output.mkdir()
+            packager.package_files(sources, output)
+            relative = 'System/Library/Frameworks/BrowserEngineKit.framework/Info.plist'
+            payload = output / 'runtime-files' / packager.asset_path(relative)
+            info = plistlib.loads(gzip.decompress(payload.read_bytes()))
+            self.assertEqual(info['CFBundleIdentifier'], 'com.apple.BrowserEngineKit')
+            self.assertEqual(info['CFBundleExecutable'], 'BrowserEngineKit')
+            self.assertEqual(info['CFBundlePackageType'], 'FMWK')
+            self.assertEqual(info['CFBundleSupportedPlatforms'], ['iPhoneOS'])
+            self.assertEqual(info['DTPlatformName'], 'iphoneos')
+            self.assertNotIn('CFBundleVersion', info)
+            points = {'com.apple.web-browser-engine.' + suffix for suffix in ('webcontent', 'rendering', 'networking')}
+            self.assertEqual(info['NSExtensionSDK'], {
+                point: {'EXExtensionPointIsPublic': True, 'NSExtension': {
+                    'NSExtensionPointIdentifier': point, 'NSExtensionAttributes': {
+                        'NSExtensionPointName': point, 'NSExtensionPointVersion': '1.0'}}} for point in points})
+            self.assertEqual(sources[relative], root / 'staging' / relative)
+            before = sources[relative].stat().st_mtime_ns
+            packager.add_browser_engine_metadata(sources, root / 'staging')
+            self.assertEqual(sources[relative].stat().st_mtime_ns, before)
+
+    def test_existing_browser_engine_framework_metadata_is_preserved(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            relative = 'System/Library/Frameworks/BrowserEngineKit.framework/Info.plist'
+            original = root / 'original.plist'
+            content = plistlib.dumps({'CFBundleIdentifier': 'com.apple.BrowserEngineKit',
+                                     'NSExtensionSDK': {'original': {'Custom': True}}})
+            original.write_bytes(content)
+            sources = {relative: original}
+            packager.add_browser_engine_metadata(sources, root / 'staging')
+            self.assertEqual(sources, {relative: original})
+            self.assertEqual(original.read_bytes(), content)
+            self.assertFalse((root / 'staging').exists())
+
     def test_system_extension_links_are_packaged_as_directories(self):
         with tempfile.TemporaryDirectory() as folder:
             firmware = Path(folder) / 'firmware'
@@ -113,6 +224,10 @@ class RuntimeAssetPackaging(unittest.TestCase):
             firmware, services, output, staging = [repo / name for name in ('firmware', 'services', 'output', 'staging')]
             for root in (firmware, services, output, staging):
                 root.mkdir()
+            extension_info = firmware / 'System/Library/ExtensionKit/Extensions/WebContent.appex/Info.plist'
+            extension_info.parent.mkdir(parents=True)
+            extension_info.write_bytes(plistlib.dumps({'EXAppExtensionAttributes': {
+                'EXExtensionPointIdentifier': 'com.apple.web-browser-engine.webcontent'}}))
             declarations = {'LaunchDaemons': [{'Label': 'system.example', 'ProgramArguments': ['/usr/libexec/example', '-d'],
                 'UserName': 'mobile', 'EnvironmentVariables': {'Example': 'value'},
                 'MachServices': {'system.example': {'ResetAtClose': True}}}]}
@@ -206,9 +321,18 @@ class RuntimeAssetPackaging(unittest.TestCase):
                 packager.main()
             autofill = 'System/Library/PrivateFrameworks/AutoFillUI.framework/'
             self.assertEqual(plistlib.loads(read_asset(autofill + 'ABAutoCompleteMappings.plist')), {'Mappings': []})
+            browser = plistlib.loads(read_asset('System/Library/Frameworks/BrowserEngineKit.framework/Info.plist'))
+            self.assertEqual(browser['NSExtensionSDK'], {'com.apple.web-browser-engine.webcontent': {
+                'EXExtensionPointIsPublic': True, 'NSExtension': {
+                    'NSExtensionPointIdentifier': 'com.apple.web-browser-engine.webcontent',
+                    'NSExtensionAttributes': {'NSExtensionPointName': 'com.apple.web-browser-engine.webcontent',
+                                            'NSExtensionPointVersion': '1.0'}}}})
+            self.assertNotIn('CFBundleSupportedPlatforms', browser)
+            self.assertNotIn('DTPlatformName', browser)
             preferences = 'private/var/mobile/Library/Preferences/'
             self.assertEqual(plistlib.loads(read_asset(preferences + 'com.apple.assistant.backedup.plist'))['Session Language'], 'zh-CN')
             entries = json.loads((output / 'runtime-manifest.json').read_text())
+            self.assertIn('private/preboot', entries)
             self.assertEqual(read_asset('System/Library/xpc/launchd.plist'), raw_launchd)
             self.assertEqual(read_asset('usr/local/share/runtime/providers.plist'), raw_provider)
             self.assertEqual(read_asset('Applications/CarPlay.app/Info.plist'), raw_info)
@@ -231,7 +355,9 @@ class RuntimeAssetPackaging(unittest.TestCase):
                 self.assertNotIn(relative, entries)
                 self.assertFalse((output / 'runtime-files' / packager.asset_path(relative)).exists())
             self.assertEqual(read_asset('usr/lib/system/libsystem_kernel.dylib'), b'native system library')
-            self.assertEqual(read_asset('System/Cryptexes/OS/System/Library/Caches/com.apple.dyld/idroid-cpu'), b'prepared cpu cache')
+            self.assertEqual(read_asset('private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld/idroid-cpu'), b'prepared cpu cache')
+            self.assertEqual(entries['System/Cryptexes/OS']['kind'], 'link')
+            self.assertEqual(entries['System/Cryptexes/OS']['target'], '../../private/preboot/Cryptexes/OS')
             managed = 'private/var/Managed Preferences/mobile/com.apple.assistant.support.plist'
             self.assertNotIn('seed', entries[managed])
             self.assertEqual(plistlib.loads(read_asset(managed)), {
@@ -392,6 +518,52 @@ public class Check {
             return tuple(map(int, result.stdout.strip().split(':')))
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('fixture asset failure', result.stderr)
+
+    def test_upgrade_moves_cryptex_directory_to_link_without_deleting_new_target(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            assets, base = root / 'assets', root / 'runtime'
+            self.assets(assets)
+            manifest = assets / 'runtime-manifest.json'
+            entries = json.loads(manifest.read_text())
+            metadata = dict(mode=0o755, mtime=1700000000000000000)
+            old_root = 'System/Cryptexes/OS'
+            old_file = old_root + '/System/Library/fixture'
+            seed = 'private/var/mobile/Library/Preferences/kept'
+
+            def add_file(path, content, seeded=False):
+                entries[path] = dict(metadata, kind='file', size=len(content))
+                if seeded: entries[path]['seed'] = True
+                payload = assets / 'runtime-files' / packager.asset_path(path)
+                payload.parent.mkdir(parents=True, exist_ok=True)
+                payload.write_bytes(gzip.compress(content))
+
+            for path in ('System', 'System/Cryptexes', old_root,
+                         old_root + '/System', old_root + '/System/Library', 'retired-user-directory'):
+                entries[path] = dict(metadata, kind='directory')
+            add_file(old_file, b'old cryptex')
+            add_file(seed, b'seed', True)
+            manifest.write_text(json.dumps(entries))
+            self.install(base, assets)
+            (base / 'root' / seed).write_bytes(b'user preference')
+            unmanaged = base / 'root/retired-user-directory/user-file'
+            unmanaged.write_bytes(b'user file')
+            for path in tuple(entries):
+                if path == old_root or path.startswith(old_root + '/') or path in (seed, 'retired-user-directory'):
+                    del entries[path]
+            new_root = 'private/preboot/Cryptexes/OS'
+            for path in ('private', 'private/preboot', 'private/preboot/Cryptexes', new_root,
+                         new_root + '/System', new_root + '/System/Library'):
+                entries[path] = dict(metadata, kind='directory')
+            add_file(new_root + '/System/Library/fixture', b'new cryptex')
+            entries[old_root] = dict(metadata, kind='link', target='../../private/preboot/Cryptexes/OS')
+            manifest.write_text(json.dumps(entries))
+            self.install(base, assets, stamp=101)
+            self.assertTrue((base / 'root' / old_root).is_symlink())
+            self.assertEqual((base / 'root' / old_file).read_bytes(), b'new cryptex')
+            self.assertEqual((base / 'root' / new_root / 'System/Library/fixture').read_bytes(), b'new cryptex')
+            self.assertEqual((base / 'root' / seed).read_bytes(), b'user preference')
+            self.assertEqual(unmanaged.read_bytes(), b'user file')
 
     def test_upgrade_replaces_extension_link_before_writing_children(self):
         with tempfile.TemporaryDirectory() as folder:

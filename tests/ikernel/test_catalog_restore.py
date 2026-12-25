@@ -11,7 +11,7 @@ JAVA = Path(__file__).resolve().parents[2] / 'app/src/main/java/dev/iosruntime/i
 
 @unittest.skipUnless(shutil.which('javac') and shutil.which('java'), '需要 JDK')
 class CatalogRestoreTest(unittest.TestCase):
-    def test_initial_target_precedes_other_apps_and_reconnect_checks_all(self):
+    def test_initial_launch_and_reconnect_wait_for_full_catalog(self):
         source = (JAVA / 'AppManager.java').read_text()
         restore = source[source.index('    void restore('):source.index('    private void synchronize(')]
         test = r'''
@@ -48,9 +48,9 @@ RESTORE
         }
     }
     public static void main(String[] args) throws Exception {
-        new Check().check("A", false, "A", "ready", "all");
+        new Check().check("A", false, "all", "ready");
         new Check().check(null, false, "all", "ready");
-        new Check().check("A", true, "A", "failed");
+        new Check().check("A", true, "all", "failed");
     }
 }
 '''.replace('RESTORE', restore)

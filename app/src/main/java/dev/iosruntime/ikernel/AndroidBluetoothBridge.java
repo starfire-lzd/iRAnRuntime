@@ -93,7 +93,7 @@ final class AndroidBluetoothBridge implements HostDevice {
                     endpoint.close();
                     break;
                 }
-                Log.i(TAG, "Incoming RFCOMM listening service=" + SERVICE_NAME);
+                Log.i(TAG, "Incoming RFCOMM listening service=" + SERVICE_NAME + " endpoint=" + endpoint);
                 logBonded(adapter);
                 while (!stopped) {
                     BluetoothSocket socket = endpoint.accept();
@@ -179,6 +179,14 @@ final class AndroidBluetoothBridge implements HostDevice {
         }
     }
 
+    private static void writePeer(OutputStream hostOut, String address) throws IOException {
+        HostLinkProtocol.BluetoothPeer peer = new HostLinkProtocol.BluetoothPeer();
+        peer.magic = HostLinkProtocol.BLUETOOTH_MAGIC;
+        peer.address = Long.parseLong(address.replace(":", ""), 16);
+        hostOut.write(HostLinkProtocol.writeBluetoothPeer(peer));
+        hostOut.flush();
+    }
+
     private void sessionLoop(RfcommSession session) {
         BluetoothSocket socket = session.socket;
         long received = 0, sent = 0;
@@ -213,6 +221,7 @@ final class AndroidBluetoothBridge implements HostDevice {
             OutputStream rfcommOut = closeable.getOutputStream();
             InputStream hostIn = link.getInputStream();
             OutputStream hostOut = link.getOutputStream();
+            writePeer(hostOut, socket.getRemoteDevice().getAddress());
             down = new Thread(() -> {
                 byte[] buffer = new byte[4096];
                 long count = 0;

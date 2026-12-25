@@ -11,6 +11,38 @@ void hl_put_uint(uint8_t *data, uint64_t value, size_t bytes) {
     for (size_t i = 0; i < bytes; ++i) data[i] = (uint8_t)(value >> (8 * i));
 }
 
+size_t hl_size_BluetoothPeer(const HL_BluetoothPeer *value) {
+    if (!value) return 0;
+    size_t size = 0;
+    if (value->magic != 1346520137) return 0;
+    size += 4;
+    size += 8;
+    return size;
+}
+
+size_t hl_read_BluetoothPeer(const uint8_t *data, size_t length, HL_BluetoothPeer *value) {
+    if (!data || !value) return 0;
+    size_t position = 0;
+    if (4 > length - position) return 0;
+    value->magic = (uint32_t)hl_get_uint(data + position, 4);
+    position += 4;
+    if (8 > length - position) return 0;
+    value->address = (uint64_t)hl_get_uint(data + position, 8);
+    position += 8;
+    return hl_size_BluetoothPeer(value) == position ? position : 0;
+}
+
+size_t hl_write_BluetoothPeer(uint8_t *data, size_t capacity, const HL_BluetoothPeer *value) {
+    size_t size = hl_size_BluetoothPeer(value);
+    if (!data || !size || size > capacity) return 0;
+    size_t position = 0;
+    hl_put_uint(data + position, (uint64_t)value->magic, 4);
+    position += 4;
+    hl_put_uint(data + position, (uint64_t)value->address, 8);
+    position += 8;
+    return position;
+}
+
 size_t hl_size_BatteryReport(const HL_BatteryReport *value) {
     if (!value) return 0;
     size_t size = 0;

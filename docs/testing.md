@@ -12,6 +12,12 @@
 | [视频端口与传输](video-service.md#隔离协议探针) | `bash tests/video/build-probe.sh` 构建隔离探针，`python3 -m unittest discover -s tests/video -v` 验证宿主传输 | 分别检查端口、描述符、帧编号和像素步幅 |
 | 车载交互 | 从 APK 进入无线桌面，操作真实接收端 | 分别核对连接、场景、视频帧和触控回传 |
 
+`python3 tests/ikernel/test_sharing_service.py` 在 macOS 使用真实 NSXPC 匿名连接验证配对卡片事务的 64 位参数、提示通道可用性、独占、重复请求、断开释放和停止清理。它不注册宿主系统的 Mach 服务。设备端从正式无线入口连接 MacPlay，核对原生 carkitd 的 prox-card 请求完成，再分别检查 RemoteAlert、用户确认和车载会话。
+
+`python3 tests/ikernel/test_remote_alert_presenter.py` 验证原生 presenter 就绪和 Android 已显示的双向确认、失败回收与连接失效。`python3 tests/ikernel/test_prompt_overlay.py` 执行 PromptLink 的请求编号、队列取消、替换连接和停止清理逻辑。设备验收需手动授予悬浮窗权限，返回 Android 桌面后从真实接收端发起连接；核对卡片可见、按钮结果回传、关闭后不遗留窗口，以及原生 RemoteAlert 的 activate/deactivate/invalidate 记录。
+
+`python3 tests/ikernel/test_acc_stream_lifecycle.py` 和 `python3 guest/runtime-services/acc-transport/test_lifecycle.py` 使用实际读线程、socketpair 与模拟原生客户端，验证连接元数据分片、真实远端地址、首包、断开重连和旧回调隔离。`test_bluetooth_peer.py` 验证 Android 转发只将首部写入 HostLink，不写入 RFCOMM。独立 `tools/ikernel/iap2-probe.py` 同样使用连接首部，调用时必须通过 `--peer-address` 指定该配件实际代表的蓝牙地址；正式功能不依赖此探针。
+
 ## 内核线程与连接回归
 
 `python3 -m unittest discover -s tests/ikernel -p test_kernel_thread_defaults.py -v` 检查 pthread 注册结构的紧凑布局、信号入口的 errno 保存、sigwait 消费与等待重试、sigpending 对宿主及线程和进程待处理信号的合并、线程 CPU/核簇分配，以及 CPU/TSD 跳板的指令编码和分支。用例同时编译 `pthread_defaults`、`sigwait` 和 `cpunumber` 三个 iPhoneOS 探针，产物在 `build/kernel-thread-tests/`。`tests/abi/check.sh xnu` 对照 macOS 的默认 mutex 策略和线程栈位置；Guest 探针实际运行需单独记录设备结果。
@@ -101,6 +107,8 @@ cargo test -p reims-vgpu --no-default-features --features testkit a_region_buffe
 `--probe-app BUNDLE [DYLIB_PATH]` 按正式目录启动应用，可将绝对路径诊断动态库仅注入目标应用。`--probe-exec PATH [ARG...]` 继承诊断环境运行独立程序，不自动启动 SceneHost。Render 探针通过 `IOSRUNTIME_PROVIDERS_PLIST` 指定测试声明，`IOSRUNTIME_PROBE_PROGRAM` 和 `IOSRUNTIME_PROBE_ARGS_JSON` 指定程序及参数；这些输入不改变 APK 的正式启动路径。
 
 `test_probe_catalog.py` 检查普通应用目录及探针服务部署入口，`test_runtime_firmware.py` 检查固件声明解析和名称归属。`tests/ikernel/test-trust-service.sh DEVICE_ROOT` 构建 RuntimeServices 与原生 SecTrust 客户端，依赖前台 Android 证书桥和已准备的固件根目录；验证结果写入本机 `build/trust-service-strict.*`。DNS 与 Trust 的并发、单模块重启及宿主退出恢复还需分别记录真实客户端响应与 Guest PID，不能用宿主模块测试代替。
+
+`python3 tests/ikernel/test_manager_probe_start.py` 编译执行 RuntimeManager 的事件循环，替换进程和 Mach 端点，检查 `--probe-app` 等待目录注册期间仍处理 Bootstrap、注册成功后启动一次，以及注册或启动失败时的退出状态和服务回收。该宿主回归不启动设备。
 
 
 `run-carplay.sh` 准备或复用 `/data/local/tmp` 基线并运行服务探针；`run-carplay-desktop.sh` 复用该基线，推送桌面资源并运行显示或无线专项。`test-backboard.sh` 负责专项隔离目录、补充服务声明和捕获；这些脚本拥有独立于 APK 服务的运行环境。它们会修改设备测试目录、启动进程及占用硬件，桌面脚本还会停止 APK 和已有 GPU/显示中继。专项结果不能用于证明 APK 在干净设备上能独立启动。
@@ -255,3 +263,16 @@ unzip -p build/music/RuntimeMusic.ipa '*/original-a.wav' > build/music/track.wav
 ```
 
 网页 HTTPS 探针可通过 TextProbe 的 `TEXT_PROBE_WEB_URL=https://example.com` 环境变量加载在线页。等待 `TextProbe HTTPS result` 返回 URL、标题和正文，同时核对设备画面及 RuntimeTrust 证书验证结果。
+
+
+## 苹果资源准备
+
+```sh
+python3 -m unittest discover -s tests/ikernel -p test_firmware_download.py
+python3 -m unittest discover -s tests/ikernel -p test_prepare_resources.py
+(cd tools/fwprep && ./with-apfs.sh test -run 'TestExtract(Path|Arguments|SelectedFile)' .)
+```
+
+下载测试用小型 IPSW 和本机 HTTP 服务验证 CLI 下载、Range 续传、HTTP 失败、已有归档复用及版本拒绝。资源准备测试用替代的提取进程验证两卷目录映射、WebKit 链接、缓存与注册表处理顺序、失败保留旧资源和替换范围。fwprep 测试验证卷内路径筛选、单文件提取和执行权限。以上宿主测试不访问设备或下载完整固件。
+
+真实固件准备使用 `python3 scripts/prepare-resources.py --output build/resource-preparation`，输出独立于标准 `local/` 输入；完整流程与参数见[构建说明](build.md#苹果资源一键准备)。准备成功只证明苹果资源已生成，APK 编译、安装与设备功能按各自入口验收。

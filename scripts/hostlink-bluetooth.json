@@ -1,0 +1,21 @@
+{
+  "constants": {
+    "HL_BLUETOOTH_MAGIC": 1346520137
+  },
+  "messages": [
+    {
+      "name": "BluetoothPeer",
+      "fields": [
+        {
+          "name": "magic",
+          "type": "u32",
+          "equal": 1346520137
+        },
+        {
+          "name": "address",
+          "type": "u64"
+        }
+      ]
+    }
+  ]
+}

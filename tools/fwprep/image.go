@@ -4,6 +4,7 @@ package main
 
 import (
 	"encoding/binary"
+	"flag"
 	"fmt"
 	"io"
 	"io/fs"
@@ -582,20 +583,95 @@ func unixMode(m fs.FileMode) fs.FileMode {
 	return m.Perm() | (m & (fs.ModeSetuid | fs.ModeSetgid | fs.ModeSticky))
 }
 
-func extractCmd(args []string) error {
-	if len(args) < 2 {
-		usage()
+type extractArgs struct {
+	image, dest, from, paths string
+}
+
+func parseExtractArgs(args []string) (extractArgs, error) {
+	fl := flag.NewFlagSet("extract", flag.ContinueOnError)
+	paths := fl.String("paths", "", "file listing volume-relative paths to extract")
+	if err := fl.Parse(args); err != nil {
+		return extractArgs{}, err
 	}
-	img, err := openImage(args[0])
+	if fl.NArg() < 2 || fl.NArg() > 3 || (*paths != "" && fl.NArg() != 2) {
+		return extractArgs{}, fmt.Errorf("usage: fwprep extract [-paths FILE] IMAGE DEST [PATH]")
+	}
+	return extractArgs{fl.Arg(0), fl.Arg(1), fl.Arg(2), *paths}, nil
+}
+
+func readExtractPaths(name string) ([]string, error) {
+	b, err := os.ReadFile(name)
+	if err != nil {
+		return nil, err
+	}
+	var paths []string
+	for _, line := range strings.Split(string(b), "\n") {
+		path := strings.TrimSpace(line)
+		if path == "" {
+			continue
+		}
+		if !fs.ValidPath(path) || path == "." {
+			return nil, fmt.Errorf("invalid volume-relative path %q", path)
+		}
+		paths = append(paths, path)
+	}
+	if len(paths) == 0 {
+		return nil, fmt.Errorf("no paths in %s", name)
+	}
+	return paths, nil
+}
+
+// selectedEntries retains selected trees and the ancestors needed to reach them.
+func selectedEntries(paths []string) entryFilter {
+	return func(dir string, entries []apfs.Entry) []apfs.Entry {
+		selected := entries[:0]
+		for _, entry := range entries {
+			name := entry.Name
+			if dir != "" {
+				name = dir + "/" + name
+			}
+			for _, path := range paths {
+				if name == path || strings.HasPrefix(name, path+"/") || strings.HasPrefix(path, name+"/") {
+					selected = append(selected, entry)
+					break
+				}
+			}
+		}
+		return selected
+	}
+}
+
+func extractCmd(args []string) error {
+	parsed, err := parseExtractArgs(args)
+	if err != nil {
+		return err
+	}
+	var paths []string
+	if parsed.paths != "" {
+		paths, err = readExtractPaths(parsed.paths)
+		if err != nil {
+			return err
+		}
+	}
+	img, err := openImage(parsed.image)
 	if err != nil {
 		return err
 	}
 	defer img.Close()
-	from := ""
-	if len(args) > 2 {
-		from = args[2]
+	opts := extractOptions{}
+	if len(paths) != 0 {
+		reader, err := img.reader()
+		if err != nil {
+			return err
+		}
+		for _, path := range paths {
+			if _, err := reader.Lookup(path); err != nil {
+				return fmt.Errorf("%s: %w", path, err)
+			}
+		}
+		opts.filter = selectedEntries(paths)
 	}
-	return extract(img, from, args[1], extractOptions{}, func(files, bytes int64) {
+	return extract(img, parsed.from, parsed.dest, opts, func(files, bytes int64) {
 		fmt.Printf("progress %d files %d bytes\n", files, bytes)
 	})
 }
