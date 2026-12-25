@@ -4,9 +4,15 @@
 #import <unistd.h>
 #import <errno.h>
 
+@interface ICLAppExtensionRecord : NSObject
+- (instancetype)initWithLegacyRecordDictionary:(NSDictionary *)record;
+@end
+
 @protocol RuntimeApplicationWorkspace <NSObject>
 + (id)defaultWorkspace;
 - (NSArray *)allInstalledApplications;
+- (BOOL)registerBuiltinStandaloneExtension:(id)extension personaUniqueStrings:(id)personas
+    operationUUID:(NSUUID *)operation requestContext:(id)context saveObserver:(id)observer registrationError:(NSError **)error;
 - (void)rebuildDatabaseContentForFrameworkAtURL:(NSURL *)url completionHandler:(void (^)(BOOL, NSError *))handler;
 - (BOOL)unregisterApplication:(NSURL *)url;
 - (id)registerContainerizedApplicationWithInfoDictionaries:(NSArray *)records
@@ -212,6 +218,27 @@ int main(int argc, char **argv) {
                 }];
             if (dispatch_semaphore_wait(ready, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)))
                 fprintf(stderr, "RuntimeInstaller framework=%s registration timed out\n", name.UTF8String);
+        }
+    }
+    if (!target) {
+        NSString *directory = @"/System/Library/ExtensionKit/Extensions";
+        for (NSString *name in [NSFileManager.defaultManager contentsOfDirectoryAtPath:directory error:nil]) {
+            if (![name.pathExtension isEqual:@"appex"]) continue;
+            NSURL *url = [NSURL fileURLWithPath:[directory stringByAppendingPathComponent:name] isDirectory:YES];
+            id context = [NSClassFromString(@"LSOperationRequestContext") new];
+            [context setValue:@(getuid()) forKey:@"targetUserID"];
+            NSError *error = nil;
+            NSMutableDictionary *info = [[NSDictionary dictionaryWithContentsOfURL:
+                [url URLByAppendingPathComponent:@"Info.plist"]] mutableCopy];
+            if (!info[@"CFBundleIdentifier"]) continue;
+            info[@"Path"] = url.path;
+            info[@"_LSBundlePath"] = url.path;
+            info[@"ApplicationType"] = @"PluginKitPlugin";
+            id record = [[NSClassFromString(@"ICLAppExtensionRecord") alloc] initWithLegacyRecordDictionary:info];
+            BOOL registered = [workspace registerBuiltinStandaloneExtension:record personaUniqueStrings:nil
+                operationUUID:NSUUID.UUID requestContext:context saveObserver:nil registrationError:&error];
+            if (error) NSLog(@"registration error %@",error);
+            fprintf(stderr, "RuntimeInstaller system extension=%s registered=%d\n", name.UTF8String, registered);
         }
     }
     if (!SynchronizeApplications(workspace, catalog, removals)) success = NO;

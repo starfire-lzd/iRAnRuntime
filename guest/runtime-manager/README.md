@@ -30,3 +30,7 @@ PID 1 保留未变应用的 PID，RuntimeBoard 中的代次、场景可见性和
 全量同步时，安装器向原生 LaunchServices 登记系统框架声明的扩展点。应用和所属 `PlugIns/*.appex` 在同一次安装操作中登记。扩展不占用首页的应用条目。原生 pkd 发现扩展后向 RuntimeBoard 请求启动，RuntimeServices 经 `RB_LAUNCH_EXTENSION`（5239）传递宿主 PID 和扩展标识，PID 1 核对请求来源和存活的宿主，按已登记应用目录解析扩展程序。扩展使用独立的 `Library/PlugIns/<标识>` 数据目录，随宿主退出回收。
 
 正式启动由 Host 首次连接发送全量同步请求；独立 Bundle 探针保留自行启动安装器的入口。
+
+## 系统网页扩展
+
+RuntimeInstaller 将系统 ExtensionKit 目录的独立扩展登记到 LaunchServices。RuntimeBoard 加载 ExtensionFoundation 解码原生进程身份，按宿主和实例复用进程句柄。RuntimeManager 为每个新实例分配独立的 Bootstrap 端口，按 PID 返回主服务端点。WebContent、Networking 和 GPU 使用固件的 libXPCService 启动参数和 NSRunLoop。浏览器引擎的前台执行随宿主场景维持，后台工作使用限时扩展额度，挂起状态不增加执行额度。

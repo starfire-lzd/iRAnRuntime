@@ -210,7 +210,8 @@ static bool send_service_info(mach_port_t destination, const char *executable) {
     const char *identifier = xpc_dictionary_get_string(plist, "CFBundleIdentifier");
     xpc_object_t config = xpc_dictionary_get_value(plist, "XPCService");
     const char *type = config ? xpc_dictionary_get_string(config, "ServiceType") : NULL;
-    if (!type && extension && xpc_dictionary_get_value(plist, "NSExtension")) type = "Application";
+    if (!type && extension && (xpc_dictionary_get_value(plist, "NSExtension") ||
+        xpc_dictionary_get_value(plist, "EXAppExtensionAttributes"))) type = "Application";
     bool supported = identifier && type && strlen(identifier) + strlen(type) < 8000;
     if (supported) {
         NativeMessage reply = {0};
@@ -221,8 +222,11 @@ static bool send_service_info(mach_port_t destination, const char *executable) {
         unsigned char *out = put_string(data + 20, "identifier", identifier);
         unsigned char *nested = xpc_field(out, "xpcservice-dict", XPC_DICTIONARY);
         out = put_string(nested + 8, "ServiceType", type);
+        bool view = extension && xpc_dictionary_get_value(plist, "NSExtension");
         if (extension) {
-            out = put_string(out, "RunLoopType", "_UIApplicationMain");
+            out = put_string(out, "RunLoopType", view ? "_UIApplicationMain" : "NSRunLoop");
+        }
+        if (view) {
             unsigned char *services = xpc_field(out, "_AdditionalSubServices", XPC_DICTIONARY);
             out = services + 8;
             const char *names[] = {"apple-extension-service", "viewservice"};
@@ -234,7 +238,7 @@ static bool send_service_info(mach_port_t destination, const char *executable) {
             uint32_t body[] = {(uint32_t)(out - services - 4), 2};
             memcpy(services, body, sizeof body);
         }
-        uint32_t header[] = {(uint32_t)(out - nested - 4), extension ? 3 : 1};
+        uint32_t header[] = {(uint32_t)(out - nested - 4), view ? 3 : extension ? 2 : 1};
         memcpy(nested, header, sizeof header);
         send_native_reply(&reply, data, out, 2);
     }
@@ -306,12 +310,19 @@ bool bootstrap_extension_request(const NativeMessage *message, const Service *se
     return matches_string(message, "name", service->name);
 }
 
-static Service *find_service(Service *services, size_t count, const NativeMessage *message, bool check_in) {
-    for (size_t i = 0; i < count; ++i)
-        if (matches_string(message, "name", services[i].name) ||
-            (!check_in && services[i].lookup_alias && matches_string(message, "name", services[i].lookup_alias)))
-            return &services[i];
-    return NULL;
+static Service *find_service(Service *services, size_t count, const NativeMessage *message, bool check_in,
+                             const mach_msg_audit_trailer_t *audit) {
+    Service *found = NULL;
+    for (size_t i = 0; i < count; ++i) {
+        Service *service = &services[i];
+        if (!matches_string(message, "name", service->name) &&
+            (check_in || !service->lookup_alias || !matches_string(message, "name", service->lookup_alias)))
+            continue;
+        if (audit && service->pid > 0 && audit->msgh_audit.val[5] == (uint32_t)service->pid)
+            return service;
+        if (!found && (!check_in || !service->program)) found = service;
+    }
+    return found;
 }
 
 static void complete_lookups(Service *service, int error) {
@@ -465,7 +476,7 @@ void bootstrap_dispatch(NativeMessage *message, const mach_msg_audit_trailer_t *
     }
     bool check_in = id == BOOTSTRAP_CHECK_IN || id == XPC_SERVICE_CHECK_IN;
     Service *service = (check_in || id == BOOTSTRAP_LOOK_UP || id == XPC_SERVICE_LOOK_UP)
-        ? find_service(services, count, message, check_in) : NULL;
+        ? find_service(services, count, message, check_in, audit) : NULL;
     int error = BOOTSTRAP_UNKNOWN_SERVICE;
     bool owns_service = !check_in || !service || !service->program ||
         (audit && service->pid > 0 && audit->msgh_audit.val[5] == (uint32_t)service->pid);

@@ -16,3 +16,5 @@ int catalog_preserve_running(Application *next, size_t next_count, const Applica
 void catalog_free(Application *entries, size_t count);
 int catalog_resolve_extension(const Application *owner, const char *identifier, Application *out);
 void catalog_release_extension(Application *item);
+
+char *catalog_extension_arguments(const Application *item);

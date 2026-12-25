@@ -13,6 +13,32 @@ spec.loader.exec_module(packager)
 
 
 class RuntimeAssetPackaging(unittest.TestCase):
+    def test_system_extension_links_are_packaged_as_directories(self):
+        with tempfile.TemporaryDirectory() as folder:
+            firmware = Path(folder) / 'firmware'
+            output = Path(folder) / 'assets'
+            output.mkdir()
+            relative = 'System/Library/ExtensionKit/Extensions/WebContentExtension.appex'
+            content = firmware / 'System/Cryptexes/OS' / relative
+            content.mkdir(parents=True)
+            (content / 'Info.plist').write_bytes(b'extension metadata')
+            (content / 'WebContent').write_bytes(b'extension executable')
+            (content / 'WebContent').chmod(0o755)
+            link = firmware / relative
+            link.parent.mkdir(parents=True)
+            for target in (os.path.relpath(content, link.parent), '/' + content.relative_to(firmware).as_posix()):
+                if link.is_symlink(): link.unlink()
+                link.symlink_to(target)
+                sources = {relative: link}
+                packager.expand_system_extensions(sources, firmware)
+                packager.package_files(sources, output)
+                entries = json.loads((output / 'runtime-manifest.json').read_text())
+                self.assertEqual(entries[relative]['kind'], 'directory')
+                self.assertEqual(entries[relative + '/Info.plist']['kind'], 'file')
+                self.assertEqual(entries[relative + '/WebContent']['mode'], 0o755)
+                self.assertTrue(link.is_symlink())
+                self.assertEqual((content / 'Info.plist').read_bytes(), b'extension metadata')
+
     def test_unchanged_files_are_not_recompressed_and_updates_replace_payload(self):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)
@@ -366,6 +392,37 @@ public class Check {
             return tuple(map(int, result.stdout.strip().split(':')))
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('fixture asset failure', result.stderr)
+
+    def test_upgrade_replaces_extension_link_before_writing_children(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            assets, base = root / 'assets', root / 'runtime'
+            self.assets(assets)
+            self.install(base, assets)
+            extension = 'System/Library/ExtensionKit/Extensions/WebContentExtension.appex'
+            original = base / 'root/System/Cryptexes/OS/WebContentExtension.appex'
+            original.mkdir(parents=True)
+            (original / 'Info.plist').write_bytes(b'original cryptex')
+            link = base / 'root' / extension
+            link.parent.mkdir(parents=True)
+            link.symlink_to(original)
+            manifest = assets / 'runtime-manifest.json'
+            entries = json.loads(manifest.read_text())
+            metadata = dict(mode=0o755, mtime=1700000000000000000)
+            entries[extension + '/Info.plist'] = dict(metadata, kind='file', size=8)
+            entries[extension] = dict(metadata, kind='directory')
+            payload = assets / 'runtime-files' / packager.asset_path(extension + '/Info.plist')
+            payload.parent.mkdir(parents=True)
+            payload.write_bytes(gzip.compress(b'expanded'))
+            manifest.write_text(json.dumps(entries))
+            previous = base / 'runtime-manifest.json'
+            old = json.loads(previous.read_text())
+            old[extension] = dict(metadata, kind='link', target=str(original))
+            previous.write_text(json.dumps(old))
+            self.install(base, assets, stamp=101)
+            self.assertFalse(link.is_symlink())
+            self.assertEqual((link / 'Info.plist').read_bytes(), b'expanded')
+            self.assertEqual((original / 'Info.plist').read_bytes(), b'original cryptex')
 
     def test_successful_same_apk_skips_manifest_and_file_scan_and_repair_restores(self):
         with tempfile.TemporaryDirectory() as directory:

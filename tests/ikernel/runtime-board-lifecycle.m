@@ -15,7 +15,7 @@
 @end
 static NSMutableArray<FakeListener *> *listeners;
 static NSMutableArray<dispatch_block_t> *timeouts;
-static unsigned opens, closes, loads;
+static unsigned opens, closes, boardLoads, extensionLoads;
 static dispatch_queue_t timeoutQueue;
 
 static RuntimeXpcListener *testListenerStart(const char *name, const char *label,
@@ -42,7 +42,13 @@ static void testListenerStop(RuntimeXpcListener *listener) {
     });
     closes++;
 }
-static void *testDlopen(const char *path, int flags) { (void)path; (void)flags; loads++; return (void *)1; }
+static void *testDlopen(const char *path, int flags) {
+    (void)flags;
+    if (strstr(path, "RunningBoardServices.framework/")) boardLoads++;
+    else if (strstr(path, "ExtensionFoundation.framework/")) extensionLoads++;
+    else return NULL;
+    return (void *)1;
+}
 static int testRBCall(int op, RBRecord *record, mach_port_t events) { (void)op; (void)record; (void)events; return 0; }
 static kern_return_t testMachMsg(mach_msg_header_t *header, mach_msg_option_t options,
         mach_msg_size_t sendSize, mach_msg_size_t receiveSize, mach_port_name_t receiveName,
@@ -61,7 +67,15 @@ static void testAfter(dispatch_time_t when, dispatch_queue_t queue, dispatch_blo
 + (id)tokenFromXPCConnection:(xpc_connection_t)peer { (void)peer; return [self new]; }
 - (pid_t)pid { return 10; }
 @end
+@interface FakeDomainAttribute : NSObject
+@property(nonatomic, copy) NSString *domain;
+@property(nonatomic, copy) NSString *name;
+@end
+@implementation FakeDomainAttribute
+@end
+
 static Class testClassFromString(NSString *name) {
+    if ([name isEqual:@"RBSDomainAttribute"]) return FakeDomainAttribute.class;
     return [name isEqual:@"BSAuditToken"] ? FakeAuditToken.class : NSClassFromString(name);
 }
 #define runtime_xpc_listener_start testListenerStart
@@ -86,6 +100,18 @@ static Class testClassFromString(NSString *name) {
 
 int main(void) {
     @autoreleasepool {
+        FakeDomainAttribute *attribute = [FakeDomainAttribute new];
+        attribute.domain = @"com.apple.browserenginekit";
+        attribute.name = @"Foreground";
+        assert(executionPolicy(@[attribute]) == 0);
+        attribute.name = @"Background";
+        assert(executionPolicy(@[attribute]) == RB_EXTENSION);
+        attribute.name = @"Suspended";
+        assert(executionPolicy(@[attribute]) == 0);
+        attribute.domain = @"com.apple.extensionkit";
+        attribute.name = @"HandleMessage";
+        assert(executionPolicy(@[attribute]) == RB_EXTENSION);
+
         listeners = [NSMutableArray array];
         timeouts = [NSMutableArray array];
         assert(runtime_board_start() == 0 && opens == 1);
@@ -110,7 +136,7 @@ int main(void) {
         assert(closes == 1 && !peer && !handles && !launchReplies && !launchTimeouts && !boardQueue);
         runtime_board_stop();
         assert(closes == 1);
-        assert(runtime_board_start() == 0 && opens == 2 && loads == 1);
+        assert(runtime_board_start() == 0 && opens == 2 && boardLoads == 1 && extensionLoads == 1);
         FakeListener *second = listeners.lastObject;
         assert(first != second && first.queue != second.queue);
         dispatch_sync(boardQueue, ^{

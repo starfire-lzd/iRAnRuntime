@@ -9,6 +9,8 @@ import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.util.Iterator;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.zip.GZIPInputStream;
 
 /** Releases the files owned by the APK while retaining guest application Data. */
@@ -59,6 +61,22 @@ final class RuntimeAssets {
         JSONObject current = new JSONObject(bundled);
         JSONObject previous = installedFile.isFile()
                 ? new JSONObject(new String(Files.readAllBytes(installedFile.toPath()), StandardCharsets.UTF_8)) : new JSONObject();
+        ArrayList<String> directories = new ArrayList<>();
+        Iterator<String> directoryPaths = current.keys();
+        while (directoryPaths.hasNext()) {
+            String path = directoryPaths.next();
+            if ("directory".equals(current.getJSONObject(path).getString("kind"))) directories.add(path);
+        }
+        Collections.sort(directories);
+        for (String path : directories) {
+            checkInterrupted();
+            JSONObject entry = current.getJSONObject(path);
+            Path destination = new File(root, path).toPath();
+            if (entry.optBoolean("seed", false) && Files.exists(destination, LinkOption.NOFOLLOW_LINKS)) continue;
+            if (Files.exists(destination, LinkOption.NOFOLLOW_LINKS)
+                    && !Files.isDirectory(destination, LinkOption.NOFOLLOW_LINKS)) Files.delete(destination);
+            Files.createDirectories(destination);
+        }
         int copied = 0;
         byte[] buffer = new byte[256 * 1024];
         Iterator<String> paths = current.keys();

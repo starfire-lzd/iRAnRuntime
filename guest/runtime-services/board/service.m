@@ -19,6 +19,7 @@ static NSMutableDictionary<NSNumber *, NSNumber *> *peerReferences;
 
 static NSMutableDictionary<NSNumber *, NSString *> *viewServices;
 static NSMutableDictionary<NSNumber *, id> *extensionIdentities;
+static NSMutableDictionary<NSNumber *, NSString *> *extensionServices;
 static NSMutableDictionary<NSNumber *, NSNumber *> *extensionHosts;
 static void finishLaunch(NSString *bundle, id handle, int error);
 
@@ -195,6 +196,13 @@ static int attributeOperation(NSObject *attribute) {
         ([name isEqual:@"FinishTaskUninterruptable"] || [name isEqual:@"FinishTaskInterruptable"] ||
          [name isEqual:@"FinishTaskCanSleep"])) return RB_GRANT;
     if ([domain isEqual:@"com.apple.common"] && [name isEqual:@"BasicAngelIPC"]) return 0;
+    if ([domain isEqual:@"com.apple.browserenginekit"]) {
+        // The host scene supplies foreground execution. Only background work needs a timed grant.
+        if ([name isEqual:@"Foreground"] || [name isEqual:@"Suspended"]) return 0;
+        if ([name isEqual:@"Background"]) return RB_EXTENSION;
+    }
+    if ([domain isEqual:@"com.apple.extensionkit"] &&
+        ([name isEqual:@"BackgroundAppExtension"] || [name isEqual:@"HandleMessage"])) return RB_EXTENSION;
     if ([domain isEqual:@"com.apple.uikit"] && [name isEqual:@"ViewService-ExtensionSession"]) return RB_VIEW_SERVICE;
     if ([domain isEqual:@"com.apple.UIKit.KeyboardManagement.xpc"] && [name isEqual:@"Arbiter"]) return 0;
     if ([domain isEqual:@"com.apple.pagein-prefetching"] && [name isEqual:@"LaunchPrefetch"]) return RB_PREFETCH;
@@ -562,6 +570,7 @@ static void publishChange(RBRecord record) {
         [observedHandles removeObjectForKey:pid];
         [viewServices removeObjectForKey:pid];
         [extensionIdentities removeObjectForKey:pid];
+        [extensionServices removeObjectForKey:pid];
         [extensionHosts removeObjectForKey:pid];
         [generations removeObjectForKey:pid];
     }
@@ -626,7 +635,7 @@ extern kern_return_t bootstrap_look_up(mach_port_t, const char *, mach_port_t *)
 // the same listener. Publish both when the child handshakes, before UIKit
 // registers its domains. The host receives only the identifiers it requested.
 static NSDictionary *viewEndpoints(NSNumber *pid, NSSet *requested) {
-    NSString *service = viewServices[pid];
+    NSString *service = extensionServices[pid] ?: viewServices[pid];
     if (!service) return nil;
     NSMutableSet *identifiers = [NSMutableSet setWithObjects:service, @"com.apple.frontboard.workspace-service", nil];
     if (requested) [identifiers intersectSet:requested];
@@ -659,7 +668,9 @@ static void sendResponse(xpc_connection_t peer, xpc_object_t reply, id value, in
             [encoder encodeObject:value forKey:@"return-value"];
         if (!error && value && launchContext && extensionHosts[@([value pid])]) {
             NSSet *requested = [launchContext managedEndpointLaunchIdentifiers];
-            NSDictionary *endpoints = requested.count ? viewEndpoints(@([value pid]), requested) : nil;
+            NSNumber *child = @([value pid]);
+            NSDictionary *endpoints = extensionServices[child] ? viewEndpoints(child, nil) :
+                (requested.count ? viewEndpoints(child, requested) : nil);
             if (endpoints) [encoder encodeDictionary:endpoints forKey:@"managed-endpoint-by-launch-identifier"];
         }
         if (!error && value && [[launchContext attributes] count]) {
@@ -995,6 +1006,7 @@ static void handleRequest(xpc_connection_t peer, xpc_object_t message) {
         id target = [(NSObject *)launchContext identity];
         NSString *bundle = applicationIdentifier(target);
         BOOL sceneHost = !rb_call(RB_QUERY, &host, 0) && host.pid == pid.intValue;
+        id extension = [target respondsToSelector:@selector(extensionIdentity)] ? [target extensionIdentity] : nil;
         for (NSNumber *child in extensionIdentities) {
             if (![extensionHosts[child] isEqual:pid] && !sceneHost) continue;
             if ([extensionIdentities[child] isEqual:target]) {
@@ -1006,13 +1018,13 @@ static void handleRequest(xpc_connection_t peer, xpc_object_t message) {
             sendResponse(peer, reply, value, 0, launchContext);
             return;
         }
-        if ([processPath(pid.intValue) isEqual:@"/usr/libexec/pkd"] && target) {
-            id extension = [target respondsToSelector:@selector(extensionIdentity)] ? [target extensionIdentity] : nil;
+        BOOL broker = [processPath(pid.intValue) isEqual:@"/usr/libexec/pkd"];
+        if ((broker || extension) && target) {
             NSString *identifier = [launchContext bundleIdentifier];
             if (!identifier && [extension respondsToSelector:@selector(bundleIdentifier)]) identifier = [extension bundleIdentifier];
             if (!identifier && [target respondsToSelector:@selector(xpcServiceIdentifier)])
                 identifier = [target xpcServiceIdentifier];
-            pid_t hostPID = [launchContext hostPid];
+            pid_t hostPID = broker ? [launchContext hostPid] : pid.intValue;
             RBRecord child = {.pid = hostPID};
             if (![identifier isKindOfClass:NSString.class] || !identifier.length ||
                 ![identifier getCString:child.bundle maxLength:sizeof child.bundle encoding:NSUTF8StringEncoding]) error = EINVAL;
@@ -1020,6 +1032,7 @@ static void handleRequest(xpc_connection_t peer, xpc_object_t message) {
                 NSNumber *key = @(child.pid);
                 viewServices[key] = [identifier stringByAppendingString:@".viewservice"];
                 extensionIdentities[key] = target;
+                if (!broker) extensionServices[key] = identifier;
                 extensionHosts[key] = @(hostPID);
                 value = handles[key];
                 if (!value && reply) {
@@ -1106,6 +1119,7 @@ int runtime_board_start(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         framework = dlopen("/System/Library/PrivateFrameworks/RunningBoardServices.framework/RunningBoardServices", RTLD_NOW);
+        dlopen("/System/Library/Frameworks/ExtensionFoundation.framework/ExtensionFoundation", RTLD_NOW);
     });
     if (!framework) return ENOENT;
     handles = [NSMutableDictionary dictionary];
@@ -1116,6 +1130,7 @@ int runtime_board_start(void) {
     launchReplies = [NSMutableDictionary dictionary];
     viewServices = [NSMutableDictionary dictionary];
     extensionIdentities = [NSMutableDictionary dictionary];
+    extensionServices = [NSMutableDictionary dictionary];
     extensionHosts = [NSMutableDictionary dictionary];
     launchTimeouts = [NSMutableDictionary dictionary];
     subscriptions = [NSMutableArray array];
@@ -1166,6 +1181,7 @@ void runtime_board_stop(void) {
         launchReplies = nil;
         viewServices = nil;
         extensionIdentities = nil;
+        extensionServices = nil;
         extensionHosts = nil;
         savedEndowments = nil;
         for (id key in executionGrants.allKeys) revokeExecution(key);

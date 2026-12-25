@@ -51,6 +51,23 @@ def package_files(sources, output):
     print(f'Runtime assets: {len(entries)} entries, {compressed} files refreshed', flush=True)
 
 
+def expand_system_extensions(sources, firmware):
+    prefix = 'System/Library/ExtensionKit/Extensions/'
+    for relative, source in tuple(sources.items()):
+        if not relative.startswith(prefix) or '/' in relative[len(prefix):] or not relative.endswith('.appex'):
+            continue
+        if not source.is_symlink():
+            continue
+        target = Path(os.readlink(source))
+        directory = firmware / target.relative_to('/') if target.is_absolute() else source.parent / target
+        directory = directory.resolve(strict=True)
+        sources[relative] = directory
+        for base, directories, files in os.walk(directory):
+            for name in directories + files:
+                path = Path(base) / name
+                sources[(Path(relative) / path.relative_to(directory)).as_posix()] = path
+
+
 def main():
     repo = Path(__file__).resolve().parents[1]
     firmware, services, output, staging = map(Path, sys.argv[1:5])
@@ -75,6 +92,12 @@ def main():
     # startup; the firmware omits it, so backboardd aborts without it.
     hdr = staging / 'System/Library/PrivateFrameworks/HDRProcessing.framework'
     hdr.mkdir(parents=True, exist_ok=True)
+    # WebCore localizes editing commands through its framework bundle.
+    webcore = staging / 'System/Library/PrivateFrameworks/WebCore.framework'
+    webcore.mkdir(parents=True, exist_ok=True)
+    (webcore / 'Info.plist').write_bytes(plistlib.dumps({
+        'CFBundleIdentifier': 'com.apple.WebCore', 'CFBundleName': 'WebCore',
+        'CFBundlePackageType': 'FMWK', 'CFBundleDevelopmentRegion': 'en'}))
     fwprep = repo / 'build/host/fwprep'
     subprocess.run([fwprep, 'wifi', '-root', staging], check=True)
     subprocess.run([fwprep, 'locale', '-root', staging, '-languages', 'zh-Hans-CN,en',
@@ -108,6 +131,7 @@ def main():
     # Android routes Bluetooth output. The iOS HAL plug-in retries bluetoothd continuously.
     add_tree(firmware, exclude=('usr/local', 'usr/libexec/MobileGestaltHelper',
                                 'System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver'))
+    expand_system_extensions(sources, firmware)
     add_tree(desktop / 'resources')
     # The trimmed firmware has no contact autofill database. AutoFillUI requires
     # the mapping table even for ordinary text fields.
@@ -149,6 +173,8 @@ def main():
         sources['private/var/mobile/Library/Preferences/' + name] = render / name
     sources['usr/local/libexec/runtime-ea-consumer.app/Info.plist'] = repo / 'guest/runtime-ea-consumer/Info.plist'
     sources['System/Library/PrivateFrameworks/HDRProcessing.framework'] = hdr
+    sources['System/Library/PrivateFrameworks/WebCore.framework'] = webcore
+    sources['System/Library/PrivateFrameworks/WebCore.framework/Info.plist'] = webcore / 'Info.plist'
     for name in ('etc', 'var', 'tmp'): sources[name] = staging / name
     for directory in ('private', 'usr'):
         if (staging / directory).exists(): add_tree(staging / directory, directory)

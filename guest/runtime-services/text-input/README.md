@@ -42,7 +42,13 @@ K70 通过首页导入 TextProbe。First 选中 `a😀b` 的 1…3，键盘展�
 
 ### 已知限制
 
-- K70 上 WebContentExtension 和 GPUExtension 的 Info.plist 均可读取。LaunchServices 查询 `com.apple.WebKit.WebContent` 和 `com.apple.WebKit.GPU` 返回 `NSOSStatusErrorDomain Code=-10814`，本地页未产生 DOM 编辑事件。
+- K70 上 TextProbe 的原生 WKWebView 能显示本地 HTML 的单行框、多行框和富文本区。点击单行框后，网页脚本通过 WKScriptMessageHandler 返回目标为 web-input 的 pointerdown 和 focusin 事件。
+
+## 网页输入与在线加载
+
+K70 已验证网页单行框英文按键和中文候选上屏，DOM 返回 input 与选区事件。WebCore.framework 的 bundle 元数据随 APK 提供，供编辑命令的本地化查询使用。
+
+HTTPS 页面使用 TextProbe 的 TEXT_PROBE_WEB_URL 环境变量验证。K70 加载 https://example.com/ 后显示页面，JavaScript 读取的标题为 Example Domain。
 
 ## 固件依据与待验证项
 
