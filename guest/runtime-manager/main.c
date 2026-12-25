@@ -654,19 +654,13 @@ static int launch_extension(RBRecord *request) {
     for (size_t i = 0; i < application_count; ++i)
         if (applications[i].pid == request->pid && request->pid > 0) live = true;
     if (!live) return ESRCH;
-    for (ExtensionChild *child = extensions; child; child = child->next) {
-        if (child->host == request->pid && !strcmp(child->item.bundle, request->bundle)) {
-            request->pid = child->item.pid;
-            return 0;
-        }
-    }
     ExtensionChild *child = calloc(1, sizeof *child);
     if (!child) return ENOMEM;
     int error = ENOENT;
+    bool main_service = false;
     Application *item = &child->item;
     for (size_t i = 0; i < application_count && error == ENOENT; ++i) {
-        size_t prefix = strlen(applications[i].bundle);
-        if (strncmp(applications[i].bundle, request->bundle, prefix) || request->bundle[prefix] != '.') continue;
+        if (applications[i].pid != request->pid) continue;
         error = catalog_resolve_extension(&applications[i], request->bundle, item);
     }
     if (!error) {
@@ -676,8 +670,14 @@ static int launch_extension(RBRecord *request) {
         snprintf(identity, sizeof identity, "__CFBundleIdentifier=%s", item->bundle);
         char *extra[] = {name, identity, "XPC_FLAGS=0x1"};
         char **env = application_environment(item->home, home, fixed, tmp, extra, 3);
+        char *launch = catalog_extension_arguments(item);
+        main_service = launch != NULL;
         char *args[] = {item->app, NULL};
-        error = env ? spawn_managed(&item->pid, args, env, g_manager_port, app_persona) : ENOMEM;
+        char *service_args[] = {item->app, "-LaunchArguments", launch, "-BSServiceDomains",
+                                "{\"XPCService\":{\"Services\":{\"MainService\":{}}}}", NULL};
+        error = env ? spawn_managed(&item->pid, main_service ? service_args : args, env,
+                                    g_manager_port, app_persona) : ENOMEM;
+        free(launch);
         free(env);
     }
     if (error) {
@@ -692,7 +692,7 @@ static int launch_extension(RBRecord *request) {
         child->services[i].pid = item->pid;
     }
     snprintf(child->view_alias, sizeof child->view_alias, "runtime.viewservice.%d", item->pid);
-    child->services[2].lookup_alias = child->view_alias;
+    child->services[main_service ? 0 : 2].lookup_alias = child->view_alias;
     child->host = request->pid;
     for (size_t i = 0; i < application_count; ++i)
         if (applications[i].pid == child->host)
@@ -877,7 +877,7 @@ static void handle_native(NativeMessage *message, mach_msg_size_t capacity,
             if (!bootstrap_extension_request(message, &lookup, caller, caller)) continue;
             for (size_t i = 0; i < count; ++i) {
                 if (services[i].pid != caller || strcmp(services[i].name, "com.apple.runningboard")) continue;
-                bootstrap_dispatch(message, audit, &child->services[2], 1, manager, activate_service);
+                bootstrap_dispatch(message, audit, child->services, 3, manager, activate_service);
                 return;
             }
             continue;

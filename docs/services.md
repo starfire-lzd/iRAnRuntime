@@ -14,7 +14,7 @@
 | [IpaTaskActivity](android-navigation.md) | IPA 独立任务和固定快捷方式 | 文档根页和面板按数据容器 UUID 恢复安装身份，RuntimeService 收到任务移除时经 RuntimeControl 关闭对应手机场景 |
 | RuntimeHomeActivity、NativePanelActivity | Android 主源集，首页、显示、输入与硬件桥 | 首页选择或恢复工作区；面板连接显示、音频、定位、Wi-Fi 和蓝牙桥，确认无线连接 |
 | HostActivity、LiveSurfaceActivity | Android Debug，内核与图形诊断 | 独立探针入口，不参与正常桌面启动 |
-| [RuntimeManager](../guest/runtime-manager/main.c) | Guest 自研，创建进程并管理服务 | 注册 Bootstrap 服务，处理按需启动和退出 |
+| [RuntimeManager](../guest/runtime-manager/main.c) | Guest 自研，创建进程并管理服务 | 注册 Bootstrap 服务，处理按需启动和退出。按宿主和进程实例启动系统 ExtensionKit 扩展，按 PID 分发端口 |
 | [RuntimeServices](../guest/runtime-services/) | 自研服务宿主 | DNS、Trust、RuntimeBoard、MobileGestalt 各自接收 XPC 请求，配对提示和配件传输按设备状态启停 |
 | [TextInputService](../guest/runtime-services/text-input/README.md) | RuntimeServices 内的文本输入子服务 | 使用固件 RTIInputSystemService 监听 com.apple.remote-text-editing-legacy。通过 RuntimeBoard 与 RuntimeSceneHost 确认编辑目标，经 HostLink 交换编辑状态。按屏向 RuntimeSceneHost 登记编辑焦点，重建后通知场景恢复，换屏或面板断开时废弃旧编辑编号和待发操作，删除前清除旧拼写标注，通过 RTI 将组合与确认交给 UIKit |
 | [硬件权限](../guest/runtime-services/permissions/service.m) | RuntimeServices 内的 com.apple.tccd 服务 | 处理 kTCCServiceMotion 和 kTCCServiceMicrophone 的授权预检和请求，核对调用方用途声明与 Android 权限。RuntimeBoard 按硬件状态撤销受影响的执行资格 |

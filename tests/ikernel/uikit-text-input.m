@@ -189,6 +189,15 @@ static void reportClient(UIWindowScene *scene) {
     WKWebView *web = [[WKWebView alloc] initWithFrame:CGRectZero configuration:configuration];
     [web.heightAnchor constraintEqualToConstant:320].active = YES;
     [stack addArrangedSubview:web];
+    NSString *online = NSProcessInfo.processInfo.environment[@"TEXT_PROBE_WEB_URL"];
+    if (online.length) {
+        [web loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:online]]];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+            [web evaluateJavaScript:@"[location.href, document.title, document.body.innerText]"
+                completionHandler:^(id value, NSError *error) { NSLog(@"TextProbe HTTPS result=%@ error=%@", value, error); }];
+        });
+        return;
+    }
     [web loadHTMLString:@"<!doctype html><meta name='viewport' content='width=device-width,initial-scale=1'>"
         "<style>body{font:16px sans-serif}input,textarea,[contenteditable]{box-sizing:border-box;width:100%;margin:8px 0;padding:8px;border:1px solid #888}</style>"
         "<label>Web input<input id='web-input' placeholder='Tap to edit'></label>"

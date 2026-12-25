@@ -11,7 +11,7 @@ static int activate(Service *item, Service *services, size_t count, mach_port_t 
     (void)manager;
     if (!item->pid) ++launches;
     for (size_t i = 0; i < count; ++i)
-        if (services[i].provider == item->provider) services[i].pid = getpid();
+        if (services[i].provider == item->provider && !services[i].pid) services[i].pid = getpid();
     return 0;
 }
 
@@ -132,5 +132,18 @@ int main(void) {
     }
     bootstrap_reset(&services[0]);
     assert(!services[0].backup && !services[0].port);
+    bootstrap_register(&services[0], "shared.extension", "/extension", &services[0], true);
+    bootstrap_register(&services[1], "shared.extension", "/extension", &services[1], true);
+    services[0].pid = getpid();
+    services[1].pid = getpid() + 1;
+    mach_port_t first = request(services, "shared.extension", true, getpid());
+    mach_port_t second = request(services, "shared.extension", true, getpid() + 1);
+    assert(first && second && first != second);
+    assert(request(services, "shared.extension", false, getpid()) == first);
+    assert(request(services, "shared.extension", false, getpid() + 1) == second);
+    bootstrap_reset(&services[0]);
+    assert(!services[0].port && services[1].port == second && services[1].checked_in);
+    assert(request(services, "shared.extension", false, getpid() + 1) == second);
+    bootstrap_reset(&services[1]);
     return 0;
 }

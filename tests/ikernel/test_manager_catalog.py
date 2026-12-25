@@ -90,6 +90,55 @@ int main(int argc, char **argv) {
             executable.touch(mode=0o755)
             self.assertEqual(resolve(), [str(errno.ENOEXEC)])
 
+    def test_system_extension_directory_uses_host_container(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            extensions = base / "Extensions"
+            plugin = extensions / "WebContentExtension.appex"
+            plugin.mkdir(parents=True)
+            executable = plugin / "com.apple.WebKit.WebContent"
+            executable.write_bytes(b"extension")
+            executable.chmod(0o755)
+            metadata = dict(CFBundleIdentifier="com.apple.WebKit.WebContent",
+                            CFBundleExecutable=executable.name,
+                            EXAppExtensionAttributes=dict(EXExtensionPointIdentifier="com.apple.web-browser-engine.webcontent"))
+            (plugin / "Info.plist").write_bytes(plistlib.dumps(metadata))
+            source = base / "system.m"
+            source.write_text(r'''#import "catalog.m"
+#include <assert.h>
+int main(int argc, char **argv) {
+    @autoreleasepool {
+        Application item = {0};
+        NSString *home = [NSString stringWithUTF8String:argv[2]];
+        assert(!resolveExtensionDirectory([NSString stringWithUTF8String:argv[1]],
+            @"com.apple.WebKit.WebContent", home, YES, &item));
+        assert(!strcmp(item.bundle, "com.apple.WebKit.WebContent"));
+        assert(!catalog_extension_arguments(&item));
+        Application system = {.app = "/System/Library/ExtensionKit/Extensions/Worker.appex/Worker",
+                              .bundle = item.bundle};
+        char *encoded = catalog_extension_arguments(&system);
+        assert(encoded);
+        NSData *data = [[NSData alloc] initWithBase64EncodedString:@(encoded) options:0];
+        free(encoded);
+        NSDictionary *args = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        assert([args[@"type"] isEqual:@8]);
+        assert([args[@"serviceName"] isEqual:@(item.bundle)]);
+        assert([@(item.home) isEqual:[home stringByAppendingPathComponent:
+            @"Library/PlugIns/com.apple.WebKit.WebContent"]]);
+        catalog_release_extension(&item);
+        assert(resolveExtensionDirectory([NSString stringWithUTF8String:argv[1]],
+            @"com.apple.WebKit.WebContent", home, NO, &item) == EINVAL);
+        assert(resolveExtensionDirectory([NSString stringWithUTF8String:argv[1]],
+            @"com.apple.WebKit.Missing", home, YES, &item) == ENOENT);
+    }
+    return 0;
+}
+''')
+            program = base / "system"
+            subprocess.run(["xcrun", "clang", "-I", MANAGER, source,
+                            "-framework", "Foundation", "-o", program], check=True)
+            subprocess.run([program, extensions, base / "host-data"], check=True)
+
     def test_empty_installed_and_replaced_records(self):
         with tempfile.TemporaryDirectory() as folder:
             base = Path(folder)

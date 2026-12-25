@@ -67,7 +67,8 @@ cargo test -p reims-vgpu --no-default-features --features testkit a_region_buffe
 
 - 从 Second 单击 Password，先在单框模式完成两轮组合确认。另起一轮，点「Add second password field (paired test)」再分别单击两个密码框。结合录屏、`TextProbe focus`、RTI 会话和各框掩码确认首次点按是否生效。UIKit 手势可能截获触摸，不能单靠 `tap` 计数判断。两个密码框分别统计[即时校验](password-input.md#即时校验)，不记录正文。
 - 点「Prepare First」，样本设置 `a😀b` 并选中 1…3，核对 `TextProbe prepared` 和实际选区。等待输入法显示，不输入时正文应保持不变。用键盘确认替换，再退格至空并重新输入，核对 RuntimeServices PID 与代次不变。
-- 点「Open Web editing sample」，滚动到本地网页。分别在 First、网页单行框和多行框输入 `a😀b`，选中表情，确认 UTF-16 选区 1…3，替换为「好」后应显示 `a好b`，光标在 2。多行框另测换行，在富文本区选中一个单词后用中文候选替换。对照 `TextProbe web` 的目标、焦点、input 和选区事件及画面。若页面未加载，单独记录 WebKit 启动状态。
+- 点「Open Web editing sample」，滚动到本地网页。核对 runtime-manager.log 中同一宿主的 WebContent、GPU 和 Networking 进程及独立 PID。确认页面可见，点击 Web input 后检查脚本返回的 `TextProbe web event=pointerdown` 和 `focusin`，目标均为 `web-input`。
+- 分别在 First、网页单行框和多行框输入 `a😀b`，选中表情，确认 UTF-16 选区 1…3，替换为「好」后应显示 `a好b`，光标在 2。多行框另测换行，在富文本区选中一个单词后用中文候选替换。对照 `TextProbe web` 的目标、焦点、input 和选区事件及画面。若页面未加载，单独记录 WebKit 启动状态。
 - 单屏恢复测试用 TextProbe 和 UIKitProbe。First 输入 1，记录应用与 RuntimeServices 的 PID、代次和会话。仅重启 RuntimeServices，等待新会话，原框继续输入 2 后应显示 12。切到 UIKitProbe，返回 TextProbe 后先不触摸，核对正文、光标和键盘。用密码框复测，只记录掩码数量。点 End editing 后再次重启服务，键盘应保持收起。用 `runtime-scene-host.log` 的 `rebound layer` 和 `runtime-manager.log` 的 `TextInputService validated` 分别核对图层与输入目标。
 - 在主副屏分别建立输入会话，保留未确认组合后切换应用、移除副屏、重连面板、重启 RuntimeServices，每次恢复后仅提交一次新字符。对照各屏编号、RTI 操作和控件最终内容，旧编号不得再发起编辑，已提交操作不得重放。
 
@@ -252,3 +253,5 @@ xcrun --sdk iphoneos clang -target arm64-apple-ios16.0 -fobjc-arc -Wall -Wextra 
 codesign -f -s - build/music/native-audio
 unzip -p build/music/RuntimeMusic.ipa '*/original-a.wav' > build/music/track.wav
 ```
+
+网页 HTTPS 探针可通过 TextProbe 的 `TEXT_PROBE_WEB_URL=https://example.com` 环境变量加载在线页。等待 `TextProbe HTTPS result` 返回 URL、标题和正文，同时核对设备画面及 RuntimeTrust 证书验证结果。
