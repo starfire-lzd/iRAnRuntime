@@ -1,6 +1,6 @@
 # AndroidRuntime
 
-AndroidRuntime 通过 ikernel 在 Android 设备上运行原生 iOS 客体程序。项目包含一个 Gradle 模块 `:app`，Android 包名为 `dev.androidruntime.ikernel`。Debug 和 Release 共用的首页提供已安装应用和无线车载桌面入口。
+AndroidRuntime 通过 ikernel 在 Android 设备上运行原生 iOS 客体程序。项目包含一个 Gradle 模块 `:app`，Android 包名为 `dev.androidruntime.ikernel`。Debug 和 Release 共用的首页提供已安装应用和无线车载桌面入口。本项目参考iDroid的部分实现完成，感谢大佬的牛逼想法
 
 ## 构建和安装
 
