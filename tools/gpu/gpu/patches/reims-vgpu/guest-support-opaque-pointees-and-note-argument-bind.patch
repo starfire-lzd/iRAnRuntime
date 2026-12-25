@@ -1,0 +1,78 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=C3=81d=C3=A1m=20Hidegkuti?= <adam.hidegkuti@gmail.com>
+Date: Fri, 25 Dec 2026 14:43:13 +0800
+Subject: [PATCH] guest: support opaque pointees and note argument bindings in
+ pipeline reflection
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Upstream-Status: Pending
+Source: iDroid 6e72b03ac9772cc225ad05ea156bbb59d97615f8
+Signed-off-by: Ádám Hidegkuti <adam.hidegkuti@gmail.com>
+---
+ guest/bundle/src/RgfxPipelineReflection.mm   | 17 ++++++++++++++---
+ guest/bundle/src/RgfxPipelineReflectionOf.mm |  6 ++++++
+ 2 files changed, 20 insertions(+), 3 deletions(-)
+
+diff --git a/guest/bundle/src/RgfxPipelineReflection.mm b/guest/bundle/src/RgfxPipelineReflection.mm
+index 0a3f80e79f8836e94ccbbc9ea18f5bd924185dbe..15cbd3990aac91fc36dcf59e593783d708e52101 100644
+--- a/guest/bundle/src/RgfxPipelineReflection.mm
++++ b/guest/bundle/src/RgfxPipelineReflection.mm
+@@ -957,18 +957,29 @@ id resource(const RgfxAirNode &n, RgfxAirEntryStage stage, id __strong *info, co
+ 			fail([NSString stringWithFormat:@"a binding of %s was not measured", n.kind.c_str()]);
+ 			return nil;
+ 		}
+-		if (!n.hasAddressSpace || !n.hasTypeSize || !n.hasTypeAlign) {
++		if (!n.hasAddressSpace) {
+ 			fail(@"a buffer of no address space or pointee");
+ 			return nil;
+ 		}
+-		NSUInteger type = MTLDataTypeStruct;
++		// Forward-declared or opaque pointees (e.g. `constant metal::rasterization_rate_map_data *`
++		// or incomplete struct pointers in VFX argument buffers) omit `air.buffer_size` and
++		// `air.buffer_align`. Apple Metal reflects them as MTLDataTypePointer with
++		// elementType = MTLDataTypeNone, dataSize = 0, elementStructType = nil.
++		const bool opaquePointee = !argumentBuffer && n.layout == nullptr &&
++		                           (!n.hasTypeSize || !n.hasTypeAlign) &&
++		                           (n.addressSpace == 1 || n.addressSpace == 2);
++		if (!opaquePointee && (!n.hasTypeSize || !n.hasTypeAlign)) {
++			fail(@"a buffer of no address space or pointee");
++			return nil;
++		}
++		NSUInteger type = opaquePointee ? MTLDataTypeNone : MTLDataTypeStruct;
+ 		uint32_t align = 0;
+ 		id st = nil;
+ 		if (n.layout != nullptr) {
+ 			st = structType(*n.layout, argumentBuffer);
+ 			if (st == nil)
+ 				return nil;
+-		} else if (argumentBuffer || !valueType(n.typeName, type, align)) {
++		} else if (!opaquePointee && (argumentBuffer || !valueType(n.typeName, type, align))) {
+ 			fail([NSString stringWithFormat:@"a buffer of %s was not measured", n.typeName.c_str()]);
+ 			return nil;
+ 		}
+diff --git a/guest/bundle/src/RgfxPipelineReflectionOf.mm b/guest/bundle/src/RgfxPipelineReflectionOf.mm
+index ca097473c554cecac25bf5f46a8f664e6892d21c..795613644b57a2598f81882cc30ada1209e3815f 100644
+--- a/guest/bundle/src/RgfxPipelineReflectionOf.mm
++++ b/guest/bundle/src/RgfxPipelineReflectionOf.mm
+@@ -5,6 +5,8 @@
+ // Apart from RgfxPipelineReflection.mm, which tools/pipeline_reflection_check.mm builds alone.
+ #import "RgfxPipelineReflection.h"
+ 
++#import "RgfxArgumentEncoder.h"
++
+ #import "RgfxFunction.h"
+ #import "RgfxGLFunction.h"
+ #import "RgfxLibrary.h"
+@@ -111,6 +113,10 @@ bool RgfxStageReflectionOf(id<MTLFunction> function, NSString *prefix, const std
+ 	if (!RgfxStageReflectionOfEntry(*module, entry, values.data(), static_cast<uint32_t>(values.size()), prefix,
+ 	                                buffers, out, why, rgfxAppleGPU(f.device), [f rgfxUnspecialised]))
+ 		return false;
++	for (id<MTLBinding> binding in out.bindings) {
++		if (binding.type == MTLBindingTypeBuffer)
++			RgfxNoteArgumentBinding(binding, f);
++	}
+ 	out.pluginReturnData = RgfxGLPluginReturnData(function);
+ 	return true;
+ }

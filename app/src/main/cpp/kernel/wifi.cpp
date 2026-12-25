@@ -10,6 +10,9 @@
 #include "wifi.h"
 #include "network_route.h"
 #include "path.h"
+#include "ipc/descriptor.h"
+#include "ipc/unix.h"
+#include "ipc/transport.h"
 #include <sys/stat.h>
 #include <ctime>
 #include <cstdio>
@@ -34,6 +37,7 @@
 #include "log.h"
 #include "shm.h"
 #include "signals.h"
+#include "threads.h"
 #include "vm.h"
 
 namespace idroid { extern char g_exe_path[1024]; }
@@ -228,6 +232,7 @@ struct Shared {
   bool ap_active = false;
   Report report{};
   DefaultRoute primary{};
+  char socket_binding_path[108]{};
   uint32_t mdns_seq = 0;
   struct Browse { char type[33]; unsigned users; } browsers[kCmdRingSize]{};
   uint32_t mdns_count = 0;
@@ -363,6 +368,20 @@ uint32_t enqueue_join_locked() {
   slot.magic = kCommandMagic;
   slot.seq = seq;
   slot.op = kCmdJoin;
+  // Prefer the observed channel of this AP; ambiguous SSIDs need a BSSID.
+  uint32_t frequency = 0;
+  bool ambiguous = false;
+  const uint8_t zero_bssid[6]{};
+  const bool locked = memcmp(g_shared->pending_bssid, zero_bssid, 6) != 0;
+  for (uint32_t i = 0; i < g_shared->latest_scan_count; ++i) {
+    const auto& scan = g_shared->latest_scans[i];
+    if (scan.ssid_len != g_shared->pending_ssid_len ||
+        memcmp(scan.ssid, g_shared->pending_ssid, scan.ssid_len) ||
+        (locked && memcmp(scan.bssid, g_shared->pending_bssid, 6))) continue;
+    if (frequency && frequency != scan.frequency) ambiguous = true;
+    frequency = scan.frequency;
+  }
+  slot.arg = ambiguous ? 0 : frequency;
   slot.ssid_len = g_shared->pending_ssid_len;
   slot.security = g_shared->pending_security;
   memcpy(slot.bssid, g_shared->pending_bssid, 6);
@@ -1910,6 +1929,51 @@ void network_snapshot(NetworkReport* out) {
   if (!enabled()) return;
   shm::Hold hold(g_shared->lock);
   if (g_shared->has_report) *out = {g_shared->report, g_shared->primary};
+}
+
+void set_socket_binding_path(const char* path) {
+  if (!g_shared) return;
+  shm::Hold hold(g_shared->lock);
+  if (!path || !strncmp(path, "tcp:", 4)) g_shared->socket_binding_path[0] = 0;
+  else snprintf(g_shared->socket_binding_path, sizeof g_shared->socket_binding_path, "%s.bind", path);
+}
+
+int bind_socket_network(int fd, uint32_t host_index) {
+  if (host_index == 1) host_index = 0;  // Loopback has no Android Network.
+  if (!g_shared) return 0;
+  char endpoint[108]{};
+  {
+    shm::Hold hold(g_shared->lock);
+    memcpy(endpoint, g_shared->socket_binding_path, sizeof endpoint);
+  }
+  // TCP diagnostic bridges have no descriptor transport.
+  if (!endpoint[0]) return 0;
+  threads::BlockingGuard blocking;
+  int control = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (control < 0) return errno;
+  timeval timeout{2, 0};
+  setsockopt(control, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout);
+  setsockopt(control, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof timeout);
+  int error = 0;
+  if (idroid_ipc_unix_connect(control, endpoint) || !ipc::transport::peer_is_self(control)) error = errno ? errno : EACCES;
+  else {
+    uint8_t request[4];
+    for (unsigned i = 0; i < 4; ++i) request[i] = static_cast<uint8_t>(host_index >> (8 * i));
+    iovec vector{request, sizeof request};
+    alignas(cmsghdr) char ancillary[CMSG_SPACE(sizeof(int))]{};
+    msghdr message{};
+    message.msg_iov = &vector;
+    message.msg_iovlen = 1;
+    if (idroid_ipc_fds_attach(&message, ancillary, sizeof ancillary, &fd, 1) ||
+        sendmsg(control, &message, MSG_NOSIGNAL) != sizeof request) error = errno ? errno : EIO;
+    else {
+      uint8_t response[4];
+      if (!ipc::transport::read_all(control, response, sizeof response)) error = errno ? errno : EIO;
+      else for (unsigned i = 0; i < 4; ++i) error |= static_cast<unsigned>(response[i]) << (8 * i);
+    }
+  }
+  close(control);
+  return error;
 }
 
 void current(Report* out) {

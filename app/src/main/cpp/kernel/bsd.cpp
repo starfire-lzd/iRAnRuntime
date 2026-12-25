@@ -3520,8 +3520,10 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       int err = guest_sigaltstack(c.th, a[0], a[1]);
       return err ? Sys::fail(err) : Sys::ok();
     }
-    case B___sigwait:
-      return Sys::ok();
+    case B___sigwait: case B___sigwait_nocancel: {
+      int err = guest_sigwait(c.th, a[0], a[1]);
+      return err ? Sys::fail(err) : Sys::ok();
+    }
     case B_kill: return proc::kill(c, a);
     case B___pthread_kill:
       ILOG(kMissing, "%s(%llu, %llu)", bsd_name(n), (unsigned long long)a[0], (unsigned long long)a[1]);
@@ -3791,9 +3793,9 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         const bool app = proc::spawned_as_app();
         uint64_t main_qos = 1u << (8 + (app ? 6 : 4) - 1) | 0xff, hint = 0x16f000000ull;
         memcpy(data + 16, &main_qos, 8);
-        memcpy(data + 40, &hint, 8);   // stack_addr_hint
-        uint32_t policy = 0x100 | 0;   // ulock-based mutexes, first-fit
-        memcpy(data + 48, &policy, 4);
+        memcpy(data + 36, &hint, 8);   // packed stack_addr_hint
+        uint32_t policy = 0;   // first-fit, on psynch
+        memcpy(data + 44, &policy, 4);
         // An app's main thread draws its frames: the GPU's host gives it the frame's
         // performance hint (gpu.h).
         if (app) gpu::frame_thread();

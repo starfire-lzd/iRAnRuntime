@@ -32,8 +32,7 @@ final class AndroidBluetoothBridge implements HostDevice {
     private volatile boolean stopped;
     private volatile BluetoothServerSocket server;
     private Thread acceptThread;
-    private Thread sessionThread;
-    private volatile LocalSocket linkSocket;
+    private final SerialConnectionSession sessions = new SerialConnectionSession();
 
     AndroidBluetoothBridge(Context context, String path) {
         this.context = context.getApplicationContext();
@@ -47,7 +46,7 @@ final class AndroidBluetoothBridge implements HostDevice {
     }
 
     @Override public void start() {
-        if (acceptThread != null && acceptThread.isAlive() || !hasConnectPermission()) return;
+        if (stopped || acceptThread != null && acceptThread.isAlive() || !hasConnectPermission()) return;
         BluetoothAdapter adapter = manager == null ? null : manager.getAdapter();
         if (adapter == null) {
             Log.w(TAG, "Bluetooth unavailable");
@@ -67,17 +66,11 @@ final class AndroidBluetoothBridge implements HostDevice {
             try { current.close(); } catch (IOException | SecurityException ignored) { }
             server = null;
         }
-        LocalSocket link = linkSocket;
-        if (link != null) {
-            LocalSockets.close(link);
-            linkSocket = null;
-        }
-        Thread session = sessionThread;
-        if (session != null) session.interrupt();
+        sessions.close();
         Thread accept = acceptThread;
         if (accept != null) accept.interrupt();
+        SerialConnectionSession.await(accept);
         acceptThread = null;
-        sessionThread = null;
     }
 
     private void acceptLoop(BluetoothAdapter adapter) {
@@ -96,6 +89,10 @@ final class AndroidBluetoothBridge implements HostDevice {
                 BluetoothServerSocket endpoint = adapter.listenUsingRfcommWithServiceRecord(
                         SERVICE_NAME, IAP2_SERVICE);
                 server = endpoint;
+                if (stopped) {
+                    endpoint.close();
+                    break;
+                }
                 Log.i(TAG, "Incoming RFCOMM listening service=" + SERVICE_NAME);
                 logBonded(adapter);
                 while (!stopped) {
@@ -119,10 +116,7 @@ final class AndroidBluetoothBridge implements HostDevice {
                     String peerName = "";
                     try { peerName = peer.getName(); } catch (SecurityException ignored) { }
                     Log.i(TAG, "Incoming RFCOMM accepted peer=" + peerName);
-                    Thread previous = sessionThread;
-                    if (previous != null) previous.interrupt();
-                    sessionThread = new Thread(() -> sessionLoop(socket), "iap-session");
-                    sessionThread.start();
+                    sessions.replace(new RfcommSession(socket));
                 }
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
@@ -150,15 +144,54 @@ final class AndroidBluetoothBridge implements HostDevice {
         } catch (SecurityException ignored) { }
     }
 
-    private void sessionLoop(BluetoothSocket socket) {
+    private final class RfcommSession implements SerialConnectionSession.Session {
+        private final BluetoothSocket socket;
+        private LocalSocket host;
+        private volatile boolean closed;
+        private Thread upstream;
+
+        RfcommSession(BluetoothSocket socket) {
+            this.socket = socket;
+        }
+
+        private synchronized boolean own(LocalSocket link) {
+            if (closed) {
+                LocalSockets.close(link);
+                return false;
+            }
+            host = link;
+            return true;
+        }
+
+        @Override public synchronized void close() {
+            closed = true;
+            closeQuietly(socket);
+            if (host != null) LocalSockets.close(host);
+            if (upstream != null) upstream.interrupt();
+        }
+
+        @Override public void run() {
+            synchronized (this) {
+                upstream = Thread.currentThread();
+                if (closed) return;
+            }
+            sessionLoop(this);
+        }
+    }
+
+    private void sessionLoop(RfcommSession session) {
+        BluetoothSocket socket = session.socket;
         long received = 0, sent = 0;
         LocalSocket link = null;
+        Thread down = null;
         try (BluetoothSocket closeable = socket) {
             if (path == null || path.isEmpty()) throw new IOException("no path for Bluetooth host link");
             IOException connectError = null;
-            for (int attempt = 0; attempt < 50 && !stopped; attempt++) {
+            for (int attempt = 0; attempt < 50 && !stopped && !session.closed; attempt++) {
                 try {
-                    link = LocalSockets.connect(new LocalSocket(), path, LocalSocketAddress.Namespace.FILESYSTEM);
+                    LocalSocket candidate = new LocalSocket();
+                    if (!session.own(candidate)) break;
+                    link = LocalSockets.connect(candidate, path, LocalSocketAddress.Namespace.FILESYSTEM);
                     connectError = null;
                     break;
                 } catch (IOException error) {
@@ -174,19 +207,17 @@ final class AndroidBluetoothBridge implements HostDevice {
             if (link == null) {
                 throw connectError != null ? connectError : new IOException("Bluetooth host link unavailable");
             }
-            linkSocket = link;
+            if (session.closed) return;
             Log.i(TAG, "Bluetooth link connected at " + path);
             InputStream rfcommIn = closeable.getInputStream();
             OutputStream rfcommOut = closeable.getOutputStream();
             InputStream hostIn = link.getInputStream();
             OutputStream hostOut = link.getOutputStream();
-            final LocalSocket activeLink = link;
-            final BluetoothSocket activeRfcomm = closeable;
-            Thread down = new Thread(() -> {
+            down = new Thread(() -> {
                 byte[] buffer = new byte[4096];
                 long count = 0;
                 try {
-                    while (!stopped && !Thread.currentThread().isInterrupted()) {
+                    while (!stopped && !session.closed && !Thread.currentThread().isInterrupted()) {
                         int n = hostIn.read(buffer);
                         if (n < 0) break;
                         rfcommOut.write(buffer, 0, n);
@@ -197,14 +228,13 @@ final class AndroidBluetoothBridge implements HostDevice {
                     if (!stopped) Log.i(TAG, "Bluetooth link down stream ended: " + error.getMessage());
                 } finally {
                     Log.i(TAG, "Bluetooth link host->guest ended bytes=" + count);
-                    closeQuietly(activeRfcomm);
-                    try { activeLink.close(); } catch (IOException ignored) { }
+                    session.close();
                 }
             }, "iap-host-to-guest");
             down.setDaemon(true);
             down.start();
             byte[] buffer = new byte[4096];
-            while (!stopped && !Thread.currentThread().isInterrupted()) {
+            while (!stopped && !session.closed && !Thread.currentThread().isInterrupted()) {
                 int count = rfcommIn.read(buffer);
                 if (count < 0) break;
                 hostOut.write(buffer, 0, count);
@@ -213,15 +243,11 @@ final class AndroidBluetoothBridge implements HostDevice {
                 sent += count;
             }
             try { link.shutdownOutput(); } catch (IOException ignored) { }
-            down.join(1000);
         } catch (IOException | SecurityException | InterruptedException error) {
             if (!stopped) Log.i(TAG, "Incoming RFCOMM disconnected rx=" + received + " error=" + error.getMessage());
         } finally {
-            LocalSocket current = link;
-            if (current != null) {
-                try { current.close(); } catch (IOException ignored) { }
-            }
-            if (linkSocket == current) linkSocket = null;
+            session.close();
+            SerialConnectionSession.await(down);
             Log.i(TAG, "Incoming RFCOMM session ended rx=" + received + " forwarded=" + sent);
         }
     }

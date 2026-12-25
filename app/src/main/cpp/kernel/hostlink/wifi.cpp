@@ -443,6 +443,7 @@ void serve_wifi_client(int fd) {
 }
 
 bool serve_wifi(const char* path) {
+  wifi::set_socket_binding_path(path);
   const bool tcp = path && !strncmp(path, "tcp:", 4);
   int fd = tcp ? listen_tcp(atoi(path + 4), 1, "wifi") : listen_unix(path);
   if (fd < 0) {

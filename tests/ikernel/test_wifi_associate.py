@@ -83,6 +83,18 @@ int main(){
  assert(!pending.acknowledge(cmd.seq+1,2) && pending.active);
  assert(pending.acknowledge(cmd.seq,2) && pending.result==2 && !pending.active);
  assert(!pending.acknowledge(cmd.seq,1));
+ // Scan frequency hints follow this SSID and optional BSSID, with ambiguity unset.
+ state.latest_scan_count=1;
+ auto& scan=state.latest_scans[0];scan.ssid_len=3;memcpy(scan.ssid,"new",3);scan.frequency=5180;
+ assert(enqueue_join_locked()!=0);
+ assert(state.cmds[state.cmd_seq%kCmdRingSize].arg==5180);
+ state.latest_scan_count=2;state.latest_scans[1]=scan;state.latest_scans[1].frequency=5955;
+ assert(enqueue_join_locked()!=0);
+ assert(state.cmds[state.cmd_seq%kCmdRingSize].arg==0);
+ scan.bssid[0]=2;state.pending_bssid[0]=2;
+ assert(enqueue_join_locked()!=0);
+ assert(state.cmds[state.cmd_seq%kCmdRingSize].arg==5180);
+ state.pending_bssid[0]=0;state.latest_scan_count=0;state.cmd_seq=1;
  // The current request replaces same-SSID parameters; empty SET20 preserves SET1 flow.
  state.pending_security=kSecWpa2Psk;state.pending_passphrase_len=8;state.pending_bssid[0]=2;
  assert(associate(req).err==0 && state.cmd_seq==2);

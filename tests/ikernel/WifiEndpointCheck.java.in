@@ -20,6 +20,12 @@ public final class WifiEndpointCheck implements HostDevice {
     private final ServiceEndpoint p2pEndpoint = new ServiceEndpoint(6,11);
     private final ServiceEndpoint discoveryEndpoint = new ServiceEndpoint(12,12);
     private WifiNetworks networks;
+    private final String socketPath="wifi";
+    private WifiSocketBinding socketBinding;
+    static final class WifiSocketBinding {
+        WifiSocketBinding(String path, WifiNetworks networks) throws IOException { }
+        void close() { }
+    }
     private WifiP2pManager.Channel p2pChannel;
     private Object p2pReceiver;
     private ScheduledFuture<?> reportTimer, scanTimer;

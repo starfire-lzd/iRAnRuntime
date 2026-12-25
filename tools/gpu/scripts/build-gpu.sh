@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 # Builds the GPU path's three parts into build/gpu (the sources: scripts/gpu-sources.sh).
-#   scripts/build-gpu.sh [lib] [bundle] [host] [record] [driver | shim]     (default: lib bundle host)
+#   scripts/build-gpu.sh [lib] [bundle | bundle-ios] [host] [record] [driver | shim]     (default: lib bundle host)
 #
 #   lib     reims-vgpu's host library for Android arm64, laid out as `cargo xtask dist` lays
 #           one out on Linux: build/gpu/dist/lib/libreims_vgpu.so, bin/reims-vgpu-compile (the
@@ -13,6 +13,7 @@
 #   bundle  reims-vgpu's guest Metal bundle for iOS (arm64e), out of its tree:
 #           build/gpu/bundle/reims-graphics.bundle. Needs the iOS SDK; the private IOGPU
 #           framework, which the SDK lacks, is linked against gpu/bundle/compat's stub.
+#   bundle-ios  builds only the iOS bundle; bundle also builds watchOS and macOS packages.
 #   host    gpu-host (gpu/host), against the library: build/gpu/host/bin, with the library,
 #           its helper, and LICENSES.txt beside it as they go to the device (the library is
 #           looked for in ../lib, and beside the host, where an app's package has it).
@@ -240,6 +241,7 @@ build_bundle() {
     : > "$B/wire-version-$WIRE"
     codesign --force --sign - "$B"
     echo "built $B (wire $WIRE)"
+    [ "${1:-all}" != ios ] || return 0
     # The watch's: the same objects linked once more and marked as watchOS's. The watchOS SDK
     # has no Metal, IOKit or IOSurface to build against; the watch's firmware has all three
     # under the same names, less two constants of Metal that compat/watch defines.
@@ -502,6 +504,7 @@ for part in "$@"; do
     case "$part" in
         lib) build_lib ;;
         bundle) build_bundle ;;
+        bundle-ios) build_bundle ios ;;
         host) build_host ;;
         record) build_record ;;
         driver) build_driver ;;

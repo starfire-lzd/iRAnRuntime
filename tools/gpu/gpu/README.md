@@ -184,11 +184,15 @@ logicOp 和 dualSrcBlend 可按设备能力选择。缺少这些特性时 Copy �
 - replaceRegion: 的暂存上传可以早于 GPU 复制完成返回。启用 COMMIT_ORDER 与 SURFACE_ORDER 后，其他队列等待复制队列发布的最新时间线。回读、共享导出、保留区复用和无法发布的上传仍需 CPU 等待。
 - Linux 和 Android 完成线程可同时等待 SYNC_FD 与 eventfd。需要监测事件信号量或无法导出栅栏时改用时间线等待。
 
+## 异步复制与参数反射
+
+异步 simdgroup 复制的行列循环使用 32 位计数，地址运算仍扩展为 64 位，避免 Adreno 750 专有驱动在 64 位循环中丢失设备。客体反射接受不透明指向类型，并登记缓冲区绑定的来源函数。未固定地址的缓冲区读取 `gpuAddress` 时查询并缓存宿主实际地址，释放时仍使用原客体地址。三个变更分别移植自 iDroid `f9e0bf3`、`268c991`、`6e72b03`，固定源码版本保持不变。
+
 ## 设备限制与参考数据
 
 - 上游 Adreno 840 移植时，库测试 2871 项中通过 2850 项。新建数据卷首次 GPU 启动和 GPU 被拒绝的设备没有覆盖在该次应用测试内。
 - Adreno 840 在 3840×2160 的 YCBCR8_444_2P 线性采样中可能超过 1.5/2048 的误差范围。坐标 (31, 0) 亮度采样为 135.375，直接读取为 135，转换后红色通道为 0.15916002 和 0.15722656。
-- 同款设备驱动 0x8034a003 的 RGBA8Unorm 图像内存掩码为 0x1，Shared 堆为 0x40，堆纹理测试可能返回 Gap::HeapTexture。
+- Shared 堆图像不接受堆的内存类型时，使用独立图像分配，保留堆范围检查、生命周期和依赖；该图像不与堆字节别名。
 - 上游 Galaxy S25 的 Adreno 830 系统驱动已验证 RenderBox GPU 路径。Turnip SAFE 实验仍有渲染错误和频繁重启。Mali-G715 的一次可变模糊计算通道耗时 9 至 16 ms。驱动策略以当前宿主配置为准。
 - GPU 宿主未提供表面种子、重新填充、休眠块及表面块调用的复制形式。
 - Mac 独立对照可用 `cargo xtask dist` 和上游 guest/bundle 的 `make peer-test-build`。上游库使用 Mesa KosmicKrisp，要求可执行文件旁提供 libvulkan_kosmickrisp.dylib。手机构建无需该实验。

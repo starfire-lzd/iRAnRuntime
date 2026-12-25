@@ -70,6 +70,8 @@ final class AndroidWifiBridge implements HostDevice {
     private static final int SEC_EAP = 5;
 
     private final WifiLink link;
+    private final String socketPath;
+    private WifiSocketBinding socketBinding;
     private final ServiceEndpoint radioEndpoint = new ServiceEndpoint(OP_SCAN, OP_STOP_AP);
     private final ServiceEndpoint p2pEndpoint = new ServiceEndpoint(OP_P2P_DISCOVER, OP_P2P_QUERY);
     private final ServiceEndpoint discoveryEndpoint = new ServiceEndpoint(OP_BROWSE, OP_BROWSE);
@@ -128,6 +130,7 @@ final class AndroidWifiBridge implements HostDevice {
         this.nsd = (NsdManager) this.context.getSystemService(Context.NSD_SERVICE);
         this.mainHandler = new Handler(Looper.getMainLooper());
         this.p2p = (WifiP2pManager) this.context.getSystemService(Context.WIFI_P2P_SERVICE);
+        socketPath = path;
         link = new WifiLink(path);
     }
 
@@ -163,6 +166,8 @@ final class AndroidWifiBridge implements HostDevice {
         try {
             if (endpoint == radioEndpoint) {
                 networks = new WifiNetworks(connectivity, this::networkChanged);
+                try { socketBinding = new WifiSocketBinding(socketPath, networks); }
+                catch (IOException error) { throw new IllegalStateException("Cannot start Wi-Fi socket binding", error); }
                 if (wifi != null) {
                     wifi.registerScanResultsCallback(context.getMainExecutor(), scanCallback);
                     scanRegistered = true;
@@ -189,6 +194,7 @@ final class AndroidWifiBridge implements HostDevice {
             scanSeq = 0;
             latestScan = latestJoinResult = null;
             if (scanRegistered) { wifi.unregisterScanResultsCallback(scanCallback); scanRegistered = false; }
+            if (socketBinding != null) { socketBinding.close(); socketBinding = null; }
             if (networks != null) { networks.close(); networks = null; }
             synchronized (routeLock) { releaseRequestLocked(); stopApLocked(); }
         } else if (endpoint == p2pEndpoint) {
@@ -259,7 +265,7 @@ final class AndroidWifiBridge implements HostDevice {
         } else if (op == OP_STOP_AP) {
             handleStopAp();
         } else if (op == OP_JOIN) {
-            handleJoin(seq, command.ssid, command.security, command.bssid, command.passphrase);
+            handleJoin(seq, command.ssid, command.security, command.bssid, command.passphrase, command.argument);
         } else if (op == OP_DISCONNECT) {
             handleDisconnect();
         } else if (op == OP_P2P_DISCOVER) {
@@ -350,7 +356,7 @@ final class AndroidWifiBridge implements HostDevice {
         catch (IOException e) { link.disconnect(); }
     }
 
-    private void handleJoin(int seq, String ssid, int security, byte[] bssid, String passphrase) {
+    private void handleJoin(int seq, String ssid, int security, byte[] bssid, String passphrase, int frequency) {
         latestJoinResult = null;
         synchronized (routeLock) { releaseRequestLocked(); }
         networkChanged();
@@ -370,6 +376,9 @@ final class AndroidWifiBridge implements HostDevice {
             }
             if (bssid != null && !isZeroMac(bssid)) {
                 try { builder.setBssid(MacAddress.fromBytes(bssid)); } catch (RuntimeException ignored) { }
+            }
+            if (Build.VERSION.SDK_INT >= 34 && frequency > 0) {
+                builder.setPreferredChannelsFrequenciesMhz(new int[] {frequency});
             }
             WifiNetworkSpecifier specifier = builder.build();
             NetworkRequest request = new NetworkRequest.Builder()

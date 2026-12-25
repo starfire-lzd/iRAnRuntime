@@ -7,12 +7,13 @@ sdk=$1
 ndk=$2
 sources=$3
 output=$4
+bundle_output=$5
 repo=$(cd "$(dirname "$0")/.." && pwd)
 gpu="$repo/local/gpu"
 if [[ ! -f $sources/reims-vgpu/crates/reims-vgpu-c/include/reims_vgpu.h || ! -d $sources/metal2vulkan/crates ]]; then
     IDROID_GPU_SRC="$sources" bash "$repo/tools/gpu/scripts/gpu-sources.sh" reims-vgpu metal2vulkan
 fi
-RVG_COMMITTED_METALLIBS=1 ANDROID_NDK="$sdk/ndk/$ndk" IDROID_GPU_SRC="$sources" bash "$repo/tools/gpu/scripts/build-gpu.sh" lib
+RVG_COMMITTED_METALLIBS=1 ANDROID_NDK="$sdk/ndk/$ndk" IDROID_GPU_SRC="$sources" bash "$repo/tools/gpu/scripts/build-gpu.sh" lib bundle-ios
 runtime="$repo/tools/gpu/build/gpu/dist"
 compiler="$sdk/ndk/$ndk/toolchains/llvm/prebuilt/darwin-x86_64/bin/aarch64-linux-android33-clang++"
 mkdir -p "$output"
@@ -30,3 +31,6 @@ shopt -s nullglob
 for file in "$gpu"/driver/*.so; do
     cp "$file" "$output/"
 done
+
+mkdir -p "$bundle_output"
+rsync -a --delete "$repo/tools/gpu/build/gpu/bundle/reims-graphics.bundle/" "$bundle_output/"

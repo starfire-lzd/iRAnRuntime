@@ -12,6 +12,28 @@
 | [视频端口与传输](video-service.md#隔离协议探针) | `bash tests/video/build-probe.sh` 构建隔离探针，`python3 -m unittest discover -s tests/video -v` 验证宿主传输 | 分别检查端口、描述符、帧编号和像素步幅 |
 | 车载交互 | 从 APK 进入无线桌面，操作真实接收端 | 分别核对连接、场景、视频帧和触控回传 |
 
+## 内核线程与连接回归
+
+`python3 -m unittest discover -s tests/ikernel -p test_kernel_thread_defaults.py -v` 检查 pthread 注册结构的紧凑布局、信号入口的 errno 保存、sigwait 消费与等待重试、sigpending 对宿主及线程和进程待处理信号的合并、线程 CPU/核簇分配，以及 CPU/TSD 跳板的指令编码和分支。用例同时编译 `pthread_defaults`、`sigwait` 和 `cpunumber` 三个 iPhoneOS 探针，产物在 `build/kernel-thread-tests/`。`tests/abi/check.sh xnu` 对照 macOS 的默认 mutex 策略和线程栈位置；Guest 探针实际运行需单独记录设备结果。
+
+`python3 -m unittest discover -s tests/ikernel -p test_bluetooth_session.py -v` 使用本机阻塞套接字验证旧会话关闭、串行接管和关闭期间待接管连接的回收。该测试不验证车机 RFCOMM 或原生 iAP2 会话。
+
+`test_wifi_associate.py` 检查加入请求的频率提示和 SSID/BSSID 匹配。`test_wifi_socket_binding.py` 检查明确源地址、接口与默认监听接口的选择，以及文件描述符请求的构造和网络绑定应答。`test_wifi_socket_broker.py` 使用 Android 平台替身执行宿主接收和关闭代码，检查分片请求、网络选择、描述符释放和关闭唤醒。`test_listener_environment.py` 检查 Guest exec 清除旧监听策略及服务声明。分别以 `python3 -m unittest discover -s tests/ikernel -p 文件名 -v` 运行。真实 Android 文件描述符传递、Network 归属、双栈监听和断网重连按[网络真机回归](network.md#android-真机回归)验收。
+
+## GPU 补丁回归
+
+在准备好补丁源码后运行下列定向用例。LLVM 工具路径使用本机安装位置，不加入仓库配置。
+
+```sh
+cd tools/gpu/work/src/metal2vulkan
+METAL2VULKAN_LLVM_AS=/path/to/llvm-as cargo test -p metal2vulkan a_copys_loops_count_in_32_bits --lib -- --nocapture
+RUSTFLAGS='--cfg m2v_gpu' cargo test -p metal2vulkan-runtime every_device_samples_textures_placed_in_a_shared_heap --lib --no-run
+cd ../reims-vgpu
+cargo test -p reims-vgpu --no-default-features --features testkit a_region_buffer_s_address_is_answered_after_its_create --lib -- --nocapture
+```
+
+上述用例分别检查异步复制的 32 位循环、Shared heap 纹理采样回归的编译，以及普通缓冲区的宿主 GPU 地址应答。Shared heap 的 `--no-run` 不执行设备采样。`./gradlew :app:assembleDebug` 构建配套 Android 库和 arm64e 图形 bundle，并将生成的 bundle 打入 APK；纹理内容和 VFX 应用渲染仍需设备验证。
+
 ## Guest 增量构建
 
 在装有 Xcode 和 Android SDK CMake 3.22.1 的 Mac 上运行 `python3 -m unittest discover -s tests/ikernel -p 'test_guest_cmake.py'`。测试在 `build/guest-cmake/` 的临时副本中构建视频单目标和正式集合，检查无改动重建、服务单文件、公共头、三组协议、签名权限、场景和音频 plist 的影响范围及缺失产物恢复。同时检查已有 arm64e 构建树切换到 arm64、12 项正式产物的架构、arm64/arm64e IPC 与 arm64 XPC 归档、IPC 消费方的链接路径及 7 项诊断程序的架构。无需设备或固件。
@@ -91,6 +113,24 @@
 编译、安装、主屏渲染、触控、无线显示和车载应用交互分别记录。把工作区启动与接收端地图可用分开验收。设备日志与截图保存在本地 `build/`。
 
 ## 历史设备记录
+
+### 小米 15 内核、网络与 GPU 兼容性回归（2026-12-25）
+
+设备为小米 15（24129PN74C，Adreno 830），覆盖安装 Debug APK，保留已安装 IPA 和数据。Guest 探针使用 APK 内核与正式安装的系统根；网络和 GPU 地址探针在目标应用进程中运行。
+
+| 项目 | 实测结果 |
+| --- | --- |
+| 正式入口 | 从首页启动高德地图，地图出图，触控操作有响应 |
+| pthread 注册 | 默认 mutex 策略为 3，与 macOS 对照一致；新线程栈距主线程栈小于 256 MB |
+| sigwait 与 sigpending | 等待、消费、待处理信号保留及错误返回探针退出 0，输出 `done` |
+| CPU/核簇提示 | 四个线程得到 `0 7 1 6`，均在 8 个逻辑 CPU 范围内；重复查询稳定 |
+| errno | 真实 SIGUSR1 处理期间执行失败的 open，返回后保留被中断代码的 errno |
+| Android Network | 物理 Wi-Fi 上的 IPv4/IPv6、UDP/TCP 套接字均完成绑定和解除；SO_MARK 为 `0 → 0x50073 → 0`，地址和端口保持，描述符回收及关闭后拒绝连接检查通过 |
+| Shared heap | 系统 Vulkan 驱动上的两个纹理均不接受堆内存类型，独立分配后的写入、回读与采样通过；普通和双副本路径均通过，无跳过用例 |
+| GPU 地址与参数缓冲区 | Guest 写入缓冲区 GPU 地址后，由 GPU 解引用并计算得到 `5,12,24,36`，参数反射返回 2 项 |
+| 蓝牙监听 | 无线入口发布真实 iAP2 RFCOMM 监听，停止工作区后释放端点 |
+
+记录位于 `build/xiaomi15-idroid-validation/`。真实车机 RFCOMM 重连交接、主动加入网络的信道提示效果和 opaque pointee 特殊反射分支尚未覆盖。Adreno 750 专有驱动的异步复制故障不由本次 Adreno 830 实测证明，32 位循环保持翻译器回归验证。
 
 ### 直显验证
 

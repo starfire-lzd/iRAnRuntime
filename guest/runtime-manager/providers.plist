@@ -104,6 +104,8 @@
 		<dict>
 			<key>EnvironmentVariables</key>
 			<dict>
+				<key>RUNTIME_LISTENER_INTERFACE</key>
+				<string>en0</string>
 				<key>DYLD_INSERT_LIBRARIES</key>
 				<string>/usr/local/lib/libRuntimeCarPlaySession.dylib</string>
 			</dict>

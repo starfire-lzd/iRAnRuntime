@@ -48,7 +48,7 @@
 | RuntimeTouch | 声明 CarPlay 模板场景的应用 | 从面板接收触摸，在目标 CPWindow 中投递 UIKit 事件 |
 | RuntimeCarPlayApp | 声明 CarPlay 模板场景的应用 | 接通场景与本地模板宿主，提供窗口及地图、列表、搜索模板提交 |
 
-airplayd 使用原生会话实现，不注入 Session 库。RuntimeCarPlayDesktop 属于独立桌面探针，不在正式 APK 的默认注入链中。
+airplayd 使用原生会话实现，不注入 Session 库。其服务声明通过 `RUNTIME_LISTENER_INTERFACE=en0` 指定未限定地址的网络监听使用 Wi-Fi，Android Host 为套接字绑定对应 Network。明确指定的源地址和接口优先，其他服务沿用各自的网络选择。RuntimeCarPlayDesktop 属于独立桌面探针，不在正式 APK 的默认注入链中。
 
 ### 系统层收敛顺序
 

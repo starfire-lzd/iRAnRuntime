@@ -58,6 +58,7 @@ struct NetworkSnapshot {
 NetworkSnapshot network_snapshot();
 NetworkSnapshot reported_paths(const wifi::NetworkReport& report);
 void init_interfaces();
+void set_listener_interface(const char* name);
 enum AgentOption : unsigned {
   kAgentRegister = 1, kAgentUnregister = 2, kAgentUpdate = 3, kAgentUseCount = 16,
   kAgentSessionMode = 28, kAgentUnregisterAll = 29,

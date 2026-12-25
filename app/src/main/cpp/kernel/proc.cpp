@@ -1039,6 +1039,12 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
   }
 
   trap::end_open_exec();
+  trap::set_listener_interface(nullptr);
+  for (int i = 0; i < nenv; ++i) {
+    static constexpr char key[] = "RUNTIME_LISTENER_INTERFACE=";
+    if (strncmp(envp[i], key, sizeof key - 1) == 0)
+      trap::set_listener_interface(envp[i] + sizeof key - 1);
+  }
   ILOG(kLoad, "exec %s: fd0 %s", resolved, fcntl(0, F_GETFD) >= 0 ? "open" : "closed");
   bsd_aio::reset();
   iosurface::reset();

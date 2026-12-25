@@ -8,13 +8,13 @@
 | 输入桥宿主测试 | [Robolectric 4.17](https://github.com/robolectric/robolectric)（MIT）、[JUnit 4.13.2](https://github.com/junit-team/junit4)（EPL 1.0） | 从 Maven Central 和 Google Maven 解析测试运行依赖，按[测试说明](testing.md#原生编辑与系统输入法)配置，仅供宿主使用 |
 | Guest 编译 | Android SDK 的 CMake 3.22.1 与同目录 Ninja、Xcode、iPhoneOS SDK、macOS SDK、xcrun、codesign | 使用当前选中的 Xcode，音频输出插件编译时引用 macOS SDK 的 CoreAudio HAL 接口声明，自研独立程序默认 iPhoneOS arm64，原生进程内库和插件显式使用 arm64e，详见[客体架构规则](guest.md#客体架构规则) |
 | 构建期资源准备 | Python 3、Go 与 cgo | [工具目录](../tools/)和 [Gradle 任务](build.md) |
-| GPU | Rust、GPU 源码、上游补丁及驱动 | [版本与来源](../tools/gpu/gpu/sources.lock)，驱动见本地输入清单 |
+| GPU | Rust、iOS SDK、GPU 源码、上游补丁及驱动 | [版本与来源](../tools/gpu/gpu/sources.lock)，驱动见本地输入清单 |
 | 系统根目录 | 同版固件、共享缓存、系统服务、框架和图形资源 | 默认 `local/firmware/root/`，资源打包可指定 `-PruntimeFirmwareRoot=…` |
 | 无线桌面 | 桌面应用、网络与电源管理组件、系统资源 | `local/carplay/` |
 
 GPU 源码查找优先级为 `IDROID_GPU_SRC`、`local.properties` 的 `gpu.src.dir`、仓库内 `tools/gpu/work/src`。路径指向同时包含 `reims-vgpu/` 和 `metal2vulkan/` 的父目录；Gradle 将选中的绝对路径传给 `scripts/build-apk-gpu.sh`，再传给 GPU 编译工具。版本与补丁由 `tools/gpu/gpu/sources.lock` 和 `tools/gpu/gpu/patches/` 管理。首次缺少源码时，构建脚本调用仓库的 `gpu-sources.sh` 获取并应用补丁，需要网络。提前准备流程见[GPU 说明](../tools/gpu/README.md)。切换工作区时检查前两项，避免意外编译其他目录的源码。
 
-`stageGpuBundle` 与资源打包共享 `runtimeFirmwareRoot`。所选根目录必须包含 `System/Library/Extensions/reims-graphics.bundle/reims-graphics`，并与宿主编译使用的 reims-vgpu 协议匹配。将已准备的客体 bundle 放到该位置后执行 Gradle；构建不会从手机获取固件或图形资源。
+`buildRuntimeGpu` 从同套 reims-vgpu 源码构建 Android 宿主库和 arm64e 客体 bundle，需要 Xcode 的 iOS SDK。`stageGpuBundle` 将生成的 `app/build/generated/gpu/reims-graphics.bundle/` 复制到客体资源目录；固件根目录中的旧图形 bundle 不作为此任务输入。构建不会从手机获取固件或图形资源。
 
 Go 与 cgo 用于构建机的固件资源准备工具 `fwprep`，正式 APK 的 IPA 导入由 Android Host 进程内实现，不依赖 Go 可执行程序。`tools/fwprep/cmd/runtime-ipa` 及其 Go 单元测试保留为开发参考，可在 `tools/fwprep` 目录运行 `go test ./cmd/runtime-ipa`。Android 版 `fwprep` 仅用于独立固件探针，不随 APK 打包。
 

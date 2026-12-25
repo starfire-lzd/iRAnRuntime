@@ -80,7 +80,7 @@ target_include_directories(ikernel PRIVATE kernel ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_options(ikernel PRIVATE -static)
 target_link_libraries(ikernel PRIVATE runtime_ipc)
 
-add_library(runtime_display SHARED display/display.c video/video.c)
+add_library(runtime_display SHARED display/display.c video/video.c network/socket-binding.c)
 target_include_directories(runtime_display PRIVATE kernel)
 target_link_libraries(runtime_display PRIVATE runtime_ipc android log dl)
 

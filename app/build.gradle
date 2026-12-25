@@ -172,6 +172,7 @@ if (rootProject.file('local.properties').exists()) {
 }
 def gpuSources = rootProject.file(providers.environmentVariable('IDROID_GPU_SRC')
         .orElse(localSettings.getProperty('gpu.src.dir', rootProject.file('tools/gpu/work/src').path)).get()).absolutePath
+def gpuGraphicsBundle = layout.buildDirectory.dir('generated/gpu/reims-graphics.bundle')
 def gpuNativeFiles = layout.buildDirectory.dir('generated/gpu/jni/arm64-v8a')
 android.sourceSets.main.jniLibs.srcDir(layout.buildDirectory.dir('generated/gpu/jni'))
 def buildRuntimeGpu = tasks.register('buildRuntimeGpu', Exec) {
@@ -190,15 +191,16 @@ def buildRuntimeGpu = tasks.register('buildRuntimeGpu', Exec) {
     inputs.file rootProject.file('tools/gpu/scripts/build-gpu.sh')
     inputs.file rootProject.file('tools/gpu/gpu/env.sh')
     inputs.dir rootProject.file('local/gpu/driver')
+    inputs.dir rootProject.file('tools/gpu/gpu/bundle')
     outputs.dir gpuNativeFiles
+    outputs.dir gpuGraphicsBundle
     commandLine 'bash', rootProject.file('scripts/build-apk-gpu.sh'), android.sdkDirectory,
-            android.ndkVersion, gpuSources, gpuNativeFiles.get().asFile
+            android.ndkVersion, gpuSources, gpuNativeFiles.get().asFile, gpuGraphicsBundle.get().asFile
 }
 
-def graphicsBundle = new File(firmwareRoot, 'System/Library/Extensions/reims-graphics.bundle')
 def gpuBundle = tasks.register('stageGpuBundle', Sync) {
-    inputs.file new File(graphicsBundle, 'reims-graphics')
-    from graphicsBundle
+    dependsOn buildRuntimeGpu
+    from gpuGraphicsBundle
     into guestAssets.get().dir('reims-graphics.bundle')
 }
 tasks.named('preBuild') { dependsOn buildRuntimeGpu, sceneHost, gpuBundle }

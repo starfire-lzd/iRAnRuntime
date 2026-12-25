@@ -18,12 +18,12 @@
 | Gradle 任务 | 输入与工具 | 产物或使用方 |
 | --- | --- | --- |
 | `buildIkernel` | 内核源码、Android NDK、CMake、`scripts/build-kernel.sh` | `app/build/ikernel/ikernel` 与 APK 原生库 |
-| `buildRuntimeGpu` | GPU 源码、Rust、NDK、`scripts/build-apk-gpu.sh` | `app/build/generated/gpu/jni/` |
+| `buildRuntimeGpu` | GPU 源码、Rust、NDK、iOS SDK、`scripts/build-apk-gpu.sh` | `app/build/generated/gpu/jni/` 和 `reims-graphics.bundle/` |
 | `buildRuntimeManager`、`buildSceneHost` 等 | Guest 源码、组件 CMake 定义、Xcode iPhoneOS SDK | `app/build/generated/guest/assets/` 下的 Mach-O 文件 |
 | `buildRuntimeServices` | DNS、Trust、RuntimeBoard、MobileGestalt、配对提示、配件传输和服务宿主源码、Guest XPC 与 IPC 静态库 | `app/build/generated/guest/assets/RuntimeServices`，部署为 `/usr/local/bin/runtime-services` |
 | `buildGuestXpc` | `guest/xpc/`、iPhoneOS SDK、clang、libtool | `app/build/xpc/iphoneos-arm64/libruntime_xpc.a`，供 RuntimeManager 与 RuntimeServices 链接 |
 | `buildRuntimeDns`、`buildRuntimeTrust` | 自研 DNS 和信任服务源码 | `app/build/standalone/guest/` 下的独立诊断程序，正式包使用 RuntimeServices |
-| `stageGpuBundle` | `runtimeFirmwareRoot` 所选固件的 reims 图形资源 | `app/build/generated/guest/assets/reims-graphics.bundle/` |
+| `stageGpuBundle` | `buildRuntimeGpu` 从同套源码构建的 reims 图形资源 | `app/build/generated/guest/assets/reims-graphics.bundle/` |
 | `buildHostFwprep` | Go、cgo、`scripts/build-fwprep.sh host` | 构建机使用的 `build/host/fwprep` |
 | `buildH264H7Videoencoder` | Guest 视频编码器、Xcode iPhoneOS SDK | `H264H7.videoencoder`，部署到 Guest 的 `/System/Library/VideoEncoders/` |
 | `buildRuntimeAudio` | Xcode 的 macOS SDK 提供 AudioServerPlugIn 声明，iPhoneOS SDK 编译插件，依赖 generateHostLinkProtocol | `RuntimeAudio.driver`，进入 Guest 的 `System/Library/Audio/Plug-Ins/HAL` |
@@ -31,7 +31,7 @@
 
 `main` 源集统一接入原生库、Guest 服务和运行资源，Debug、Release 使用同一组构建任务及资源目录。`preBuild` 汇集组件任务，`packageRuntimeAssets` 显式依赖服务和宿主 fwprep 的构建产物，并声明固件、无线资源及生成工具输入。资源工具每次扫描文件元数据，仅重压缩变化的文件。两个变体均重新执行最终 APK 打包，以适配超过 2 GiB 的资源归档。
 
-固件根目录默认是 `local/firmware/root/`，可通过 `-PruntimeFirmwareRoot=/path/to/root` 覆盖；系统资源与 `stageGpuBundle` 同时采用该路径。GPU 源码配置见[依赖说明](dependencies.md)，驱动从 `local/gpu/driver/` 打包。
+固件根目录默认是 `local/firmware/root/`，可通过 `-PruntimeFirmwareRoot=/path/to/root` 覆盖；系统资源采用该路径，图形 bundle 由 `buildRuntimeGpu` 构建。GPU 源码配置见[依赖说明](dependencies.md)，驱动从 `local/gpu/driver/` 打包。
 
 APK 构建不读取用户 IPA，不生成预装应用。安装后的首页通过系统文件选择器导入应用，由 Android Host 进程内解析和解包；本地测试样本独立于 APK 资源和构建依赖。APK 不打包 Go 运行时工具。
 

@@ -36,3 +36,5 @@ audiomxd 加载固件的 [VirtualAudio.plugin](dependencies.md#原生虚拟音�
 面板按工作区注册 HostDevice。每个 HostDevices 在所属线程记录启动顺序，蓝牙授权回调只启动一次。启动异常时连同部分启动的设备一起逆序关闭。回到首页保留面板，销毁面板时停止设备并解绑服务。定位订阅跟随可见状态，运动传感器随订阅启停。[IPC 基础模块](ipc.md)的 SocketLink 分别持有面板、音频和网络连接，断开后通知设备释放当前会话资源，再连接同一端点。Wi-Fi 和蓝牙分别管理网络回调、热点和 RFCOMM。停止时先标记关闭，再关闭套接字并终止重连。
 
 原生 IPC 的 transport 负责监听、同 UID 接入及完整读写。面板读取器先消耗已经缓冲的变长载荷，再开始下一条消息。输入订阅者通过 IDNP 登记，首次收到 IDFG 前台状态，后续按序接收 IDFG 和 IDTC。
+
+蓝牙 RFCOMM 每次只向原生 Guest 栈交付一个会话。已配对设备重连时，Android 关闭旧会话的 RFCOMM 和 HostLink socket，释放双向阻塞读，等待两条转发线程退出后再连接新的 HostLink。停止 Runtime 时同时回收当前会话与等待交接的新连接，停止接受连接；Java 层只转发字节流，iAP2 协议仍由原生 accessoryd 处理。

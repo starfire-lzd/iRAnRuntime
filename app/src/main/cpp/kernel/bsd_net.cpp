@@ -54,6 +54,12 @@
 namespace idroid { extern char g_exe_path[1024]; }
 
 namespace idroid::trap {
+// Explicit service configuration is reset at every guest exec.
+static uint32_t g_listener_interface = 0;
+void set_listener_interface(const char* name) {
+  g_listener_interface = !name || !*name ? 0 : !strcmp(name, "en0") ? 4 : UINT32_MAX;
+}
+
 bool net_route_fd(int fd);
 bool net_lo_reconnect(int fd);
 bool net_ctl_fd(int fd);
@@ -991,6 +997,55 @@ uint32_t local_link_index(int fd, const sockaddr* address) {
   socklen_t len = sizeof bound;
   if (getsockopt(fd, IPPROTO_IP, IP_UNICAST_IF, &bound, &len) || bound) return 0;
   return link.ifindex();
+}
+
+// Source-address binds select the same Android Network as interface-scoped sockets.
+uint32_t source_interface(const sockaddr* address) {
+  if (!address || (address->sa_family != AF_INET && address->sa_family != AF_INET6)) return 0;
+  ifaddrs* interfaces = nullptr;
+  if (getifaddrs(&interfaces)) return 0;
+  uint32_t result = 0;
+  for (auto* entry = interfaces; entry; entry = entry->ifa_next) {
+    if (!entry->ifa_addr || !entry->ifa_name || entry->ifa_addr->sa_family != address->sa_family ||
+        (entry->ifa_flags & IFF_LOOPBACK)) continue;
+    bool same = address->sa_family == AF_INET
+        ? reinterpret_cast<const sockaddr_in*>(address)->sin_addr.s_addr ==
+          reinterpret_cast<const sockaddr_in*>(entry->ifa_addr)->sin_addr.s_addr
+        : !memcmp(&reinterpret_cast<const sockaddr_in6*>(address)->sin6_addr,
+                  &reinterpret_cast<const sockaddr_in6*>(entry->ifa_addr)->sin6_addr, sizeof(in6_addr));
+    if (same) { result = if_nametoindex(entry->ifa_name); break; }
+  }
+  freeifaddrs(interfaces);
+  return result;
+}
+
+int scope_bound_socket(int fd, const sockaddr* address) {
+  if (!address || (address->sa_family != AF_INET && address->sa_family != AF_INET6)) return 0;
+  const bool ipv4 = address->sa_family == AF_INET;
+  const bool wildcard = ipv4 ? !reinterpret_cast<const sockaddr_in*>(address)->sin_addr.s_addr
+      : IN6_IS_ADDR_UNSPECIFIED(&reinterpret_cast<const sockaddr_in6*>(address)->sin6_addr);
+  uint32_t bound = 0;
+  socklen_t size = sizeof bound;
+  const int level = ipv4 ? IPPROTO_IP : IPPROTO_IPV6;
+  const int option = ipv4 ? IP_UNICAST_IF : IPV6_UNICAST_IF;
+  if (getsockopt(fd, level, option, &bound, &size)) return errno;
+  // An explicit interface wins over the service's wildcard listener policy.
+  uint32_t index = bound ? ntohl(bound) : source_interface(address);
+  if (!index && wildcard && g_listener_interface) {
+    if (g_listener_interface != 4) return ENXIO;
+    wifi::Report report{};
+    wifi::current(&report);
+    if (!report.linked()) return ENETDOWN;
+    index = guest_ifindex_to_host(g_listener_interface);
+    if (!index) return ENXIO;
+  }
+  if (!index) return 0;
+  if (int error = wifi::bind_socket_network(fd, index)) return error;
+  if (!bound && wildcard) {
+    const uint32_t host = htonl(index);
+    if (setsockopt(fd, level, option, &host, sizeof host)) return errno;
+  }
+  return 0;
 }
 
 // Datagram sockets may send to different networks on successive calls.
@@ -2659,6 +2714,7 @@ Sys connect_socket(int fd, Address& dst) {
   }
   if (!lo_routed(dst)) {
     if (uint32_t index = local_link_index(fd, dst.ptr())) {
+      if (int error = wifi::bind_socket_network(fd, index)) return Sys::fail(d::err(error));
       index = htonl(index);
       if (setsockopt(fd, IPPROTO_IP, IP_UNICAST_IF, &index, sizeof index)) return Sys::fail(d::err(errno));
     }
@@ -2983,7 +3039,10 @@ Sys bound_interface(int fd, int level, const uint64_t* a, bool get) {
     if (index) {
       index = guest_ifindex_to_host(index);
       if (!index) return Sys::fail(d::ENXIO_);
-      if (!multicast) index = htonl(index);
+    }
+    if (!multicast) {
+      if (int error = wifi::bind_socket_network(fd, index)) return Sys::fail(d::err(error));
+      index = htonl(index);
     }
     return host(setsockopt(fd, level, option, &index, sizeof index));
   }
@@ -4864,7 +4923,10 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
         bool done = false;
         if ((e = lo_route(fd, addr, n == B_bind, &done))) *out = Sys::fail(e);
         else if (done) *out = Sys::ok();
-        else if (n == B_bind) *out = host(bind(fd, addr.ptr(), addr.len));
+        else if (n == B_bind) {
+          if ((e = scope_bound_socket(fd, addr.ptr()))) *out = Sys::fail(d::err(e));
+          else *out = host(bind(fd, addr.ptr(), addr.len));
+        }
         else *out = lo_connected(fd, addr, connect_socket(fd, addr));
       }
       return true;

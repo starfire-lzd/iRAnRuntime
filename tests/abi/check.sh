@@ -5,7 +5,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 out="$here/../../build/abi"
 mode=${1:-xnu}
 mkdir -p "$out/xnu" "$out/guest"
-for name in memory_entry_protection dyldinfo; do
+for name in memory_entry_protection dyldinfo pthread_defaults; do
   case "$mode" in
     build)
       xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=27.0 -O1 -g "$here/$name.c" -o "$out/guest/abi-$name"

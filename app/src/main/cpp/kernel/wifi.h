@@ -253,7 +253,7 @@ struct Command {
   uint32_t magic;       // kCommandMagic ('IDWC')
   uint32_t seq;         // monotonic command sequence (> 0)
   uint32_t op;          // CommandOp
-  uint32_t arg;         // reserved (0)
+  uint32_t arg;         // kCmdJoin: preferred MHz (0 = unspecified); other ops: operation argument
   uint8_t ssid_len;     // 0..32, kCmdJoin
   uint8_t security;     // Security enum, kCmdJoin
   uint8_t bssid[6];     // optional AP lock, all zero = any
@@ -318,6 +318,9 @@ struct NetworkReport {
 static_assert(sizeof(NetworkReport) == 100);
 void report(const Report& r, DefaultRoute primary = {});
 void network_snapshot(NetworkReport* out);
+// The host broker owns Android Network access; zero clears the socket's selection.
+void set_socket_binding_path(const char* path);
+int bind_socket_network(int fd, uint32_t host_index);
 void watch_route(int fd, int protocol);
 void duplicate_route(int from, int to);
 

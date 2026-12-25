@@ -70,6 +70,7 @@ struct ThreadHost {
   std::atomic<uint32_t>* location_wait;
   int32_t* process_suspend_word;
   int32_t guest_execution;
+  uint64_t cpu_register;  // CPU and cluster hint for shared-cache TPIDR_EL0 reads.
 };
 static_assert(__builtin_offsetof(ThreadHost, host_x18) == 8);
 static_assert(__builtin_offsetof(ThreadHost, host_tpidr) == 48);
@@ -157,10 +158,13 @@ void stop_if_suspended(ThreadHost* th, ucontext_t* uc);
 int guest_sigaction(int dsig, uint64_t nsa_addr, uint64_t osa_addr);
 int guest_sigprocmask(ThreadHost* th, int how, uint64_t set_addr, uint64_t oset_addr);
 int guest_sigsuspend(ThreadHost* th, uint32_t dmask);
+int guest_sigwait(ThreadHost* th, uint64_t set_addr, uint64_t sig_addr);
 int guest_sigaltstack(ThreadHost* th, uint64_t nss_addr, uint64_t oss_addr);
 bool guest_sigreturn(ThreadHost* th, ucontext_t* uc, uint64_t uctx_addr, int infostyle, int* err_out);
 bool guest_signal_is_caught(int dsig);
 bool guest_signal_has_pending(ThreadHost* th);
+// Pending signals blocked by the calling thread, in Darwin signal numbering.
+uint32_t guest_sigpending(ThreadHost* th);
 bool guest_sigchld_autoreap();
 void guest_signals_set_mask(ThreadHost* th, uint32_t dmask);
 void guest_signals_reset_default(uint32_t dmask);

@@ -125,6 +125,13 @@ final class WifiNetworks extends ConnectivityManager.NetworkCallback {
         return null;
     }
 
+    synchronized Network networkForIndex(int index) {
+        for (Map.Entry<Network, LinkProperties> entry : links.entrySet())
+            if (index(entry.getValue()) == index) return entry.getKey();
+        Network active = manager.getActiveNetwork();
+        return active != null && index(manager.getLinkProperties(active)) == index ? active : null;
+    }
+
     synchronized LinkProperties properties(Network network) {
         return links.get(network);
     }

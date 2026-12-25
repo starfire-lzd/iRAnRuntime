@@ -14,6 +14,12 @@ Android 负责无线关联、地址配置与实际发包。ikernel 把宿主状�
 
 `network_snapshot()` 提供接口枚举、地址 ioctl、路由表和 NECP 所需的路径。未启动桥接的运行环境沿用宿主出口探测。Wi-Fi 只有直连前缀时，en0 仍有地址和直连路由。未限定接口的远端连接使用宿主默认路径。指定接口的连接使用 Darwin 和 Android 接口索引映射。局域网 UDP 发送按报文选择出口，避免把下一次发送固定在同一张网卡上。
 
+### 套接字的 Android Network 归属
+
+Darwin `IP_BOUND_IF`、`IPV6_BOUND_IF` 和显式 IPv4/IPv6 源地址绑定同时选择 Android Network。非默认 Wi-Fi 直连前缀上的连接也选择对应网络。AndroidWifiBridge 的无线端点在 `hl-wifi.bind` 监听同 UID 请求，ikernel 通过 IPC 描述符传递将原套接字交给 Host。Host 按 LinkProperties 的接口索引选择 Network，在宿主共享库调用 `android_setsocknetwork`；接口索引为零时解除选择。关闭无线端点会结束监听并释放已接入会话。ikernel 保持静态可执行文件。
+
+需要在指定接口接收回调的服务通过服务声明设置 `RUNTIME_LISTENER_INTERFACE=en0`。每次 exec 清除前一映像的配置，再读取本次环境。该配置只为未指定接口和源地址的 IPv4、IPv6 通配地址 bind 选择网络，保留原套接字族、双栈选项和端口。明确的接口或源地址优先；en0 未关联时返回网络不可用，Host 拒绝或断开绑定请求时向调用方返回错误。普通服务保持原有默认网络，UDP 的局域网逐报文出口选择保持独立。
+
 Android 应用专用 Wi-Fi 可以拥有自己的 DHCP 网关，同时由另一张网卡承担默认出口。en0 保留 LinkProperties 的网关，非默认路径的网关路由携带 RTF_IFSCOPE。路由表查询和 PF_ROUTE 事件使用同样的标志。idroid-dns 将 Router 写入服务 IPv4 字典，在服务根键同步设置 PrimaryRank 为 Scoped。切回默认 Wi-Fi 时清除该限制。
 
 原生 wifid 的 `__WiFiDeviceCheckForIPV4ParamsChange` 将地址和网关变化交给 `__WiFiManagerIPv4Callback`。在 K70 的 WPA2 驻留场景中，丢失网关会触发该回调主动发出 DISASSOCIATE reason 8。客户端主动离开也会使用相同原因码。判断意外断开需要同时核对客户端 release 时点和 Host 链路变化。
@@ -60,7 +66,7 @@ guest/runtime-render/test-backboard.sh --network
 Android 的 NetworkCallback、WifiInfo 和 LinkProperties 决定链路、地址与默认路径。idroid-dns 监听 PF_ROUTE 更新 en0 的租约，NECP 负责通知 DNS 变化。
 
 - 扫描使用 Android ScanResultsCallback。Android 拒绝启动扫描或超时时读取带观测时间的缓存。IDWT 沿用命令序号，已取消的扫描不能完成后续请求。5 GHz 扫描列表按 20 MHz 主信道枚举。
-- 加入使用 WifiNetworkSpecifier。IDWJ 返回请求序号和 Android 回调结果，IDWN 返回实际网络。成功要求目标 SSID、可选的 BSSID、认证类型、关联状态和 IPv4 地址匹配。onUnavailable、请求超时或桥断开结束等待。
+- 加入使用 WifiNetworkSpecifier。请求匹配已有 Apple80211 扫描结果的 SSID 和可选 BSSID，把观测频率作为优先扫描提示；同一 SSID 对应多个频率且未限定 BSSID 时不选频率。Android 14 及以上通过 `setPreferredChannelsFrequenciesMhz` 提交提示，其他频段仍由系统扫描，未知频率不推断为 6 GHz。IDWJ 返回请求序号和 Android 回调结果，IDWN 返回实际网络。成功要求目标 SSID、可选的 BSSID、认证类型、关联状态和 IPv4 地址匹配。onUnavailable、请求超时或桥断开结束等待。
 - 断开释放应用持有的 NetworkRequest。系统保存的网络可继续保持连接或自动重连，en0 随实际回调更新。应用网络释放和物理无线电关闭是两个独立事件。
 - 对于原生 wifid 提交的 WPA2 二进制 PSK，宿主可通过 `--wifi-profile-fd FD` 提供一条本次运行授权的配置。输入为两行，分别是 SSID 和口令，读取后关闭描述符。配置只用于同 SSID 的 WPA2 请求。未配置时等待 Android 自己建立匹配的连接。
 
@@ -98,5 +104,5 @@ tests/ikernel/android-network/test.sh
 - Network Agent 尚未覆盖 Nexus 分配、令牌和内核发起的客户端触发消息。
 - 企业网络需要有效的 EAP 配置。部分 Apple80211 查询（如类型 423）、跨 AP 漫游和无线电开关仍需单独验证。
 - 当前快照覆盖 en0 和一条独立的默认 IPv4 路径。第二条路径的完整 SystemConfiguration 服务、IPv6 默认路由和多条并发 VPN 尚未覆盖。
-- 接口索引选择与 Android Network 按 UID 授权是两层机制。设备测试桥不验证应用专属 Wi-Fi 的跨进程网络权限。
+- TCP 诊断桥没有描述符通道，只能验证接口选择。跨 UID 的 Android Network 授权以及真实设备的媒体回调仍需专项验收。
 - 地址事件与 SCDynamicStore 发布异步完成，切换期间两者可能短暂不一致。
