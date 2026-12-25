@@ -21,7 +21,7 @@
 | `buildRuntimeGpu` | GPU 源码、Rust、NDK、`scripts/build-apk-gpu.sh` | `app/build/generated/gpu/jni/` |
 | `buildRuntimeManager`、`buildSceneHost` 等 | Guest 源码、组件 CMake 定义、Xcode iPhoneOS SDK | `app/build/generated/guest/assets/` 下的 Mach-O 文件 |
 | `buildRuntimeServices` | DNS、Trust、RuntimeBoard、MobileGestalt、配对提示、配件传输和服务宿主源码、Guest XPC 与 IPC 静态库 | `app/build/generated/guest/assets/RuntimeServices`，部署为 `/usr/local/bin/runtime-services` |
-| `buildGuestXpc` | `guest/xpc/`、iPhoneOS SDK、clang、libtool | `app/build/xpc/iphoneos-arm64e/libruntime_xpc.a`，供 RuntimeManager 与 RuntimeServices 链接 |
+| `buildGuestXpc` | `guest/xpc/`、iPhoneOS SDK、clang、libtool | `app/build/xpc/iphoneos-arm64/libruntime_xpc.a`，供 RuntimeManager 与 RuntimeServices 链接 |
 | `buildRuntimeDns`、`buildRuntimeTrust` | 自研 DNS 和信任服务源码 | `app/build/standalone/guest/` 下的独立诊断程序，正式包使用 RuntimeServices |
 | `stageGpuBundle` | `runtimeFirmwareRoot` 所选固件的 reims 图形资源 | `app/build/generated/guest/assets/reims-graphics.bundle/` |
 | `buildHostFwprep` | Go、cgo、`scripts/build-fwprep.sh host` | 构建机使用的 `build/host/fwprep` |
@@ -64,12 +64,13 @@ Gradle 通过 `scripts/generate-protocol.py` 将各模块的字段定义分别�
 | 环境 | 构建入口 | 产物 | 链接方 |
 | --- | --- | --- | --- |
 | Android NDK arm64-v8a | `./gradlew :app:buildIkernel`，CMake 目标 runtime_ipc | `app/build/ikernel/libruntime_ipc.a` | ikernel、runtime_display、displayrelay |
-| iPhoneOS arm64e | `./gradlew :app:buildGuestIpc` | `app/build/ipc/iphoneos-arm64e/libruntime_ipc.a` | 位置、信任、输入、场景、CarPlay 提示和会话组件 |
+| iPhoneOS arm64 | `./gradlew :app:buildGuestIpc` | `app/build/ipc/iphoneos-arm64/libruntime_ipc.a` | RuntimeServices、RuntimeSceneHost 与独立诊断程序 |
+| iPhoneOS arm64e | 同上，同时构建两个架构 | `app/build/ipc/iphoneos-arm64e/libruntime_ipc.a` | RuntimeTouch、RuntimeCarPlaySession 等进程内库 |
 
-Guest 组件用 `target_link_libraries` 链接公共静态库。独立桌面、配对提示和 Board 探针按需调用 `buildGuestIpc` 或 `buildGuestXpc`。APK 只打包链接并签名的程序、库和插件。
+Guest IPC 提供 `runtime_ipc`（arm64）和 `runtime_ipc_arm64e` 两个 CMake 目标；`buildGuestIpc` 通过 `guest_ipc` 聚合目标同时构建并导出两份归档。Guest 组件用 `target_link_libraries` 按消费方架构链接公共静态库。独立桌面、配对提示和 Board 探针按需调用 `buildGuestIpc` 或 `buildGuestXpc`。独立构建脚本按消费方架构选择 `iphoneos-arm64` 或 `iphoneos-arm64e` 下的 IPC 归档；XPC 仅提供 arm64 归档。APK 只打包链接并签名的程序、库和插件。
 
 ## Guest 管理与服务宿主
 
-RuntimeManager 是 Guest PID 1，链接 XPC 静态库的 Bootstrap 端，读取 `/System/Library/xpc/launchd.plist` 与 `/usr/local/share/runtime/providers.plist`。全部六个服务模块由同一任务 `dev.iosruntime.services` 的独立 RuntimeServices 进程承载，PID 1 不链接其业务实现。
+RuntimeManager 是 Guest PID 1，链接 XPC 静态库的 Bootstrap 端，读取 `/System/Library/xpc/launchd.plist` 与 `/usr/local/share/runtime/providers.plist`。自研服务模块由同一任务 `dev.iosruntime.services` 的独立 RuntimeServices 进程承载，PID 1 不链接其业务实现。
 
-单独构建使用 `./gradlew :app:buildRuntimeManager :app:buildRuntimeServices`。两个程序均为已签名的 arm64e 文件，共用 XPC 归档，RuntimeServices 另链接 IPC。Release 从 runtime-manifest.json 和 runtime-files 下的 RTD 文件释放 Guest 资源。Debug 额外提供诊断程序及正式 Manager、Services 的副本。
+单独构建使用 `./gradlew :app:buildRuntimeManager :app:buildRuntimeServices`。两个程序均为已签名的 arm64 文件，共用 XPC 归档，RuntimeServices 另链接 IPC。Release 从 runtime-manifest.json 和 runtime-files 下的 RTD 文件释放 Guest 资源。Debug 额外提供诊断程序及正式 Manager、Services 的副本。

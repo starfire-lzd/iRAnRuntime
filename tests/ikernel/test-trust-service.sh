@@ -21,7 +21,7 @@ openssl x509 -req -in "$out/leaf.csr" -CA "$out/root.pem" -CAkey "$out/root.key"
 for name in root leaf; do
     openssl x509 -in "$out/$name.pem" -outform DER -out "$out/$name.der"
 done
-xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=27.0 -O1 -fobjc-arc \
+xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=27.0 -O1 -fobjc-arc \
     -framework Foundation -framework Security "$repo/tests/ikernel/trust-service.m" -o "$out/trust-service"
 codesign --force --sign - "$out/trust-service"
 (cd "$repo" && ./gradlew :app:buildRuntimeServices)

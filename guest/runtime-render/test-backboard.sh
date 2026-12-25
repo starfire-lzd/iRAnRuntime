@@ -260,7 +260,7 @@ if [[ ${IOSRUNTIME_AUDIO_PROBE:-0} == 1 ]]; then
 fi
 if [[ $mode == network ]]; then
     assets=(usr/sbin/wifid usr/libexec/nehelper)
-    xcrun --sdk iphoneos clang -target arm64e-apple-ios16.0 -framework CoreFoundation -framework SystemConfiguration \
+    xcrun --sdk iphoneos clang -target arm64-apple-ios16.0 -framework CoreFoundation -framework SystemConfiguration \
         "$repo/tests/ikernel/network-probe.c" "$repo/tests/ikernel/network-data.c" "$repo/tests/ikernel/network-corewifi.m" -framework Foundation -o "$output/network-probe"
     codesign --force --sign - --entitlements "$repo/tests/ikernel/network-probe.entitlements" "$output/network-probe"
 else

@@ -1,6 +1,6 @@
 # 系统服务与依赖入口
 
-本页按职责定位实现。固件服务名、Mach 服务和启动条件以同版固件的 launchd 声明及项目对它的选择为准。表中顺序不代表所有服务都要在启动时拉起。
+本页按职责定位实现。自研独立程序（Manager、Services、Installer、SceneHost、EA Consumer）和独立诊断默认使用 arm64；注入原生进程的 RuntimeTouch、RuntimeCarPlay{Pairing,Session,Service,App} 及 RuntimeAudio、H264H7 插件使用 arm64e，匹配原生进程 ABI。架构与静态库选择见[客体架构规则](guest.md#客体架构规则)。固件服务名、Mach 服务和启动条件以同版固件的 launchd 声明及项目对它的选择为准。表中顺序不代表所有服务都要在启动时拉起。
 
 | 组件 | 运行位置与职责 | 依赖或调用关系 |
 | --- | --- | --- |
@@ -20,7 +20,7 @@
 | [硬件权限](../guest/runtime-services/permissions/service.m) | RuntimeServices 内的 com.apple.tccd 服务 | 处理 kTCCServiceMotion 和 kTCCServiceMicrophone 的授权预检和请求，核对调用方用途声明与 Android 权限。RuntimeBoard 按硬件状态撤销受影响的执行资格 |
 | [MotionService](../guest/runtime-services/motion/README.md) | RuntimeServices 内的运动子服务 | 接收面板采样间隔，向 IOHID 提供运动和气压数据。ikernel 按 TYPE_PRESSURE 调整 24B156 的气压能力位，原生 CMAltimeter 计算相对高度。罗盘校准查询归 LocationService |
 | [LocationService](../guest/runtime-services/location/README.md) | RuntimeServices 内的定位、航向与[磁场校准](../guest/runtime-services/location/README.md#罗盘校准)子服务 | 缺少 CPAS 时回复错误 103，实时偏置另行查询。原生 CoreLocation 通过 registration 和 synchronous 两个端口访问同一份[定位记录](../guest/runtime-services/location/README.md#定位记录)，受监督宿主重建时 Bootstrap 保留两个端口，AndroidLocationBridge 由 RuntimeService 持有，硬件重连后按当前授权恢复订阅。使用独立 [LocationTrace](analysis/locationd/10-device.md) 对照回调、缓存和授权事件 |
-| [Guest XPC](../guest/xpc/) | Guest 静态库 | RuntimeManager 链接 Bootstrap，RuntimeServices 链接 Listener；NSXPC 服务使用 Foundation 接口 |
+| [Guest XPC](../guest/xpc/) | Guest arm64 静态库 | RuntimeManager 链接 Bootstrap，RuntimeServices 链接 Listener；NSXPC 服务使用 Foundation 接口 |
 | AppManager、IpaArchive | Android 应用目录与 IPA 处理 | 首页通过 ContentResolver 复制 IPA，Host 进程内解析、解压并创建容器元数据，通过 RuntimeControl 同步原生注册 |
 | [RuntimeInstaller](../guest/runtime-manager/register-applications.m) | Guest 自研，导入应用记录 | 读取普通应用目录，通过原生 LaunchServices 登记、撤销并查询 |
 | lsd、installd、containermanagerd | Guest 原生，应用查询、安装与容器管理 | 使用固件服务声明、安装记录和容器元数据 |
@@ -35,6 +35,33 @@
 | [视频服务](video-service.md) | 隔离 Guest 的 `runtime-services --video` 独立接收编码、视频解码和图片解码首包 | [探针声明](../tests/video/provider.plist) 由 RuntimeManager 按需激活。正式远程会话待接入 |
 | H264H7.videoencoder | Guest 系统插件，向 VideoToolbox 注册 `ftvc` 显示编码器及通用 `avc1`、`hvc1` 编码器 | [视频编码](../guest/runtime-video/README.md)，通过 `/dev/idroid-video-encoder`、`avc.sock` 和 VideoEncoderLink 使用 Android MediaCodec |
 | carkitd、airplayd | Guest 原生，车载连接和投屏 | [车载专项说明](carplay-runtime.md)，依赖实际连接和媒体通道 |
+
+## CarPlay 进程内桥接
+
+正式注入由 RuntimeManager 的补充声明和应用场景声明决定，不按应用包名添加适配。
+
+| 动态库 | 加载位置 | 职责 |
+| --- | --- | --- |
+| RuntimeCarPlayPairing | carkitd、wifid | 接管 SecItem 增删改查；carkitd 写入本地配对记录，wifid 使用进程内记录 |
+| RuntimeCarPlaySession | carkitd | 将 CRSetupLauncher 的设置请求发送到 carplay-prompt.sock；传输失败沿用原生入口 |
+| RuntimeCarPlayService | ACCCarPlayService | 将嵌入式 XPC 监听接入 RuntimeManager 的 Mach 服务，并将连接时间事件放到独立串行队列 |
+| RuntimeTouch | 声明 CarPlay 模板场景的应用 | 从面板接收触摸，在目标 CPWindow 中投递 UIKit 事件 |
+| RuntimeCarPlayApp | 声明 CarPlay 模板场景的应用 | 接通场景与本地模板宿主，提供窗口及地图、列表、搜索模板提交 |
+
+airplayd 使用原生会话实现，不注入 Session 库。RuntimeCarPlayDesktop 属于独立桌面探针，不在正式 APK 的默认注入链中。
+
+### 系统层收敛顺序
+
+1. **Keychain 交还原生 securityd。** 服务声明、Keychains 目录和 AppleKeyStore 已有基础。先用无注入 SecItem 客户端验证增删改查、跨进程读取和进程重启后的持久化；缺口落在 securityd 依赖的内核与 AKS 层，通过后撤销 carkitd 和 wifid 的 Pairing 注入。
+2. **提示启动接入系统服务。** RuntimeServices 已持有原生 setupPromptDirector 的 presenter。Session 仅保留原生请求到宿主的启动通知；需实现对应的原生启动入口，再撤销该注入，保留按请求登记和逐次用户确认的时序。
+3. **触摸统一交给 BackBoard。** 通用 HID 输入已有实现，CarPlay 仍依赖进程内 CPWindow。补齐车载显示的 HID 路由、焦点与 windowScene 后，撤销 RuntimeTouch。
+4. **模板宿主收进场景服务。** SceneHost 已能创建 CarPlay 场景，但尚不能替代本地 CPTemplateProviding。补齐真实 listener endpoint 和模板宿主协议后，将模板管理收进系统服务，撤销 RuntimeCarPlayApp。
+
+RuntimeCarPlayService 的监听适配应随通用嵌入式 XPC 启动支持一起收敛。目前 RuntimeManager 按 Mach 服务启动 ACCCarPlayService，尚未提供原生嵌入式服务的启动握手；仅删掉监听适配会失去服务入口。连接时间事件的串行调度仍属于该服务的行为适配。
+
+### 已知限制
+
+原生 securityd 的 SecItem 行为、车载 HID 路由和完整模板端点尚未完成无注入验收，现有功能桥接继续保留。独立桌面探针的渲染和触摸结果不能替代正式 APK 的车载验收。
 
 ## 如何追踪一个组件
 

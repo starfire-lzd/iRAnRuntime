@@ -6,6 +6,6 @@
 
 读线程在链路关闭后重新打开设备。停止通过唤醒管道中断等待中的读写，等待线程退出后销毁端点和连接，关闭设备与管道。端点输出回调按模块代次检查，旧回调不会写入重新启动后的链路。
 
-合并构建时将 `main.m` 编译为 Objective-C，使用 `-DRUNTIME_BUILTIN_SERVICE -fobjc-arc -fblocks`、iPhoneOS arm64e（最低 iOS 17）及 Foundation、pthread。未定义该宏时保留独立程序入口；`build.sh OUTPUT` 构建并签名独立诊断程序。
+合并构建时将 `main.m` 编译为 Objective-C，使用 `-DRUNTIME_BUILTIN_SERVICE -fobjc-arc -fblocks`、iPhoneOS arm64（最低 iOS 16）及 Foundation、pthread。未定义该宏时保留独立程序入口；`build.sh OUTPUT` 构建并签名 arm64 独立诊断程序，最低部署版本为 iOS 17。
 
 `python3 guest/runtime-services/acc-transport/test_lifecycle.py` 在 macOS 上用模拟 ACC 客户端和真实 socketpair 验证字节转发、断开重连、阻塞读线程停止及多轮重启。设备接入和实际 iAP2 协商需通过车机验证。

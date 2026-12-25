@@ -6,7 +6,7 @@
 | --- | --- | --- |
 | Android 构建 | macOS、JDK 17、SDK 35、NDK `30.0.16248370`、CMake 3.22.1 | SDK 路径使用 `local.properties` 的 `sdk.dir` 或 `ANDROID_HOME` |
 | 输入桥宿主测试 | [Robolectric 4.17](https://github.com/robolectric/robolectric)（MIT）、[JUnit 4.13.2](https://github.com/junit-team/junit4)（EPL 1.0） | 从 Maven Central 和 Google Maven 解析测试运行依赖，按[测试说明](testing.md#原生编辑与系统输入法)配置，仅供宿主使用 |
-| Guest 编译 | Android SDK 的 CMake 3.22.1 与同目录 Ninja、Xcode、iPhoneOS SDK、macOS SDK、xcrun、codesign | 使用当前选中的 Xcode，音频输出插件编译时引用 macOS SDK 的 CoreAudio HAL 接口声明，目标为 iPhoneOS arm64e |
+| Guest 编译 | Android SDK 的 CMake 3.22.1 与同目录 Ninja、Xcode、iPhoneOS SDK、macOS SDK、xcrun、codesign | 使用当前选中的 Xcode，音频输出插件编译时引用 macOS SDK 的 CoreAudio HAL 接口声明，自研独立程序默认 iPhoneOS arm64，原生进程内库和插件显式使用 arm64e，详见[客体架构规则](guest.md#客体架构规则) |
 | 构建期资源准备 | Python 3、Go 与 cgo | [工具目录](../tools/)和 [Gradle 任务](build.md) |
 | GPU | Rust、GPU 源码、上游补丁及驱动 | [版本与来源](../tools/gpu/gpu/sources.lock)，驱动见本地输入清单 |
 | 系统根目录 | 同版固件、共享缓存、系统服务、框架和图形资源 | 默认 `local/firmware/root/`，资源打包可指定 `-PruntimeFirmwareRoot=…` |

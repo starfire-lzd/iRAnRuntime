@@ -5,7 +5,7 @@ file(MAKE_DIRECTORY "${headers}")
 file(CREATE_LINK "${MAC_SDK}/System/Library/Frameworks/CoreAudio.framework/Headers"
     "${headers}/CoreAudio" SYMBOLIC)
 add_library(audio_plugin SHARED plugin.c "${HOSTLINK_DIR}/protocol.c")
-set_target_properties(audio_plugin PROPERTIES PREFIX "" SUFFIX "" NO_SONAME YES
+set_target_properties(audio_plugin PROPERTIES OSX_ARCHITECTURES arm64e PREFIX "" SUFFIX "" NO_SONAME YES
     OUTPUT_NAME RuntimeAudio LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/unsigned")
 target_compile_options(audio_plugin PRIVATE -std=c11 -Wno-unused-parameter)
 target_include_directories(audio_plugin PRIVATE "${headers}")

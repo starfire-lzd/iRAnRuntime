@@ -10,7 +10,7 @@ RuntimeManager 链接 Bootstrap 端，决定提供方激活和进程回收；Run
 ./gradlew :app:buildGuestXpc
 ```
 
-构建使用 iPhoneOS SDK、clang 和 libtool，目标为 arm64e。Gradle 的 `buildGuestXpc` 输出 `app/build/xpc/iphoneos-arm64e/libruntime_xpc.a`。Manager 和 Services 通过 CMake 目标 `runtime_xpc` 链接。公共头仅声明接口，实现在独立 C 编译单元中。
+构建使用 iPhoneOS SDK、clang 和 libtool，目标为 arm64。Gradle 的 `buildGuestXpc` 输出 `app/build/xpc/iphoneos-arm64/libruntime_xpc.a`。Manager 和 Services 通过 CMake 目标 `runtime_xpc` 链接。公共头仅声明接口，实现在独立 C 编译单元中。
 
 分享扩展的主服务、`apple-extension-service` 和 `viewservice` 各有独立端口。同名扩展按宿主 PID 区分，只有子进程可登记服务。libxpc 按 PID 查询扩展启动属性时，PID 1 从当前子进程记录返回扩展路径、标识、版本及宿主身份。子进程退出时释放这组端口。
 

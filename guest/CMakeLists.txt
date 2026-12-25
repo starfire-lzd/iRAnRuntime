@@ -36,7 +36,7 @@ add_subdirectory(runtime-carplay-session)
 add_subdirectory(runtime-carplay-service)
 add_subdirectory(runtime-carplay-app)
 add_subdirectory(runtime-audio)
-add_custom_target(guest_main DEPENDS RuntimeManager RuntimeServices runtime-installer
+add_custom_target(guest_main DEPENDS guest_ipc RuntimeManager RuntimeServices runtime-installer
     runtime-scene-host runtime-ea-consumer RuntimeTouch RuntimeCarPlayPairing
     RuntimeCarPlaySession RuntimeCarPlayService RuntimeCarPlayApp RuntimeAudio video)
 include(cmake/Diagnostics.cmake)

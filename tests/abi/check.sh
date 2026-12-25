@@ -8,7 +8,7 @@ mkdir -p "$out/xnu" "$out/guest"
 for name in memory_entry_protection dyldinfo; do
   case "$mode" in
     build)
-      xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=27.0 -O1 -g "$here/$name.c" -o "$out/guest/abi-$name"
+      xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=27.0 -O1 -g "$here/$name.c" -o "$out/guest/abi-$name"
       codesign -s - "$out/guest/abi-$name"
       ;;
     xnu)

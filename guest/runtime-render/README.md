@@ -1,6 +1,6 @@
 # 独立 QuartzCore 渲染服务
 
-RuntimeRender 是用 iOS SDK 构建的 arm64e 客体。测试将 `com.apple.CARenderServer` 的提供方加入 `/usr/local/share/runtime/providers.plist`，由 RuntimeManager 按需启动。它通过
+RuntimeRender 是用 iOS SDK 构建的 arm64 客体。测试将 `com.apple.CARenderServer` 的提供方加入 `/usr/local/share/runtime/providers.plist`，由 RuntimeManager 按需启动。它通过
 QuartzCore 原生 check-in，创建 CAWindowServer 并注册名为 `iOSRuntime` 的
 320×240 虚拟显示。客体通过自身的 bootstrap namespace 查询服务，直接在
 QuartzCore 的 Mach 端口上通信。

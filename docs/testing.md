@@ -14,7 +14,7 @@
 
 ## Guest 增量构建
 
-在装有 Xcode 和 Android SDK CMake 3.22.1 的 Mac 上运行 `python3 -m unittest discover -s tests/ikernel -p 'test_guest_cmake.py'`。测试在 `build/guest-cmake/` 的临时副本中构建视频单目标和正式集合，检查无改动重建、服务单文件、公共头、三组协议、签名权限、场景和音频 plist 的影响范围及缺失产物恢复。无需设备或固件。
+在装有 Xcode 和 Android SDK CMake 3.22.1 的 Mac 上运行 `python3 -m unittest discover -s tests/ikernel -p 'test_guest_cmake.py'`。测试在 `build/guest-cmake/` 的临时副本中构建视频单目标和正式集合，检查无改动重建、服务单文件、公共头、三组协议、签名权限、场景和音频 plist 的影响范围及缺失产物恢复。同时检查已有 arm64e 构建树切换到 arm64、12 项正式产物的架构、arm64/arm64e IPC 与 arm64 XPC 归档、IPC 消费方的链接路径及 7 项诊断程序的架构。无需设备或固件。
 
 ## 应用安装回归
 
@@ -164,7 +164,7 @@ adb -s DEVICE shell run-as dev.androidruntime.ikernel grep NATIVE_LOCATION files
 
 ```sh
 mkdir -p build/runtime-board
-xcrun --sdk iphoneos clang -target arm64e-apple-ios16.0 -fobjc-arc -fblocks -framework Foundation \
+xcrun --sdk iphoneos clang -target arm64-apple-ios16.0 -fobjc-arc -fblocks -framework Foundation \
     tests/ikernel/runtime-board-daemon.m -o build/runtime-board/daemon-monitor
 codesign -f -s - build/runtime-board/daemon-monitor
 ```
@@ -207,7 +207,7 @@ BoardProbe 的“原生断言与到期回调”逐项申请旧式断言，随后
 独立 Guest 探针 `tests/ikernel/native-audio.m` 接受一条 Guest 内的 WAV 路径。用下列命令构建，测试曲目可取自同一脚本生成的 IPA。仅在独立探针根目录部署可执行文件和音轨，通过 RuntimeManager 的 `--probe-exec /usr/local/bin/native-audio /usr/local/bin/track.wav` 运行。探针记录激活、播放、暂停、续播和停止时的端口快照。播放两秒后检查输出和进度，暂停后续播一秒，再停止并释放会话。退出码 0 要求播放时有输出，端口类型按快照单独判读。正式 APK 不包含此探针。
 
 ```bash
-xcrun --sdk iphoneos clang -target arm64e-apple-ios16.0 -fobjc-arc -Wall -Wextra -Werror \
+xcrun --sdk iphoneos clang -target arm64-apple-ios16.0 -fobjc-arc -Wall -Wextra -Werror \
     -framework Foundation -framework AVFoundation tests/ikernel/native-audio.m -o build/music/native-audio
 codesign -f -s - build/music/native-audio
 unzip -p build/music/RuntimeMusic.ipa '*/original-a.wav' > build/music/track.wav

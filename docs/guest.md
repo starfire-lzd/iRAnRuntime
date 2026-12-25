@@ -44,7 +44,15 @@
 
 ## 构建
 
-所有命令均在仓库根目录执行。需要 macOS、完整 Xcode 的 iPhoneOS SDK、`xcrun` 和 `codesign`。脚本自动进行 ad hoc 签名；render 和 scene host 还嵌入显示权限及 DER entitlement。客体架构为 arm64 或 arm64e，具体由各组件脚本指定，不能作为 Android ELF 直接执行。
+所有命令均在仓库根目录执行。需要 macOS、完整 Xcode 的 iPhoneOS SDK、`xcrun` 和 `codesign`。脚本自动进行 ad hoc 签名；render 和 scene host 还嵌入显示权限及 DER entitlement。客体文件不能作为 Android ELF 直接执行。
+
+### 客体架构规则
+
+自研独立程序默认构建为 `arm64`，包括 RuntimeManager、RuntimeServices、runtime-installer、runtime-scene-host、runtime-ea-consumer 及独立诊断程序。各组件的 iOS 最低部署版本保持原有设置。
+
+加载到原生进程内的 `libRuntimeTouch.dylib`、`libRuntimeCarPlay{Pairing,Session,Service,App}.dylib`、RuntimeAudio 和 H264H7 显式构建为 `arm64e`，以匹配所在原生进程的 ABI。苹果固件、共享缓存和第三方 GPU 组件沿用各自的架构。
+
+IPC 静态库同时提供 arm64 和 arm64e，XPC 静态库仅提供 arm64。正式目标与独立构建脚本按消费方架构选择归档，路径和构建入口见[构建说明](build.md#ipc-静态库)。
 
 构建 APK 还需要 JDK 17、Android SDK 35、NDK `30.0.16248370` 和 SDK 中的 CMake 3.22.1。Android SDK 通过 `local.properties` 的 `sdk.dir` 或 `ANDROID_HOME` 指定。
 

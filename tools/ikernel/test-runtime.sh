@@ -148,7 +148,7 @@ grep -Eq '^(\[pid [0-9]+ fd 1\] )?PASS large bootstrap request$' "$out/runtime-r
 
 if device "test -x '$remote/root/usr/sbin/notifyd'"; then
     notify=/usr/local/bin/runtime-notify-test
-    xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=17.0 -fblocks \
+    xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=17.0 -fblocks \
         -Wall -Wextra -Werror -O2 "$repo/tests/ikernel/runtime-notify.c" -o "$out/runtime-notify-test"
     codesign --force --sign - "$out/runtime-notify-test"
     device "cat > '$remote/root$notify' && chmod 755 '$remote/root$notify'" < "$out/runtime-notify-test"

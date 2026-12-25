@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 add_library(RuntimeCarPlayApp SHARED
     main.m vehicle-templates.m vehicle-navigation.m carplay.m)
-set_target_properties(RuntimeCarPlayApp PROPERTIES NO_SONAME YES)
+set_target_properties(RuntimeCarPlayApp PROPERTIES OSX_ARCHITECTURES arm64e NO_SONAME YES)
 target_compile_options(RuntimeCarPlayApp PRIVATE
     -fno-objc-arc -fobjc-weak -O1 -Wno-error
     -Wno-unused-parameter -Wno-deprecated-declarations)

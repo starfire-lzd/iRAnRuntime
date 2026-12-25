@@ -77,7 +77,7 @@ RuntimeBoard 通过 PID 1 的 `RB_HOST` 记录确认当前场景宿主，为它�
 
 ## 编译
 
-RuntimeServices 编译 `service.m`，启用 `-fobjc-arc -fblocks`，目标为 `arm64e-apple-ios16.0`，链接 Foundation 和 `libruntime_xpc.a`。`interfaces.h` 声明固件 24B156 的 RunningBoardServices、BaseBoard 接口。宿主不编译本目录的 `main.m`。
+RuntimeServices 编译 `service.m`，启用 `-fobjc-arc -fblocks`，目标为 `arm64-apple-ios16.0`，链接 Foundation 和 `libruntime_xpc.a`。`interfaces.h` 声明固件 24B156 的 RunningBoardServices、BaseBoard 接口。宿主不编译本目录的 `main.m`。
 
 独立构建保留服务调试入口和 `--client` 原生客户端探针：
 

@@ -76,7 +76,7 @@ def guestMainTargets = [
     buildRuntimeInstaller: ['runtime-installer', 'runtime-installer'],
     buildRuntimeEaConsumer: ['runtime-ea-consumer', 'runtime-ea-consumer'],
     buildH264H7Videoencoder: ['video', 'H264H7.videoencoder'],
-    buildGuestIpc: ['runtime_ipc', null],
+    buildGuestIpc: ['guest_ipc', null],
     buildGuestXpc: ['runtime_xpc', null]
 ]
 def guestDiagnosticTargets = [
@@ -118,8 +118,9 @@ def registerGuestTree = { String tree, String aggregate, targetMap, assets, arch
             }
         }
         if (tree == 'main') {
+            outputs.file layout.buildDirectory.file('ipc/iphoneos-arm64/libruntime_ipc.a')
             outputs.file layout.buildDirectory.file('ipc/iphoneos-arm64e/libruntime_ipc.a')
-            outputs.file layout.buildDirectory.file('xpc/iphoneos-arm64e/libruntime_xpc.a')
+            outputs.file layout.buildDirectory.file('xpc/iphoneos-arm64/libruntime_xpc.a')
         }
         localState.register(buildTree)
         // Ninja tracks included headers and restores individual missing outputs.

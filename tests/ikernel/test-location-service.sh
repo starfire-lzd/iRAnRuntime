@@ -5,7 +5,7 @@ repo=$(cd "$(dirname "$0")/../.." && pwd)
 : "${ANDROID_SERIAL:?select the Android device}"
 base=${1:?expected the prepared device runtime directory}
 out=$(mktemp -d "$repo/build/location-service.XXXXXX")
-xcrun --sdk iphoneos clang -target arm64e-apple-ios16.0 -O1 -fobjc-arc \
+xcrun --sdk iphoneos clang -target arm64-apple-ios16.0 -O1 -fobjc-arc \
     -framework Foundation -framework CoreLocation "$repo/tests/ikernel/location-service.m" -o "$out/location-service"
 codesign --force --sign - "$out/location-service"
 (cd "$repo" && ./gradlew :app:buildRuntimeServices)

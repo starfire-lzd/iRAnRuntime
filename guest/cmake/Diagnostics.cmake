@@ -2,7 +2,6 @@
 
 add_executable(RuntimeDisplay EXCLUDE_FROM_ALL "${GUEST_ROOT}/runtime-display/main.c")
 set_target_properties(RuntimeDisplay PROPERTIES
-    OSX_ARCHITECTURES arm64
     C_STANDARD 17
     C_STANDARD_REQUIRED YES)
 guest_sign(RuntimeDisplay)
