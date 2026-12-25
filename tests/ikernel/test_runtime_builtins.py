@@ -10,6 +10,8 @@ import sys
 import tempfile
 import unittest
 
+from test_guest_cmake import GUEST_BUILD_ROOT, guest_cmake_bin
+
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -37,14 +39,16 @@ class RuntimeBuiltinsTest(unittest.TestCase):
                 self.assertEqual(merged[key], value, path)
 
     def test_location_and_motion_business_link_only_into_service_host(self):
-        with tempfile.TemporaryDirectory() as temporary:
+        GUEST_BUILD_ROOT.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=GUEST_BUILD_ROOT) as temporary:
             directory = Path(temporary)
+            compiled = subprocess.run(['bash', ROOT / 'guest/build-cmake.sh', guest_cmake_bin(),
+                                       directory / 'cmake', directory / 'assets', directory / 'libraries',
+                                       'RuntimeManager', 'RuntimeServices'], capture_output=True, text=True)
+            self.assertEqual(compiled.returncode, 0, compiled.stderr)
             for component, executable in (('runtime-manager', 'RuntimeManager'),
                                            ('runtime-services', 'RuntimeServices')):
-                binary = directory / executable
-                compiled = subprocess.run(['bash', str(ROOT / 'guest' / component / 'build.sh'), str(binary)],
-                                          capture_output=True, text=True)
-                self.assertEqual(compiled.returncode, 0, compiled.stderr)
+                binary = directory / 'assets' / executable
                 symbols = {line.split()[-1] for line in subprocess.check_output(
                     ['xcrun', 'nm', '-g', str(binary)], text=True).splitlines() if line.split()}
                 libraries = subprocess.check_output(['xcrun', 'otool', '-L', str(binary)], text=True)

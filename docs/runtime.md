@@ -37,6 +37,8 @@ RuntimeSceneHost 通过 RB_WATCH_APPS 订阅 RuntimeManager。进程状态变化
 
 启动和结束使用非零请求编号，载荷为 UTF-8 应用标识。结果携带相同编号和错误码。快照编号为零，包含 PID、代次、状态、标识长度与标识。Android 收齐成功结果和符合目标的快照才确认完成。断连时结束在途请求，重连后从首个全量快照恢复，不重放操作。持久化应用目录和运行日志不参与消息传递。
 
+手机文档移除使用 `RC_CONTROL_REMOVE_TASK`（15），载荷为当前安装登记的 UTF-8 应用标识。场景宿主取消该应用尚在等待进程的手机启动请求，按主屏场景登记移除前台或后台窗口。成功结果即可完成请求，进程可以继续存在。双屏面板的“关闭主屏窗口”仍使用 `RC_CONTROL_CLOSE_PRIMARY`，只接受当前前台应用。
+
 ## 后台执行和退出
 
 RuntimeSceneHost 管理窗口的激活与遮挡。主屏切换用 RB_ACQUIRE 转移前台资格，副屏窗口用 RB_VISIBLE 和 RB_HIDDEN 成对增减可见引用。RuntimeManager 在首次激活后按进程计算执行资格。主屏前台、副屏可见或持有有效后台任务的进程可执行。最后一项需求消失后保留一秒失活时间。挂起由 RuntimeManager 调用 pid_suspend，ikernel 在 Guest 用户代码的安全点暂停执行，允许系统调用释放共享资源。pid_resume 恢复原进程。挂起不替换 PID、代次和场景对象。

@@ -24,7 +24,8 @@ done
 xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=27.0 -O1 -fobjc-arc \
     -framework Foundation -framework Security "$repo/tests/ikernel/trust-service.m" -o "$out/trust-service"
 codesign --force --sign - "$out/trust-service"
-"$repo/guest/runtime-services/build.sh" "$out/runtime-services"
+(cd "$repo" && ./gradlew :app:buildRuntimeServices)
+cp -p "$repo/app/build/generated/guest/assets/RuntimeServices" "$out/runtime-services"
 adb -s "$ANDROID_SERIAL" push "$out/runtime-services" "$base/root/usr/local/bin/runtime-services" >/dev/null
 adb -s "$ANDROID_SERIAL" shell "mkdir -p '$base/root/usr/local/share/trust-tests'"
 adb -s "$ANDROID_SERIAL" push "$out/leaf.der" "$out/root.der" "$base/root/usr/local/share/trust-tests/" >/dev/null

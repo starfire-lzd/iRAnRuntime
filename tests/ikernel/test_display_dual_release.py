@@ -25,6 +25,7 @@ class DualDisplayReleaseTest(unittest.TestCase):
         shared = source[source.index('struct FrameRelease {'):source.index('// The generation check')]
         callback = function(source, 'static void on_buffer_release(')
         harness = r'''
+#define _GNU_SOURCE
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -102,7 +103,22 @@ int main(void) {
     frame = group(2,0);
     on_buffer_release(frame, fence()); on_buffer_release(frame, fence());
     assert(acknowledgements == 3 && shutdowns == 1);
-    fail_merge = 0; defer = 1; closes = 0;
+    fail_merge = 0;
+    g_current_release = frame = group(2,1);
+    g_current_ready = 1;
+    g_current_acquire = fence();
+    int preview = -1;
+    assert(retain_current_frame(&preview) == frame && frame->pending == 3);
+    assert(preview >= 0 && preview != g_current_acquire);
+    drop_current_frame();
+    assert(fcntl(preview,F_GETFD) >= 0);
+    close(preview);
+    on_buffer_release(frame, fence()); on_buffer_release(frame, fence());
+    assert(acknowledgements == 3);
+    on_buffer_release(frame, fence());
+    assert(acknowledgements == 4);
+    assert(!retain_current_frame(&preview));
+    defer = 1; closes = 0;
     on_buffer_release(group(1,0), fence());
     assert(deferred == 1 && closes == 1);
     return 0;

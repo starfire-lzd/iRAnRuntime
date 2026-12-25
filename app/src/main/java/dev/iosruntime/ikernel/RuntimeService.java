@@ -72,6 +72,7 @@ public final class RuntimeService extends Service {
     }
 
     private boolean initialLaunch = true;
+    private String initialBundle;
     private RuntimeControl control;
     private final GpuHost gpu = new GpuHost();
     private volatile Process guest;
@@ -85,6 +86,7 @@ public final class RuntimeService extends Service {
         status = "正在准备运行环境";
         wireless = intent != null && intent.getBooleanExtra("carplay_viewer", false);
         bundleId = wireless || intent == null ? null : intent.getStringExtra("runtime_bundle_id");
+        initialBundle = bundleId;
         running = true;
         locationBridge(this).setWorkspaceActive(true);
         stateChanged();
@@ -125,7 +127,6 @@ public final class RuntimeService extends Service {
             control.observeDisplay(this::updateDisplay);
             control.observeExit(exit -> android.util.Log.i("AndroidRuntime",
                     "Guest exit pid=" + exit.pid + " generation=" + exit.generation + " wait=" + exit.waitStatus));
-            String initialBundle = bundleId;
             boolean initialDevice = wireless;
             session = this;
             AppManager apps = new AppManager(this);
@@ -259,6 +260,36 @@ public final class RuntimeService extends Service {
         NativePanelActivity.refreshDisplays();
         stateChanged();
         if (target == null) NativePanelActivity.finishEmptySceneSession();
+    }
+
+    static int processGeneration(String id) {
+        RuntimeService owner = session;
+        return owner == null || id == null ? 0 : owner.control.generation(id);
+    }
+
+    @Override public void onTaskRemoved(Intent root) {
+        if (stopping || wireless || root == null || root.getComponent() == null ||
+                !IpaTaskActivity.class.getName().equals(root.getComponent().getClassName())) return;
+        try {
+            org.json.JSONObject app = IpaTaskActivity.resolve(this, root.getData());
+            if (app == null) return;
+            String id = app.getString("id");
+            if (initialLaunch) {
+                if (Objects.equals(initialBundle, id)) initialBundle = null;
+                return;
+            }
+            if (session != this) return;
+            control.removeTask(id, error -> {
+                if (error != null) android.util.Log.w("AndroidRuntime", "Remove task " + id + ": " + error);
+                else if (session == this && Objects.equals(bundleId, id)) {
+                    bundleId = null;
+                    NativePanelActivity.refreshRuntime();
+                    stateChanged();
+                }
+            });
+        } catch (Exception error) {
+            android.util.Log.w("AndroidRuntime", "Cannot resolve removed task", error);
+        }
     }
 
     static void closePrimary(java.util.function.Consumer<String> done) {

@@ -123,6 +123,11 @@ public final class Check {
    control.setDevice(false,x->results.add(x==null?"ok":x));
    device=read(s);check(device.payload[0]==0);
    result(s,device.requestId,0);check("ok".equals(results.poll(2,TimeUnit.SECONDS)));
+   control.removeTask("background.app",x->results.add(x==null?"ok":x));
+   RuntimeControlProtocol.ControlFrame removed=read(s);
+   check(removed.op==RuntimeControlProtocol.CONTROL_REMOVE_TASK &&
+         new String(removed.payload,java.nio.charset.StandardCharsets.UTF_8).equals("background.app"));
+   result(s,removed.requestId,0);check("ok".equals(results.poll(2,TimeUnit.SECONDS)));
    control.closePrimary("a",x->results.add(x==null?"ok":x));
    RuntimeControlProtocol.ControlFrame close=read(s);
    check(close.op==RuntimeControlProtocol.CONTROL_CLOSE_PRIMARY && new String(close.payload,java.nio.charset.StandardCharsets.UTF_8).equals("a"));
@@ -133,6 +138,7 @@ public final class Check {
    check(results.poll(100,TimeUnit.MILLISECONDS)==null);
    send(s,RuntimeControlProtocol.CONTROL_SNAPSHOT,0,record("a"));
    check("ok".equals(results.poll(2,TimeUnit.SECONDS)));states.take();
+   check(control.generation("a")==1 && control.generation("missing")==0);
    control.request("a",true,x->results.add(x==null?"ok":x));
    RuntimeControlProtocol.ControlFrame b=read(s);check(b.op==RuntimeControlProtocol.CONTROL_TERMINATE);
    send(s,RuntimeControlProtocol.CONTROL_SNAPSHOT,0,record("a",5));

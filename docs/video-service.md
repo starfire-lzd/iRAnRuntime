@@ -35,11 +35,25 @@ RuntimeServices 视频进程（runtime-services --video）
                                       └─ VideoDecoderLink → MediaCodec 解码
 ```
 
-在 [providers.plist](../guest/runtime-manager/providers.plist) 的 `Providers` 增加一个独立任务 `dev.iosruntime.video`，使用 `ProgramArguments` 传入 `/usr/local/bin/runtime-services` 和 `--video`。三个名称归同一任务，分别 check-in，端口关闭后重建。沿用 [RuntimeManager](../guest/runtime-manager/main.c) 按任务共享 PID 的逻辑。首个查询激活服务，后续并发查询等待各自端口就绪。普通播放无需连接车机。
+[隔离声明](../tests/video/provider.plist)将三个名称登记到同一个按需任务 `dev.iosruntime.video`。它沿用 [RuntimeManager](../guest/runtime-manager/main.c) 的任务级 PID，逐个 check-in，并为每个名称设置 `ResetAtClose`。基础宿主常驻并接受监督，视频任务只由查询触发。正式 [providers.plist](../guest/runtime-manager/providers.plist) 仍保留原有播放路径。
 
 [RuntimeServices](../guest/runtime-services/main.m) 在启动通用子服务前分流参数。视频进程只初始化 `guest/runtime-services/video/`，基础宿主继续运行 DNS、Trust 和 RuntimeBoard。复用同一个 Mach-O，单独回收编解码会话占用的内存和硬件实例。视频进程退出时仅重置其端口，客户端重新创建会话。正常停止由 RuntimeManager 统一管理。
 
 服务端的消息解析、会话状态、帧调度和错误响应均由项目实现。沿用 [Guest XPC 库](../guest/xpc/README.md) 和 Mach 基础通信。苹果原版 `videocodecd` 与 `VT*SessionServerStart*` 均不参与服务。探针中的 CoreMedia 身份初始化仅用于对照。视频服务不调用高层 VideoToolbox 会话 API，避免请求再次路由到自身。
+
+## 隔离协议探针
+
+在 macOS 上执行 `bash tests/video/build-probe.sh`，使用 Python 3、Xcode iPhoneOS SDK 和 codesign 在 `build/video/probe/` 生成签名的 `runtime-services`、`video-client` 和合并后的 `providers.plist`。脚本只生成本地产物。隔离 Guest 根目录分别使用 `/usr/local/bin/` 下的两个可执行文件和 `/usr/local/share/runtime/providers.plist`。先放入独立的单帧 Annex B 样本（含 SPS、PPS 和 IDR）及 HEIC 样本。每行作为一次独立的 Guest 启动参数：
+
+```sh
+/usr/local/bin/runtime-manager --probe-exec /usr/local/bin/video-client encode /private/var/tmp/out.h264
+/usr/local/bin/runtime-manager --probe-exec /usr/local/bin/video-client decode /private/var/tmp/input.h264
+/usr/local/bin/runtime-manager --probe-exec /usr/local/bin/video-client heic /private/var/tmp/input.heic
+```
+
+[普通客户端](../tests/ikernel/video-client.m) 使用 640×480 NV12 编码、视频范围 NV12 解码和 ImageIO 像素读取。每次调用限时 15 秒。编码成功后可将同轮输出交给解码用例。对照 `VIDEO client`、Manager 启动 PID、三个 `RuntimeVideo` check-in 与实际收到消息的名称。[接收端](../guest/runtime-services/video/service.h) 通过 Mach 端口集收包，隔离声明开启 `RUNTIME_TRACE_SERVICES`，记录消息 ID、权利、带外描述符和最多 64 字节的内联前缀。未知请求由 `mach_msg_destroy` 释放。首包采集阶段观察客户端错误或超时，成功出帧须同时具备服务处理、硬件输出和客户端回调证据。
+
+宿主运行 `python3 -m unittest discover -s tests/video -v`。Mach 用例替换 check-in 并用本机内核投递消息，验证三个端口的路由、大消息重收和回复权回收。传输用例使用 socketpair 对照插件与 [AvcProtocol](../app/src/main/java/dev/iosruntime/ikernel/AvcProtocol.java)。[解码传输](../guest/runtime-services/video/decoder.h) 读取配置结果、按提交顺序编号、按返回编号取目标缓冲区，排空后拒绝新帧。宿主用例检查延迟到排空时逆序返回的两帧及 NV12 平面步幅。
 
 ## 协议与会话
 
@@ -56,10 +70,10 @@ RuntimeServices 视频进程（runtime-services --video）
 
 ## 宿主与插件衔接
 
-- 编码复用 [RuntimeVideo](../guest/runtime-video/README.md) 的帧格式与 [VideoEncoderLink](../app/src/main/java/dev/iosruntime/ikernel/VideoEncoderLink.java)。`ftvc`、`avc1` 使用 `EAVC`，`hvc1` 使用 `EHVC`。抽取不依赖插件注册的传输代码供服务和插件链接。首版输入为 8 位 NV12，区分 `420v` 与 `420f`。保留强制关键帧、参数集和源时间戳。
+- 编码复用 [RuntimeVideo](../guest/runtime-video/README.md) 的帧格式与 [VideoEncoderLink](../app/src/main/java/dev/iosruntime/ikernel/VideoEncoderLink.java)。`ftvc`、`avc1` 使用 `EAVC`，`hvc1` 使用 `EHVC`。[共享传输](../guest/runtime-video/transport.h) 独立于插件注册。首版输入为 8 位 NV12，区分 `420v` 与 `420f`。保留强制关键帧、参数集和源时间戳。
 - 解码遵循 [AvcProtocol](../app/src/main/java/dev/iosruntime/ikernel/AvcProtocol.java)，`IAV1` 表示 H.264，`IHV1` 表示 HEVC。对照现有 [avc.cpp](../app/src/main/cpp/kernel/avc.cpp) 的参数集、位深、重排与排空。HEVC Main、Main10 和 P010 分开验收。现有共享表面 ioctl 限于 macOS 路径，不能直接当作 iOS 能力。
-- [VideoDecoderLink](../app/src/main/java/dev/iosruntime/ikernel/VideoDecoderLink.java) 当前在读取编码标记前就可能按解码能力结束连接。拆分硬件能力声明与请求分派，覆盖仅有编码能力的设备；独立编码探针不经过这一分支。
-- [bsd.cpp](../app/src/main/cpp/kernel/bsd.cpp) 当前检查解码器注册位和可执行路径。新服务按实际宿主能力和视频任务身份打开设备，同路径的基础宿主不应被识别成视频进程。迁移后移除 iOS 对 [signals.cpp](../app/src/main/cpp/kernel/signals.cpp) 注册拦截及 [固件地址表](../app/src/main/cpp/kernel/avc.h) 的依赖，保留 macOS 路径。
+- [VideoDecoderLink](../app/src/main/java/dev/iosruntime/ikernel/VideoDecoderLink.java) 先分派 `EAVC` 和 `EHVC`，解码能力位只限制解码请求。
+- [bsd.cpp](../app/src/main/cpp/kernel/bsd.cpp) 对 iOS 的 `/usr/local/bin/runtime-services --video` 使用宿主握手判断 AVC 和 HEVC 解码能力。每次 exec 重置身份，同路径的基础宿主无此权限。迁移后移除 iOS 对 [signals.cpp](../app/src/main/cpp/kernel/signals.cpp) 注册拦截及 [固件地址表](../app/src/main/cpp/kernel/avc.h) 的依赖，保留 macOS 路径。
 - 保留 `H264H7.videoencoder`。自定义文件名 `RuntimeVideo.videodecoder` 在本版未自动加载，空闲的 `H264H6.videodecoder` 可触发 `H264H6Register`。只有确认客户端需要解码能力声明且宿主能兑现时才交付解码插件。插件不替代远程服务。
 
 ## 与构建迁移的关系
@@ -68,8 +82,10 @@ RuntimeServices 视频进程（runtime-services --video）
 
 ## 验收与已知限制
 
+目前尚未采集 24B156 三个端口的实际首包，未确定连接、创建、提交与回调协议。视频进程尚未将请求交给编解码传输。正式注册、MediaCodec 出帧及进程重建待验证。
+
 标准 APK 从空工作区启动。使用相同输入分别记录客户端请求、服务端收到的操作、宿主实际编码器或解码器、首帧、排空及释放。先完成 AVC 双向单帧，再验证 HEVC、连续播放、拖动、并发、客户端退出和视频进程重启。外接设备另验原生 CarPlay 会话及接收端出图。
 
-当前随包根目录缺少原版服务，普通客户端编码创建返回 `1102`，视频解码在远程连接阶段出现客户端异常，HEIC 能读尺寸但取不到像素。服务身份探针未覆盖真实远程会话或原版 airplayd 的内部选项。透明 HEVC 样本的参考 Alpha 为 127，Guest 原生对照和测试插件回退均为 255。HEIC、透明通道和普通视频分别验收，不能将可解码主图层视为透明度正确。移除现有 iOS 拦截前必须证明远程路径覆盖原有播放能力，并明确处理这些格式。
+24B156 基线中，普通客户端编码创建返回 `1102`，视频解码在远程连接阶段出现客户端异常，HEIC 能读尺寸但取不到像素。服务身份探针未覆盖真实远程会话或原版 airplayd 的内部选项。透明 HEVC 样本的参考 Alpha 为 127，Guest 原生对照和测试插件回退均为 255。HEIC、透明通道和普通视频分别验收，不能将可解码主图层视为透明度正确。移除现有 iOS 拦截前必须证明远程路径覆盖原有播放能力，并明确处理这些格式。
 
 实施顺序见[视频服务待办](todo.md#guest-视频编解码服务)。

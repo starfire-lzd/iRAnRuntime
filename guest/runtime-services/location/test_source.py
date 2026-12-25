@@ -127,9 +127,16 @@ int main(void) {
         NSCAssert(![offline[@"connected"] boolValue] && [offline[@"authorization"] intValue] == 4, @"disconnect preserves actual permission");
         host = prepare();
         sendJSON(host, @{@"kind": @1, @"authorization": @2, @"enabled": @YES, @"precise": @NO, @"compass": @YES});
-        NSCAssert(action(host) == 4 && action(host) == 7, @"reconnect restores aggregate");
+
         await(events);
         NSCAssert([runtime_location_source_state()[@"authorization"] intValue] == 2, @"reconnect permission is current");
+        duplicate.fd = host;
+        NSCAssert(poll(&duplicate, 1, 50) == 0, @"denied reconnect cannot replay old subscriptions");
+        sendJSON(host, @{@"kind": @2, @"fix": fix});
+        sendJSON(host, @{@"kind": @1, @"authorization": @4, @"enabled": @YES});
+        await(events);
+        NSCAssert([last[@"kind"] intValue] == 1, @"discard fix while denied");
+        NSCAssert(action(host) == 4 && lastBackground && action(host) == 7, @"restore after grant");
         runtime_location_source_update(false, false, false);
         NSCAssert(action(host) == 5 && action(host) == 8, @"release hardware demands");
         runtime_location_source_stop(); runtime_location_source_stop();
@@ -156,7 +163,7 @@ int main(void) {
         runtime_location_source_update(true, false, false);
         host = prepare();
         sendJSON(host, @{@"kind": @1, @"authorization": @0, @"enabled": @YES, @"precise": @NO});
-        NSCAssert(action(host) == 4 && action(host) == 3, @"deferred demand and authorization restored");
+        NSCAssert(action(host) == 3, @"authorization precedes deferred demand");
         await(events);
         runtime_location_source_stop();
         close(host);

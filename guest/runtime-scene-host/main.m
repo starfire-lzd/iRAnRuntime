@@ -270,6 +270,7 @@ static int dismissInterstitialOverlayForExperiment(void) {
 @property(nonatomic, strong) id<SceneContext> context;
 @property(nonatomic, strong) CALayer *root;
 @property(nonatomic, strong) CALayer *primaryRoot;
+@property(nonatomic, strong) NSMutableDictionary<NSString *, id> *resolvingTasks;
 @property(nonatomic, copy) void (^pendingPresentation)(int);
 @property(nonatomic) pid_t presentationPID;
 @property(nonatomic) uint32_t presentationGeneration;
@@ -1072,7 +1073,7 @@ static void showLayerForPID(RuntimeSceneHost *host, pid_t pid) {
         self.foregroundApp = next;
         return;
     }
-    if (self.secondary || self.pendingSecondary) {
+    if (self.secondary || self.pendingSecondary || self.layersByPID.count) {
         showLayerForPID(self, 0);
         return;
     }
@@ -1225,12 +1226,18 @@ static void attachAuxSceneLayer(RuntimeSceneHost *host, pid_t pid, uint32_t gene
 }
 
 static void resolveLaunchedApp(RuntimeSceneHost *host, NSString *bundle, int attempt, void (^completion)(int)) {
+    if (!attempt) {
+        completion = [completion copy];
+        host.resolvingTasks[bundle] = completion;
+    }
     if (attempt >= 100) {
+        [host.resolvingTasks removeObjectForKey:bundle];
         sceneLog("RuntimeSceneHost launched app resolution timeout bundle=%s\n", bundle.UTF8String);
         completion(ETIMEDOUT);
         return;
     }
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        if (host.resolvingTasks[bundle] != completion) { completion(ECANCELED); return; }
         RBRecord alt = {.role = RB_APP};
         snprintf(alt.bundle, sizeof alt.bundle, "%s", bundle.UTF8String);
         int error = rb_call(RB_QUERY, &alt, MACH_PORT_NULL);
@@ -1258,6 +1265,7 @@ static void resolveLaunchedApp(RuntimeSceneHost *host, NSString *bundle, int att
             resolveLaunchedApp(host, bundle, attempt + 1, completion);
             return;
         }
+        [host.resolvingTasks removeObjectForKey:bundle];
         RBRecord previous = host.foregroundApp;
         pid_t previousOwner = host.owner;
         NSString *previousBundle = host.bundleIdentifier;
@@ -1829,6 +1837,21 @@ static void performApplicationOperation(RuntimeSceneHost *host, NSString *op, NS
         completion(0);
         return;
     }
+    if ([op isEqualToString:@"remove-task"]) {
+        if (externalDisplay()) { completion(ENOTSUP); return; }
+        [host.resolvingTasks removeObjectForKey:bundle];
+        NSNumber *target = [host.bundleIdentifier isEqualToString:bundle] ? @(host.owner) : nil;
+        for (NSNumber *key in host.generationsByPID) {
+            if ([host.bundleByPID[key] isEqualToString:bundle]) {
+                target = key;
+                break;
+            }
+        }
+        if (target && ![host.terminatingPIDs containsObject:target])
+            [host releaseWindowForPID:target.intValue selectFallback:NO];
+        completion(0);
+        return;
+    }
     if ([op isEqualToString:@"close-primary"]) {
         if (!host.secondary || externalDisplay()) { completion(ENOTSUP); return; }
         if (!host.owner || ![host.bundleIdentifier isEqualToString:bundle]) { completion(ESTALE); return; }
@@ -2219,6 +2242,7 @@ int main(int argc, char **argv) {
         host.scenesByPID = [NSMutableDictionary dictionary];
         host.applicationScenesByPID = [NSMutableDictionary dictionary];
         host.generationsByPID = [NSMutableDictionary dictionary];
+        host.resolvingTasks = [NSMutableDictionary dictionary];
         host.terminatingPIDs = [NSMutableSet set];
         host.layersByPID = [NSMutableDictionary dictionary];
         host.dashboardScenesByPID = [NSMutableDictionary dictionary];

@@ -9,11 +9,16 @@
 | Darwin ABI 对照 | `tests/abi/check.sh xnu` | macOS 观测与内核语义差异 |
 | 客体探针构建 | `tests/abi/check.sh build` | iPhoneOS SDK、编译与签名产物 |
 | 正式用户路径 | [Gradle 安装和 APK 操作](../README.md#构建和安装) | 资源释放、服务启动、面板和实际输入 |
+| [视频端口与传输](video-service.md#隔离协议探针) | `bash tests/video/build-probe.sh` 构建隔离探针，`python3 -m unittest discover -s tests/video -v` 验证宿主传输 | 分别检查端口、描述符、帧编号和像素步幅 |
 | 车载交互 | 从 APK 进入无线桌面，操作真实接收端 | 分别核对连接、场景、视频帧和触控回传 |
+
+## Guest 增量构建
+
+在装有 Xcode 和 Android SDK CMake 3.22.1 的 Mac 上运行 `python3 -m unittest discover -s tests/ikernel -p 'test_guest_cmake.py'`。测试在 `build/guest-cmake/` 的临时副本中构建视频单目标和正式集合，检查无改动重建、服务单文件、公共头、三组协议、签名权限、场景和音频 plist 的影响范围及缺失产物恢复。无需设备或固件。
 
 ## 应用安装回归
 
-构建两个变体后运行 `python3 -m unittest discover -s tests/ikernel -p 'test_runtime_apk.py'`，检查首页、进程归属、两份 APK 系统资源和固定 RuntimeManager 入口。macOS 上的 `test_application_registration.py` 用 Foundation 检查原生记录构造和注销选择。用 test_ipa_archive.py、test_ipa_plist.py 检查 APK 使用的 Java 解析器和容器格式。test_manager_catalog.py、test_runtime_control.py 覆盖活动进程保护、同步应答和断线重连。
+构建两个变体后运行 `python3 -m unittest discover -s tests/ikernel -p 'test_runtime_apk.py'`，检查首页、进程归属、两份 APK 系统资源和固定 RuntimeManager 入口。保留同轮的 `app/build/generated/guest/assets/`，测试会解压两个变体内的 RTD，逐字节对照 12 项正式产物、驱动 Info.plist 和 CodeResources，并核对 Debug 诊断清单与 Release 隔离。macOS 上的 `test_application_registration.py` 用 Foundation 检查原生记录构造和注销选择。用 test_ipa_archive.py、test_ipa_plist.py 检查 APK 使用的 Java 解析器和容器格式。test_manager_catalog.py、test_runtime_control.py 覆盖活动进程保护、同步应答和断线重连。
 
 用 `tests/ikernel/build-uikit-ipa.sh scene` 和 `legacy` 生成不同标识的样本。将样本作为普通文件放入手机下载目录，从首页和文件管理器分别打开。确认安装、重启、升级和卸载后核对用户目录、应用自己的数据和 Guest 的 `/private/var/tmp/runtime-installer.log` 中的 `RuntimeInstaller lsd=`。样本文件不属于 APK 运行依赖。
 
@@ -37,6 +42,10 @@
 
 
 用 `bash tests/ikernel/build-uikit-ipa.sh text-input build/TextProbe.ipa` 生成独立的 UIKit 输入样本，按普通 IPA 导入。依次点击 First、Second、密码框、多行框和 End editing。对照 `runtime-manager.log` 中 TextProbe 的动态库加载情况、场景标识、原生编辑通知、UTF-16 选区与 TextInputService 的会话标识。First 输入 `Hello AndroidRuntime` 后应有变更通知、`expected=1` 和选区 20…20。切换至 Second 后验证旧会话不能修改新控件。仅有焦点通知或监听器启动日志不能证明 RTI 编辑成功。
+
+- 从 Second 单击 Password，再单击 Password 2，每次只输入一个测试字符。结合录屏、`TextProbe tap`、`focus`、RTI 会话和各框掩码确认首次点按是否生效。两个密码框分别统计[即时校验](password-input.md#即时校验)，不记录正文。
+- 点「Open Web editing sample」，滚动到本地网页。分别在 First、网页单行框和多行框输入 `a😀b`，选中表情，确认 UTF-16 选区 1…3，替换为「好」后应显示 `a好b`，光标在 2。多行框另测换行，在富文本区选中一个单词后用中文候选替换。对照 `TextProbe web` 的目标、焦点、input 和选区事件及画面。若页面未加载，单独记录 WebKit 启动状态。
+- 在主副屏分别建立输入会话，保留未确认组合后切换应用、移除副屏、重连面板、重启 RuntimeServices，每次恢复后仅提交一次新字符。对照各屏编号、RTI 操作和控件最终内容，旧编号不得再发起编辑，已提交操作不得重放。
 
 用 `bash tests/ikernel/build-uikit-ipa.sh navigation build/Navigation.ipa` 生成 UIKitProbe，通过首页「安装 IPA」导入。样本枚举已加载的动态库，应显示 No Runtime injection。点 Push 后分别测试左缘右滑、导航栏返回和 Android 系统返回。NativePanelActivity 通过 HostLink 触控发送左缘右滑；Push 应退一层。点 Present 后从标题栏下滑，Present 应关闭，Locked 应保留并由 Done 关闭。根页通过 Android Home 回到桌面。逐次核对页面标题、深度和任务恢复后的状态，不能只看触控日志。
 
@@ -125,6 +134,8 @@ K70 安装标准 APK 后，从首页启动工作区，通过 `adb shell ss -xl` 
 
 ## 原生 CoreLocation 设备验证
 
+[真机字段对照](analysis/locationd/10-device.md)使用独立 UIKit 样本。macOS 执行 `bash tests/ikernel/location-trace/build.sh`，用 iPhoneOS SDK、codesign 和 ditto 将 main.m 与 Info.plist 打成 `build/location-trace/LocationTrace.ipa`，不连接设备。安装运行后会请求定位并在应用容器记录真实坐标，后台采集结束后点停止。Python 3 标准库工具 `python3 tests/ikernel/location_trace.py LOG.jsonl` 将导出的事件转换为标准输出 JSONL，`--same-site` 增加同地点精度对照。执行 `python3 -B tests/ikernel/test_location_trace.py` 验证两种布局、缓存匹配、授权与精度过滤。
+
 先从普通工作区停止运行，确保 AndroidRuntime 已获前台位置权限且设备定位开启。Debug APK 自带独立客户端，使用随包 RuntimeManager 和 RuntimeServices。
 
 ```sh
@@ -137,7 +148,11 @@ adb -s DEVICE shell run-as dev.androidruntime.ikernel grep NATIVE_LOCATION files
 
 ## 原生 CoreMotion 设备验证
 
-[运动探针](../guest/runtime-services/motion/README.md#验证) 使用 Debug APK 的 native-motion 入口，连接真实 Android 传感器。在 Android 设置中依次拒绝、允许、撤销身体活动权限，每次重新启动探针，核对 NATIVE_MOTION authorization 依次为 2、3、2。有气压计且已授权时，核对两轮 NATIVE_MOTION altitude 回调和停止后的静默。Android sensorservice 的 hPa 读数应约为 CMAltitudeData.pressure 的 10 倍。无气压计时核对 barometer=0、hid=0，单独记录 native 的值。与正式工作区共用面板端点，运行前先停止工作区。宿主运行 `python3 tests/ikernel/test_motion_service.py`，覆盖采样间隔、首包处理、按通道分发、断线重订阅和停止重启。
+[运动探针](../guest/runtime-services/motion/README.md#验证) 使用 Debug APK 的 native-motion 入口，连接真实 Android 传感器。在 Android 设置中依次拒绝、允许、撤销身体活动权限，每次重新启动探针，核对 NATIVE_MOTION authorization 依次为 2、3、2。有气压计且已授权时，核对两轮 NATIVE_MOTION altitude 回调和停止后的静默。Android sensorservice 的 hPa 读数应约为 CMAltitudeData.pressure 的 10 倍。无气压计时要求 `barometer=0 hid=0 native=0`，有气压计时三项均为 1，授权变化不改变硬件结论。与正式工作区共用面板端点，运行前先停止工作区。宿主运行 `python3 tests/ikernel/test_motion_service.py`，覆盖采样间隔、首包处理、按通道分发、断线重订阅和停止重启。
+
+宿主执行 `python3 tests/ikernel/test_motion_capabilities.py`，检查五处能力常量、版本和范围不匹配、fork 继承。用 [iPhone 罗盘采集应用](../tests/compass-reference/README.md) 导出提示与航向 JSONL。
+
+缺少 CPAS 时，`native-location` 在航向订阅和停止后均应收到 `kCLConnectionMessageError` 和数字 `CMErrorMessage=103`，实时偏置扩展单独核对。另起 `native-motion`，按 `NATIVE_MOTION pid=` 对齐同轮 `LocationService compass pid=` 日志，检查原生查询后的磁场与姿态回调、停止及重订阅。没有对应请求时，原生错误消费行为仍待验证。
 
 ## 守护进程状态与死亡通知
 
@@ -160,6 +175,10 @@ codesign -f -s - build/runtime-board/daemon-monitor
 
 执行 `bash tests/ikernel/build-uikit-ipa.sh board build/board-work/BoardProbe.ipa`。通过首页文件选择器安装普通 IPA。点击开始后台定位和申请短任务，切换至其他 IPA 后在 RuntimeManager 日志按 PID 和代次核对 `reason=location` 和 `reason=task`。短任务到期后应仍有定位资格，返回停止定位，再切走验证挂起。测试界面只显示回调次数，不记录位置。若 Android 未授权位置，预期没有定位资格。测试结束后停止定位、结束短任务并退出应用。
 
+重建 RuntimeServices 前让 BoardProbe 留在前台并取得定位回调。仅重建服务宿主，先不操作探针。对照新宿主的两个 Bootstrap check-in、`LocationService startup notification status=0` 和原场景的 `event=service-started`。按原 PID 查新宿主的 `LocationService open`、`registered`、`demand` 和新定位令牌，并核对同一 manager 的 `event=first-update`、通知序次和递增的回调数。通知送达只证明探针观察到启动事件。若没有自动恢复，再分别测试手动停止后开始、新进程首次启动。
+
+在 Android 设置中撤销定位权限，记录 Host PID 是否改变。若进程被回收，从正式入口重新打开工作区，检查定位拒绝、无定位令牌及无 location 前台服务类型。若进程存活，另查短任务未被撤销。在设置中重新授权后返回面板，对照当前进程的授权、订阅、令牌与回调。AppOps 限制单独记录。
+
 BoardProbe 的“原生断言与到期回调”逐项申请旧式断言，随后申请 6 秒任务，提前 2 秒预警。核对客户端日志 `BoardProbe duration result` 中预警和失效各一次。仅见服务端 `task deadline` 不能判定通过。“CPU 上限对比”在相同双线程负载下记录基线、20% 限制、撤销后三段 CPU 时间与墙钟时间之比。定位撤权期间同时观察应用授权回调、定位令牌、前台服务类型和独立任务。测试后恢复原权限状态。
 
 “切换屏幕常亮”通过 UIApplication 的 idleTimerDisabled 申请或取消常亮。核对当前 Android 窗口的 KEEP_SCREEN_ON 标志。场景请求来自客户端设置，系统防休眠请求另查 idle-sleep 令牌。比较启动时记录同一设备上的 `BoardProbe main-to-window`、进程代次与 `RuntimeBoard prefetch`。计时从 main 到 makeKeyAndVisible 返回，CPU 时间按进程汇总，峰值常驻内存单位为字节。面板呈现首帧需要独立测量。
@@ -170,13 +189,16 @@ BoardProbe 的“原生断言与到期回调”逐项申请旧式断言，随后
 
 在 macOS 上运行 `bash tests/ikernel/build-music-ipa.sh`，可传入输出目录。脚本使用 Python 3 标准库合成两首 44.1 kHz 双声道循环曲，使用 Xcode 的 iPhoneOS SDK 和 codesign 构建 `build/music/RuntimeMusic.ipa` 和 `RuntimeMusicB.ipa`。两者标识独立，均声明后台音频，使用 UIKit、AVAudioSession 和 AVAudioPlayer。将 IPA 放到手机的下载目录，在首页通过“安装 IPA”分别选取。测试应用不随 APK 发布。
 
-1. 在没有外接设备时启动第一个应用并播放。检查应用容器 `Documents/RuntimeMusic.log` 的会话激活结果、isPlaying 和 currentTime。每首曲子循环周期为 8 秒。检查 RuntimeManager 的 `VA Init Status: 0`、`port phdm` 和 RuntimeAudio 首帧。Android 日志 `AudioTrack played PCM` 中 head 超过 signalFrame 表示播放头越过首个非静音采样所在帧。记录系统媒体静音状态与实际输出设备，单独确认外放听感。
+1. 在没有外接设备时启动第一个应用并播放。检查应用容器 `Documents/RuntimeMusic.log` 的会话激活结果、isPlaying 和 currentTime。每首曲子循环周期为 8 秒。检查 RuntimeManager 的 `VA Init Status: 0`、`port phdm` 和 RuntimeAudio 首帧。Android 日志 `AudioTrack played PCM` 中 head 超过 signalFrame 表示播放头越过首个非静音采样所在帧。记录系统媒体音量和静音状态。
+   - 在应用日志中对照 `route phase=play`、`pause`、再次 `play` 和 `stop`。播放时应有输出，逐项记录 type、uid、speaker、hdmi。路由变更看 `phase=change`。只有原生端口匹配 BuiltInSpeaker 才记为应用识别到内建扬声器。
+   - 对照 Android 同一时段的 `AudioTrack played PCM`。device 是设备类型，speaker 表示是否为内建扬声器，unknown 表示当时未取得路由。由用户确认外放可听、暂停静音、续播连贯、停止后无残音，记录是否有断续或失真。
+   - 暂停时检查进度停住，续播后继续推进。单应用点 STOP 后核对 `session_inactive=1`，最后一个 HAL 客户端停止后按 Android session 对应 `AudioTrack released`。暂停期间允许保留会话。
 2. 切换到非音乐应用，观察至少 30 秒，检查后台心跳、播放进度和 AudioFlinger 轨道的 Server 帧位置。RuntimeBoard 的 `grant` 日志中 `op=5235` 的 owner 应是 audiomxd，target 应是音乐进程。返回暂停后再切走，确认断言释放并在其他任务结束后挂起。返回时核对 PID、代次、进度和触控。
 3. 让第一个音乐应用持续播放，启动第二个音乐应用并播放。检查前者收到中断开始（type=1）、失去播放断言并挂起。点击第二个应用的 STOP 释放会话，保持前者在后台，检查中断结束（type=0、options=1）、重新授权及原 PID 和代次上的播放进度。交换角色重复验证。在另一应用前台时结束播放应用，按令牌核对 revoke、退出状态和音轨释放。重新启动应使用新代次和新令牌。
 
-`bash tests/ikernel/check-runtime-audio.sh` 使用 macOS SDK 检查 HAL 插件设备与流属性、采样时钟、双客户端启停和 PCM 输出，不连接手机。原生服务发现、加载、后台调度和扬声器输出需单独在设备上验证。
+`bash tests/ikernel/check-runtime-audio.sh` 使用 macOS SDK 检查数字终端、未注册的 Speaker UID、未支持的 hdsp/outp/0、采样时钟、双客户端启停、重开格式头和 PCM 输出，不连接手机。原生服务发现、加载、后台调度和扬声器输出需单独在设备上验证。
 
-独立 Guest 探针 `tests/ikernel/native-audio.m` 接受一条 Guest 内的 WAV 路径。用下列命令构建，测试曲目可取自同一脚本生成的 IPA。仅在独立探针根目录部署可执行文件和音轨，通过 RuntimeManager 的 `--probe-exec /usr/local/bin/native-audio /usr/local/bin/track.wav` 运行。探针输出路由数量、会话采样率、播放器状态和两秒后的进度，停止并释放会话。正式 APK 不包含此探针。
+独立 Guest 探针 `tests/ikernel/native-audio.m` 接受一条 Guest 内的 WAV 路径。用下列命令构建，测试曲目可取自同一脚本生成的 IPA。仅在独立探针根目录部署可执行文件和音轨，通过 RuntimeManager 的 `--probe-exec /usr/local/bin/native-audio /usr/local/bin/track.wav` 运行。探针记录激活、播放、暂停、续播和停止时的端口快照。播放两秒后检查输出和进度，暂停后续播一秒，再停止并释放会话。退出码 0 要求播放时有输出，端口类型按快照单独判读。正式 APK 不包含此探针。
 
 ```bash
 xcrun --sdk iphoneos clang -target arm64e-apple-ios16.0 -fobjc-arc -Wall -Wextra -Werror \

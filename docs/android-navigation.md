@@ -4,13 +4,15 @@
 
 ## 当前实现
 
-IpaTaskActivity 是每个安装实例的文档根页。首页和固定快捷方式共用 `androidruntime://application/<数据容器 UUID>`，每次进入从安装目录解析应用。面板交接时保留共享显示监听和 Guest 进程，旧任务保留文档根页。桌面和任务图标优先采用包中的独立图标 PNG，缺少可解码图标时使用名称首字。
+IpaTaskActivity 是每个安装实例的文档根页。首页和固定快捷方式共用 `androidruntime://application/<数据容器 UUID>`，每次进入从安装目录解析应用。面板交接时保留共享显示监听和 Guest 进程，旧任务保留文档根页。面板 Intent 也携带同一个安装 URI。面板创建时先查安装目录，再交接显示连接，恢复时重新核对登记。升级沿用数据容器，卸载重装分配新容器。找不到登记时移除旧任务。Android 重建面板时，运行环境已存在则重新激活目标场景，冷启动则交给 RuntimeService 准备环境。
+
+RuntimeService 从 onTaskRemoved 的文档根 Intent 解析安装实例。划掉尚未启动的任务会取消对应的首次启动。运行中的手机工作区通过 RuntimeControl 请求移除指定应用的手机窗口，包括已切入后台的窗口。副屏和进程继续按各自的生命周期运行。桌面和任务图标优先采用包中的独立图标 PNG，缺少可解码图标时使用名称首字。
 
 ## 系统返回与原生触控
 
 [NativePanelActivity](../app/src/main/java/dev/iosruntime/ikernel/NativePanelActivity.java) 在默认优先级接收系统返回。输入法和系统弹窗优先处理返回。Android 14 及以上使用 OnBackAnimationCallback。[PanelBackSwipe](../app/src/main/java/dev/iosruntime/ikernel/PanelBackSwipe.java) 从五个触点中分配空闲触点。按目标显示区域归一化坐标，左侧取距左边的距离，右侧取距右边的距离，纵向跟随手指。起点位于 iOS 左缘。提交滑到当前距离和 60% 屏宽中的较大值，取消回到左缘，均以 12 毫秒间隔分四步后抬起。主面板左缘居中保留最多 48 dp × 200 dp 的直接触控区，由系统决定可用范围。Android 13、三键导航和只报告提交的系统从左侧发起约 240 毫秒的完整侧滑。
 
-触控沿用 HostLink Panel、ikernel digitizer 与原生 backboardd。主副屏共用普通触控的坐标变换，开始时记录输入目标、应用和分屏状态。失去目标或面板暂停时取消。UIKit 负责命中测试、交互动画与是否退栈。应用未提供左缘返回手势时，页面可能保持原状。普通模态由用户直接下滑关闭，禁止下滑的模态使用应用自己的操作。根页保留在当前任务，使用 Android Home 离开。
+触控沿用 HostLink Panel、ikernel digitizer 与原生 backboardd。预测返回按手势起点所在的显示区域选屏，水平方向的留白归相邻外缘，纵向超出内容时不投递。三键返回沿用最近一次有效按下的屏幕，只有一屏时选该屏。主副屏共用普通触控的坐标变换。手势锁定窗口、应用、进程代次、分屏状态和内容矩形。目标发生变化或面板暂停时取消。UIKit 负责命中测试、交互动画与是否退栈。应用未提供左缘返回手势时，页面可能保持原状。普通模态由用户直接下滑关闭，禁止下滑的模态使用应用自己的操作。根页保留在当前任务，使用 Android Home 离开。
 
 RuntimeManager 启动普通 IPA 无需加载项目的导航动态库。CarPlay 按能力加载的桥和显式诊断探针独立管理。
 
@@ -18,7 +20,7 @@ RuntimeManager 启动普通 IPA 无需加载项目的导航动态库。CarPlay �
 
 在系统的 AndroidRuntime 权限管理中允许「桌面快捷方式」后，固定 RuntimeMulti、RuntimeServices 和高德地图。三者各有一个快捷方式和一个任务标识。高德地图使用包内 CgBI 图标。桌面冷启动进入地图，从最近任务切回 RuntimeMulti 后进程 15 和场景 main.13 保持，触控计数可更新。
 
-面板在 Surface 销毁时解除显示绑定，让系统在暂停后仍可取得最后一帧。K70 能同时显示两张不同应用的预览。关闭登录页后立即切换时出现过一次黑色预览，再次打开任务能正常显示。划掉任务与 Guest 场景关闭的联动仍待实现。
+面板在 Surface 销毁时解除显示绑定，让系统在暂停后仍可取得最后一帧。K70 能同时显示两张不同应用的预览。关闭登录页后立即切换时出现过一次黑色预览，再次打开任务能正常显示。任务交接预览、进程重建和划掉任务后的场景回收待 K70 复验。
 
 K70 使用标准 Debug APK 和 UIKitProbe 1.1。通过 ADB 在屏幕两侧滑动，Android 分别回调 `edge=0` 与 `edge=1`，两次都从 Push 退回 Root。取消时触点在 48 毫秒内回到左缘，页面保留在 Push。左缘居中直通区只收到普通触控。Locked 覆盖 Push 时返回保持 Locked，点完成后仍是 Push。Present 下滑后回到 Push。
 
@@ -48,6 +50,10 @@ K70 使用标准 Debug APK 和 UIKitProbe 1.1。通过 ADB 在屏幕两侧滑动
 - RuntimeSceneHost 维护工作区、显示器、场景、进程代次与焦点。一个应用默认一个手机任务，显式新窗口才创建新场景。副屏和 CarPlay 使用各自会话，主屏返回不切换副屏。Android 重建 Activity 时重新查询绑定，Guest 进程已退出时按安装登记重新启动，不复用旧句柄。
 
 ## K70 验证方法
+
+从固定快捷方式打开 A，在页面过渡时切到 B，核对两张卡片的应用、画面及恢复结果。保留任务后重建 Android 进程，确认点卡片能从安装目录重新启动。升级后原快捷方式应打开新版本，卸载后原卡片应移除，重装同一应用后旧 URI 应失效。
+
+让 A 同时显示在主副屏，再将主屏切到 B。划掉 A 后核对 B 和副屏 A 的图像、触控、PID 与代次，重新打开 A 应建立手机窗口。另测启动中划掉、只剩副屏、主副屏分别按键返回、手势中调整尺寸和断开副屏。
 
 通过标准 APK 导入 UIKitProbe 导航样本，核对页面显示 `No Runtime injection`。打开 Push 后分别从 Android 左、右边缘返回。短滑回撤应留在 Push。打开 Present 后直接下滑关闭。在 Push 上打开 Locked，返回后再点完成，应仍在 Push。根页返回保留应用，Home 回桌面。
 

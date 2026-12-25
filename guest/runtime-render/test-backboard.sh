@@ -169,25 +169,36 @@ cleanup_panel() {
 cleanup_status_bridge() { :; }
 trap 'cleanup_bridges; cleanup; cleanup_status_bridge; cleanup_panel; if [[ -z ${IOSRUNTIME_KEEP_DEVICE_ROOT:-} ]]; then cleanup_root; fi' EXIT
 
+guest_tasks=(:app:buildRuntimeServices)
+if [[ -z ${RUNTIME_MANAGER:-} ]]; then guest_tasks+=(:app:buildRuntimeManager); fi
+if [[ $mode != network ]]; then
+    guest_tasks+=(:app:buildRuntimeTouch :app:buildRuntimeCarPlayApp :app:buildRuntimeCarPlayPairing
+        :app:buildRuntimeCarPlayService :app:buildRuntimeCarPlaySession :app:buildRuntimeEaConsumer)
+fi
+if [[ $scene_host_mode != none || ( -z $probe_program && ( $mode == app || $mode == carplay_desktop ) ) ]]; then
+    guest_tasks+=(:app:buildSceneHost)
+fi
+if [[ $mode == carplay ]]; then guest_tasks+=(:app:buildRuntimeCarplay); fi
+(cd "$repo" && ./gradlew "${guest_tasks[@]}")
 if [[ -n ${RUNTIME_MANAGER:-} ]]; then
     cp -p "$RUNTIME_MANAGER" "$output/runtime-manager"
 else
-    "$repo/guest/runtime-manager/build.sh" "$output/runtime-manager"
+    cp -p "$repo/app/build/generated/guest/assets/RuntimeManager" "$output/runtime-manager"
 fi
-"$repo/guest/runtime-services/build.sh" "$output/runtime-services"
+cp -p "$repo/app/build/generated/guest/assets/RuntimeServices" "$output/runtime-services"
 if [[ $mode != network ]]; then
-    "$repo/guest/runtime-carplay-touch/build.sh" "$output/libRuntimeTouch.dylib"
-    "$repo/guest/runtime-carplay-app/build.sh" "$output/libRuntimeCarPlayApp.dylib"
-    "$repo/guest/runtime-carplay-pairing/build.sh" "$output/libRuntimeCarPlayPairing.dylib"
-    "$repo/guest/runtime-carplay-service/build.sh" "$output/libRuntimeCarPlayService.dylib"
-    "$repo/guest/runtime-carplay-session/build.sh" "$output/libRuntimeCarPlaySession.dylib"
-    "$repo/guest/runtime-ea-consumer/build.sh" "$output/runtime-ea-consumer"
+    cp -p "$repo/app/build/generated/guest/assets/libRuntimeTouch.dylib" "$output/libRuntimeTouch.dylib"
+    cp -p "$repo/app/build/generated/guest/assets/libRuntimeCarPlayApp.dylib" "$output/libRuntimeCarPlayApp.dylib"
+    cp -p "$repo/app/build/generated/guest/assets/libRuntimeCarPlayPairing.dylib" "$output/libRuntimeCarPlayPairing.dylib"
+    cp -p "$repo/app/build/generated/guest/assets/libRuntimeCarPlayService.dylib" "$output/libRuntimeCarPlayService.dylib"
+    cp -p "$repo/app/build/generated/guest/assets/libRuntimeCarPlaySession.dylib" "$output/libRuntimeCarPlaySession.dylib"
+    cp -p "$repo/app/build/generated/guest/assets/runtime-ea-consumer" "$output/runtime-ea-consumer"
 fi
 if [[ $scene_host_mode != none || ( -z $probe_program && ( $mode == app || $mode == carplay_desktop ) ) ]]; then
-    "$repo/guest/runtime-scene-host/build.sh" "$output/runtime-scene-host"
+    cp -p "$repo/app/build/generated/guest/assets/runtime-scene-host" "$output/runtime-scene-host"
 fi
 if [[ $mode == carplay ]]; then
-    "$repo/guest/runtime-carplay/build.sh" "$output/runtime-carplay"
+    cp -p "$repo/app/build/generated/diagnostic/assets/runtime-carplay" "$output/runtime-carplay"
 else
     if [[ $mode == carplay_desktop && ${IOSRUNTIME_WIRELESS_DISPLAY:-0} == 0 ]]; then
         "$repo/guest/runtime-carplay-desktop/build.sh" "$output/libRuntimeCarPlayDesktop.dylib"
@@ -515,7 +526,8 @@ if [[ -n ${IOSRUNTIME_SYSTEM_RESOURCES:-} ]]; then
 fi
 
 if device "test -x '$target/root/usr/libexec/airplayd'"; then
-    "$repo/guest/runtime-video/build.sh" "$output/H264H7.videoencoder"
+    (cd "$repo" && ./gradlew :app:buildH264H7Videoencoder)
+    cp -p "$repo/app/build/generated/guest/assets/H264H7.videoencoder" "$output/H264H7.videoencoder"
     "$repo/guest/runtime-video/build-host.sh" "$output"
     device "mkdir -p '$target/root/System/Library/VideoEncoders'"
     adb -s "$ANDROID_SERIAL" push "$output/H264H7.videoencoder" "$target/root/System/Library/VideoEncoders/" >/dev/null
@@ -550,7 +562,8 @@ fi
 guest_binaries=("$output/runtime-manager" "$output/runtime-services")
 if [[ -n $probe_program ]]; then guest_binaries+=("$output/$(basename "$probe_program")"); fi
 if [[ -s "$output/runtime-users.json" ]]; then
-    "$repo/guest/runtime-manager/build-installer.sh" "$output/runtime-installer"
+    (cd "$repo" && ./gradlew :app:buildRuntimeInstaller)
+    cp -p "$repo/app/build/generated/guest/assets/runtime-installer" "$output/runtime-installer"
     guest_binaries+=("$output/runtime-installer")
 fi
 if [[ $mode == network ]]; then guest_binaries+=("$output/network-probe"); fi

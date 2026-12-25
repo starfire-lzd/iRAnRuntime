@@ -3,6 +3,7 @@ package dev.iosruntime.ikernel;
 import dev.iosruntime.ipc.SocketLink;
 
 import android.media.AudioAttributes;
+import android.media.AudioDeviceInfo;
 import android.media.AudioFormat;
 import android.media.AudioTrack;
 import android.util.Log;
@@ -61,6 +62,7 @@ final class AudioLink implements HostDevice {
                 .setBufferSizeInBytes(bufferBytes)
                 .setTransferMode(AudioTrack.MODE_STREAM)
                 .build();
+        int session = track.getAudioSessionId();
         try {
             track.play();
             Log.i("NativePanel", "Audio playback " + rate + " Hz channels=" + channels + " bits=" + bits);
@@ -90,8 +92,12 @@ final class AudioLink implements HostDevice {
                     if (!confirmed && signalFrame >= 0) {
                         int head = track.getPlaybackHeadPosition();
                         if (head > signalFrame) {
+                            AudioDeviceInfo device = track.getRoutedDevice();
                             Log.i("NativePanel", "AudioTrack played PCM signalFrame=" + signalFrame
-                                    + " head=" + head + " device=" + track.getRoutedDevice());
+                                    + " head=" + head + " session=" + session
+                                    + " device=" + (device == null ? "unknown" : device.getType())
+                                    + " speaker=" + (device == null ? "unknown"
+                                            : device.getType() == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER));
                             confirmed = true;
                         }
                     }
@@ -102,8 +108,12 @@ final class AudioLink implements HostDevice {
                 }
             }
         } finally {
-            track.stop();
-            track.release();
+            try {
+                track.stop();
+            } finally {
+                track.release();
+                Log.i("NativePanel", "AudioTrack released session=" + session);
+            }
         }
     }
 

@@ -18,8 +18,8 @@ MobileGestalt 通过 Foundation 的 NSXPCListener 提供查询。设备订阅与
 
 ## 构建与停止
 
-`bash guest/runtime-services/build.sh OUTPUT` 编译并签名宿主，复用 XPC 和 IPC 静态库。
-正式构建通过 `RUNTIME_XPC_LIBRARY`、`RUNTIME_IPC_LIBRARY` 传入对应归档。
+`./gradlew :app:buildRuntimeServices` 编译并签名宿主，复用 XPC 和 IPC 静态库。
+[组件定义](CMakeLists.txt)按源文件设置 ARC 和内置服务宏。
 
 宿主启动 DNS、Trust、RunningBoard 和 MobileGestalt。`runtime_device_watch` 订阅设备状态，
 `runtime_services_device` 在连接时启动 CarPlay Prompt 和 ACC 传输，在断开时仅回收这两个模块。

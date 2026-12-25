@@ -12,7 +12,7 @@
 | 4 | P2 多屏与任务恢复 | 双应用及同应用双场景验证输入、返回、热插拔、重连和单场景关闭。覆盖最近任务预览、进程重建和划掉任务 |
 | 5 | 视频与 P3 无线 CarPlay | 先打通远程 H.264 编解码，验证真实应用和接收端出图、断开重连，再扩展其他格式 |
 
-可独立推进的工作包括 K70 气压计误报、小米 15 有气压计回归、网页输入框编辑和音频外放听感确认。Guest CMake 先迁移单个目标验证增量构建，避免与应用管理同时大改打包入口。iPhone 到位后优先核对模糊定位的原始字段和后台撤权。缺少设备出厂标定数据时保持 CPAS 缺省。
+可独立推进的工作包括 K70 气压计误报、小米 15 有气压计回归、网页输入框编辑和音频外放听感确认。Guest CMake 已通过双变体归档和 K70 标准安装验收，待真实接收端联调。iPhone 到位后优先核对模糊定位的原始字段和后台撤权。缺少设备出厂标定数据时保持 CPAS 缺省。
 
 ## Host 应用管理与 Guest 动态注册
 
@@ -48,6 +48,8 @@ K70 已验证在线安装、升级、卸载和控制通道重连。UIKitProbe �
 
 ## CoreLocation 真机协议对照
 
+[真机采集与字段对照](analysis/locationd/10-device.md)已提供独立样本和宿主分析工具。待补 iPhone 样本与 K70 同轮硬件订阅、定位断言记录。
+
 - [x] [iPhone 14 模拟器对照](analysis/locationd/09-simulator.md)覆盖两地定点、移动轨迹、缓存和授权切换。24B8117 模拟器记录为 176 字节，24B156 固件记录为 156 字节，跨版本按字段名比较。
 - [ ] 在 iPhone 真机上分别采集 GNSS 和网络定位的静止、移动样本，按时间戳对照回调与缓存。核实 `rawCoordinate`、`rawCourse`、两组参考系、`type`、`confidence` 和 `lifespan` 的来源与取值，再确定 LocationService 的映射。
 - [ ] 在同一地点切换精确与模糊定位，确认授权有效且 `accuracyAuthorization` 已改变，核对公开坐标、原始坐标和水平精度，验证模糊定位不会通过原始字段泄露精确位置。
@@ -59,9 +61,9 @@ K70 已验证在线安装、升级、卸载和控制通道重连。UIKitProbe �
 
 - [x] K70 真实磁力计的三轴偏置已通过 LocationService 校准原生 CLHeading。两轮航向订阅均读到非零偏置并逐轴比对通过，停止后扩展查询返回空字典。CoreMotion 独立运动订阅通过。
 - [ ] 原生 CoreMotion 的 `CMCompassCalibrationData` 需要设备对应的 CPAS 干扰补偿记录。K70 的 Android 传感器接口没有提供这类出厂标定数据，保持缺省。
-- [ ] 按[罗盘校准协议](analysis/locationd/05-heading-motion.md)在 iPhone 真机核对标定查询回复、校准提示触发条件及 `CLHeading` 的 `calibration`、`headingMode`。在 K70 缺少 CPAS 时验证原生 CoreMotion 对 `kCLConnectionMessageError` 和 `CMErrorMessage=103` 的处理。
+- [ ] 使用[罗盘采集应用](../tests/compass-reference/README.md)记录提示与航向字段，按[罗盘校准协议](analysis/locationd/05-heading-motion.md)在 iPhone 真机核对标定查询回复、校准提示触发条件及 `CLHeading` 的 `calibration`、`headingMode`。在 K70 缺少 CPAS 时验证原生 CoreMotion 对 `kCLConnectionMessageError` 和 `CMErrorMessage=103` 的处理。
 - [x] 气压计按 Android TYPE_PRESSURE 发布 IOHID 服务。小米 15 的 Bosch BMP5 通过原生 CMAltimeter 两轮气压与相对高度回调，停止时采样间隔归零，重订阅首样本相对高度归零。
-- [ ] 修正无气压计时原生 CMAltimeter.isRelativeAltitudeAvailable 按固件机型能力表误报的问题。K70 实测 barometer=0、hid=0、native=1。需保留整机身份和原生 CoreMotion。
+- [ ] K70 复测 CMAltimeter.isRelativeAltitudeAvailable。24B156 加载器已按 Android 能力清除缺失的气压计位，宿主覆盖有无硬件。原记录为 barometer=0、hid=0、native=1，验收要求三项均为 0。小米 15 和 iPhone 当前缺机。
 - [x] 安装器识别 NSMotionUsageDescription，RuntimeServices 接收 kTCCServiceMotion。K70 拒绝、授予、撤销后重启探针，原生 CMAltimeter.authorizationStatus 依次返回 2、3、2，TCCAccessRequest 依次返回 0、1、0。
 - [x] 同版 IOHIDLib.plugin 工厂声明与设备姿态 QueueSize 已接入。K70 两轮 FastPath 直接读取真实姿态成功，映射已释放，四类传感器停止后均无新增回调。
 
@@ -72,18 +74,19 @@ K70 已验证在线安装、升级、卸载和控制通道重连。UIKitProbe �
 - [x] 1. K70 标准 APK 已验证键盘通信、场景焦点与 RTI 事件投递。无注入 TextProbe 的 First、Second 顺序输入 1、2，两个字段分别保留一个字符，焦点与选区跟随当前控件。
 - [x] 2. 短任务、播放与定位共用执行记录。通过[运行原因查询](runtime-board.md#如何核对后台执行原因)按目标代次、持有者、令牌和期限核对仍有效的资格。
 - [x] 3. 已验证多属性失败回滚、重复提交、乱序撤销和原生 RBS 预警与失效回调。K70 服务重建后旧令牌清除，应用原 PID 重连，DNS 和 Trust 双客户端请求通过。UIKit 第 25 秒收到到期回调并主动释放，音乐应用在服务重建后同代恢复播放断言。
-- [ ] 4. K70 已验证音乐抢占与同代恢复、定位跨面板保持、AppOps 限制定位后单独撤销及恢复。RuntimeServices 重建后，旧 CoreLocation 客户端未重新登记，新应用定位正常。继续核对原生连接中断与重新登记，以及 Android 设置中撤销运行时权限后的工作区重建。
+- [ ] 4. K70 已验证音乐抢占与同代恢复、定位跨面板保持、AppOps 限制定位后单独撤销及恢复。RuntimeServices 重建后，旧 CoreLocation 客户端未重新登记，新应用定位正常。宿主已验证硬件重连先同步授权、拒绝期间不重订。用 [BoardProbe](testing.md#后台执行资格与定位订阅) 核对启动通知、原生重新登记和 Android 设置撤权后的工作区重建。
 - [x] 5. K70 的 RuntimeMulti 主副屏独立响应触控。先关主屏仍可操作副屏，关闭最后一屏后短任务结束再挂起，重开保持原进程和代次。
 - [ ] 6. 已接入旧式后台原因并验证 4、7、9、13 的申请与撤销。配件断开独立撤销已通过宿主测试。待验证真实配件、蓝牙、远程视图、扩展、通话和运动会话，录音仍需麦克风授权链路。
-- [ ] 7. 已接入资源策略。宿主测试覆盖双线程 CPU 上限、内存压力选择、退出保护、常亮状态同步和断连清理。K70 双线程 CPU 用量从 198.9% 降至 21.3%，撤销后恢复至 198.7%。已验证窗口常亮、Home 释放、最近任务恢复和主动关闭。待验证内存压力下的实际回收顺序。
-- [ ] 8. K70 已观察到原生 LaunchPrefetch 请求，按代次向 ikernel 提交预读。[同机两次窗口创建与资源数据](runtime-board.md#k70-资源测量)已记录，App Nap 和预热按原生请求验证。
+- [ ] 7. 已接入资源策略。宿主测试覆盖双线程 CPU 上限、内存压力下按优先级选择候选、批次预算、退出保护、常亮状态同步和断连清理。K70 双线程 CPU 用量从 198.9% 降至 21.3%，撤销后恢复至 198.7%。已验证窗口常亮、Home 释放、最近任务恢复和主动关闭。待验证内存压力下的实际回收顺序。
+- [ ] 8. K70 已观察到原生 LaunchPrefetch 请求，按代次向 ikernel 提交预读。宿主已验证失败重试、同代成功去重和旧代请求拒绝。[同机两次窗口创建与资源数据](runtime-board.md#k70-资源测量)已记录，App Nap 和预热按原生请求验证。
 
 ### 已有能力与专项记录
 
 - [x] RuntimeBoard 已将 UIKit 后台任务和音频播放断言交给 [RuntimeManager](../guest/runtime-manager/running-board.c) 统一调度。K70 验证普通应用的后台任务完成、撤销、挂起和同代恢复。宿主测试覆盖持有者退出、服务重建和进程代次变化。
 
 - [x] 普通 IPA 的[原生音频数字输出](hostlink.md#音频输出)已在 K70 打通。VirtualAudio 先通过 Null_Device 初始化，再选择 RuntimeAudio 数字端口。普通首页启动的[音乐测试应用](testing.md#普通音乐应用与音频输出)可播放、循环、暂停、续播和切歌。AudioTrack 播放头已越过非静音 PCM，AudioFlinger 路由到扬声器。测试时系统媒体静音，外放听感待确认。
-- [ ] 内建扬声器端口语义。VirtualAudio 按 UID 识别 Speaker 并发布 pspk，但该固件要求 HAL 承载扬声器保护 DSP，设置 hdsp/outp/0 返回 nope。当前 Guest 使用 phdm，依赖 AVAudioSession 内建扬声器类型的应用需要另行验证。
+- [ ] 内建扬声器端口语义。[保护 DSP 与数字端口](hostlink.md#内建扬声器与数字端口)已核对，保留 phdm。待在 K70 用普通 IPA 核对 AVAudioSession 输出类型和 UID，验证依赖 BuiltInSpeaker 的应用。pspk 所需的 HAL 保护链尚未实现。
+- [ ] K70 [外放验收](testing.md#普通音乐应用与音频输出)。核对播放、暂停、续播、停止和音轨释放，由用户确认实际听感。
 - [x] 原生 audiomxd 通过 [MediaPlayback 断言](../guest/runtime-services/board/README.md#后台播放断言) 为目标应用申请执行资格。K70 验证普通 IPA 切到后台后持续播放超过 30 秒，暂停切后台后挂起，恢复时 PID、代次和位置不变，播放中结束应用可回收断言和音轨。
 - [x] RunningBoard 已支持[应用状态订阅、死亡通知和独立进程宿主查询](../guest/runtime-services/board/README.md#进程状态与退出通知)。K70 验证多连接订阅、取消、退出分发和两个音乐 IPA 双向抢占。抢占方释放会话后，被中断方在后台以原 PID 和代次自动恢复。
 - [x] RuntimeSceneHost 自身的死亡订阅在 K70 启动时返回成功。[守护进程探针](testing.md#守护进程状态与死亡通知)验证原生客户端收到 cfprefsd 的运行状态、终止状态和死亡通知，按需重启后同一监视器收到新进程的运行状态。
@@ -96,7 +99,7 @@ K70 已验证在线安装、升级、卸载和控制通道重连。UIKitProbe �
 - [x] 接通键盘仲裁与 RuntimeSceneHost 工作区，核对端点型 RBSTarget 解析和首个 inputDelegate 绑定。K70 已确认原生 RTI 会话建立、切换和结束。
 - [x] 用无注入 UIKit 样本确认 RemoteTextInput（RTI）的服务端点与会话建立条件。在 RuntimeServices 内验证向指定控件提交文本，核对实际内容、编辑通知和选区。
 - [x] 单 APK 内为安装实例建立独立桌面快捷方式和最近任务。K70 已验证三个入口、同一图标重复启动、跨任务切换与原进程触控恢复。
-- [ ] 跟进页面过渡期间偶发的黑色任务预览，验证 Android 进程重建、升级及卸载后旧入口失效、划掉任务仅关闭对应场景。
+- [ ] 按[任务恢复验收步骤](android-navigation.md#k70-验证方法)在 K70 复验过渡期预览、Android 进程重建、升级保留入口、卸载重装旧入口失效、划掉任务仅关闭对应场景。宿主已覆盖安装身份、任务移除、预览保帧及多读者释放。
 - [x] 通过 HostLink 对接 Android 输入法，按场景和 RTI 会话路由编辑操作。移除应用内文本输入 Hook 和旧的全局焦点路由。
 
 ### 密码框原生编辑
@@ -110,27 +113,30 @@ K70 已验证在线安装、升级、卸载和控制通道重连。UIKitProbe �
 - [x] K70 确认英文候选长度与掩码数一致，数字连续退格至空、重新输入和移动光标后插入通过。
 - [x] K70 英文逐键掩码、连续两组确认、取消下一轮组合、首次退格与快速退格至空通过。
 - [x] K70 与 iOS 27.2 模拟器均复现[首次确认带样式标记](password-input.md#首次确认带样式标记)时选区 2→0→2，第二轮正常追加。
-- [ ] 验证密码框在每次编辑通知时主动校验的应用对中间空值的处理。
+- [ ] 在 K70 用 TextProbe 的[即时校验](password-input.md#即时校验)核对首次带样式确认的中间空值、最终有效状态和单次提交。
 
 ### 验收
 
 - [x] K70 标准 APK 导入 TextProbe，验证原生输入框中文选词、英文、删除、密码掩码、换行、搜索与键盘收起重开。应用未加载文本输入桥，键盘只显示一份。
-- [ ] 验证原生输入框选区替换、网页输入框编辑和密码框切换首次点按的焦点稳定性。
-- [ ] 切换应用和双屏焦点、移除副屏、重连面板或重启服务宿主后，输入只到达当前目标，旧会话不串写、不重复提交。
+- [ ] 在 K70 验证原生选区替换、TextProbe 本地网页的单行、多行与富文本编辑，以及切换密码框时首次点按的焦点。
+- [x] 宿主测试覆盖 RTI 选区与提交顺序、跨屏返回、面板重连、服务实例替换和 Android 旧 InputConnection 失效。
+- [ ] 在 K70 切换应用和双屏焦点、移除副屏、重连面板或重启服务宿主后，输入只到达当前目标，旧会话不串写、不重复提交。
 
 ## Android 系统返回
 
 - [x] 移除应用内返回动态库、启动注入及 RuntimeControl 返回请求。Android 通过现有触控链路向目标面板投递左缘侧滑。
-- [ ] 在主副屏切换、断连重连及不同厂商系统上回归手势进度和取消。根页通过 Home 离开。
+- [ ] 宿主已覆盖按起点选屏、按键焦点和目标失效取消。在主副屏切换、断连重连及不同厂商系统上回归手势进度和取消。根页通过 Home 离开。
 
 ## Guest 视频编解码服务
 
 按 [24B156 请求路径与自研服务设计](video-service.md)推进。首个里程碑是普通 Guest 客户端通过远程服务完成 H.264 编码和解码。
 
 - [x] 在隔离 Guest 中区分插件注册、能力查询和远程会话。确认三个服务名，验证视频服务身份下的本地编码出帧和原生解码回退。
-- [ ] 将三个端口的最小客户端用例纳入设备探针。分别记录首条消息、端口与缓冲区描述符、属性、异步回调、排空和错误响应，固化协议对照用例。
-- [ ] 在 RuntimeManager 登记同一 `runtime-services --video` 任务的三个端口，按需启动自研视频进程。验证并发查找、断连、端口重建和基础宿主独立存活。
-- [ ] 接通远程 AVC 编解码与 Android MediaCodec。分离编码和解码能力判断，解除解码设备对 iOS Hook 状态与原版进程路径的依赖。验证仅支持编码的宿主和不支持的会话参数。
+- [x] [隔离探针](video-service.md#隔离协议探针)包含三个普通客户端用例和独立视频角色。宿主已验证声明解析、Mach 端口分发与回复权回收。
+- [x] 分离宿主编码分派与解码准入，视频角色按宿主握手打开解码设备。宿主已验证仅编码分派、编码传输及 AVC 解码传输排空。
+- [ ] 在 K70 上分别记录首条消息、端口与缓冲区描述符、属性、异步回调、排空和错误响应，固化协议对照用例。
+- [ ] 在正式 RuntimeManager 声明中登记同一 `runtime-services --video` 任务的三个端口，按需启动自研视频进程。验证并发查找、断连、端口重建和基础宿主独立存活。
+- [ ] 接通远程 AVC 编解码与 Android MediaCodec。验证普通客户端双向单帧和不支持的会话参数。
 - [ ] 接入 HEVC、`ftvc` 和 HEIC 请求。分别验证 Main10、P010、帧重排、强制关键帧、图片实际像素和透明 HEVC 的 Alpha 值。明确图片与透明图层的自研处理路径。
 - [ ] 验证多客户端并发、拖动、排空、服务重启和缓冲区回收。按客户端能力查询结果确定解码插件是否随包交付。
 - [ ] 标准 APK 验证真实应用播放、录制或导出和原版 CarPlay 接收端出图。远程路径覆盖已有能力后，移除 iOS 解码注册 Hook 及对应地址表，单独回归 macOS 路径。
@@ -140,8 +146,10 @@ K70 已验证在线安装、升级、卸载和控制通道重连。UIKitProbe �
 按 [Guest CMake 构建设计](guest-cmake.md)迁移，正式构建入口保留 Gradle Wrapper。
 
 - [x] 独立试编 `H264H7.videoencoder`，确认 arm64e、安装名、导出入口、签名和无改动重建行为。
-- [ ] 建立 Guest CMake 工程与 iPhoneOS 工具链，接入 Gradle 协议生成和 Ninja 构建目录。先迁移视频插件、IPC 与 XPC 静态库，验证单目标构建和聚合构建共用目标定义。
-- [ ] 迁移 Manager、Services、安装器、场景宿主及配件程序。覆盖混合 ARC、部署版本、嵌入 plist、签名权限和 DER，验证单源文件及公共头增量重建。
-- [ ] 迁移动态库和音频驱动。对照 12 项正式产物的路径、架构、依赖、签名与 APK 资源清单，验证只修改权限或 Info.plist 也会重新签名。
-- [ ] 迁移 Debug 诊断与独立目标，逐个切换测试脚本和文档中的调用方，清理已无使用方的编译脚本与临时归档逻辑。
-- [ ] 断开设备执行干净双变体构建，覆盖缺失产物恢复和并行请求。分别验收标准 APK 安装、服务启动、渲染、触控、音频、视频插件与外接设备。
+- [x] 建立 Guest CMake 工程与 iPhoneOS 工具链，接入 Gradle 协议生成和 Ninja 构建目录。先迁移视频插件、IPC 与 XPC 静态库，验证单目标构建和聚合构建共用目标定义。
+- [x] 迁移 Manager、Services、安装器、场景宿主及配件程序。覆盖混合 ARC、部署版本、嵌入 plist、签名权限和 DER，验证单源文件及公共头增量重建。
+- [x] 迁移动态库和音频驱动。对照 12 项正式产物的路径、架构、依赖、签名权限，验证只修改权限或 Info.plist 也会重新签名。
+- [x] 迁移 Debug 诊断与独立目标，逐个切换测试脚本和文档中的调用方，清理已无使用方的编译脚本与临时归档逻辑。
+- [x] 从空构建目录并行请求 Debug 和 Release，核对两份 APK 的 12 项正式产物、Release 诊断隔离和音频签名文件缺失后的恢复。
+- [x] K70 覆盖安装 Debug APK，验证服务启动、应用渲染、触控、音频输出链路。隔离探针验证 VideoToolbox 枚举和插件注册。
+- [ ] 断开设备复验双变体构建。接入真实车载接收端验收投屏、触控和音频。

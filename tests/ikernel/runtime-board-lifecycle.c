@@ -158,9 +158,12 @@ int main(void) {
     assert(!assertion(RB_REVOKE, &shell, 2, 501, getpid()) && !has_grants(&host));
     RBRecord prefetch = two;
     prefetch.state = second;
-    assert(!call(RB_PREFETCH, &prefetch, getpid()));
+    prefetch_error = EIO;
+    assert(call(RB_PREFETCH, &prefetch, getpid()) == EIO && prefetches == 1);
+    prefetch_error = 0;
+    assert(!call(RB_PREFETCH, &prefetch, getpid()) && prefetches == 2);
     prefetch.state = second;
-    assert(!call(RB_PREFETCH, &prefetch, getpid()) && prefetches == 1);
+    assert(!call(RB_PREFETCH, &prefetch, getpid()) && prefetches == 2);
     assert(!call(RB_ACQUIRE, &two, 2));
     assert(app_slot_for_pid(second)->policy.memory_priority == 90);
     assert(!call(RB_ACQUIRE, &one, 2));
@@ -426,6 +429,11 @@ int main(void) {
     assert(!app_slot_for_pid(replacement)->grants);
     RBRecord stale = two;
     stale.generation = previous.generation;
+    stale.state = replacement;
+    assert(call(RB_PREFETCH, &stale, getpid()) == ESTALE && prefetches == 2);
+    prefetch = two;
+    prefetch.state = replacement;
+    assert(!call(RB_PREFETCH, &prefetch, getpid()) && prefetches == 3);
     stale.wait_status = 41;
     assert(assertion(RB_GRANT, &stale, replacement, stale.wait_status, getpid()) == ESTALE);
     two.wait_status = 41;

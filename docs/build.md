@@ -19,7 +19,7 @@
 | --- | --- | --- |
 | `buildIkernel` | 内核源码、Android NDK、CMake、`scripts/build-kernel.sh` | `app/build/ikernel/ikernel` 与 APK 原生库 |
 | `buildRuntimeGpu` | GPU 源码、Rust、NDK、`scripts/build-apk-gpu.sh` | `app/build/generated/gpu/jni/` |
-| `buildRuntimeManager`、`buildSceneHost` 等 | Guest 源码、组件构建脚本、Xcode iPhoneOS SDK | `app/build/generated/guest/assets/` 下的 Mach-O 文件 |
+| `buildRuntimeManager`、`buildSceneHost` 等 | Guest 源码、组件 CMake 定义、Xcode iPhoneOS SDK | `app/build/generated/guest/assets/` 下的 Mach-O 文件 |
 | `buildRuntimeServices` | DNS、Trust、RuntimeBoard、MobileGestalt、配对提示、配件传输和服务宿主源码、Guest XPC 与 IPC 静态库 | `app/build/generated/guest/assets/RuntimeServices`，部署为 `/usr/local/bin/runtime-services` |
 | `buildGuestXpc` | `guest/xpc/`、iPhoneOS SDK、clang、libtool | `app/build/xpc/iphoneos-arm64e/libruntime_xpc.a`，供 RuntimeManager 与 RuntimeServices 链接 |
 | `buildRuntimeDns`、`buildRuntimeTrust` | 自研 DNS 和信任服务源码 | `app/build/standalone/guest/` 下的独立诊断程序，正式包使用 RuntimeServices |
@@ -39,7 +39,9 @@ APK 构建不读取用户 IPA，不生成预装应用。安装后的首页通过
 
 设备固件探针还可通过 `scripts/build-fwprep.sh android` 交叉编译 `build/android/fwprep`。常规 APK 构建由 Gradle 调用宿主工具。
 
-[Guest CMake 构建设计](guest-cmake.md)列出目标依赖、特殊签名和迁移验收。当前任务仍按上表执行。
+[Guest CMake 构建设计](guest-cmake.md)列出目标依赖、特殊签名和迁移验收。正式目标用 `./gradlew :app:buildGuestMain`，五项 Debug 诊断用 `./gradlew :app:buildGuestDiagnostic`。一次请求可并列多个单目标，同一构建树只运行一次 Ninja。
+
+Gradle 生成三组协议后调用 [build-cmake.sh](../guest/build-cmake.sh)。参数依次为 Android SDK 的 `cmake/3.22.1/bin`、构建树、产物目录、静态库根目录和目标列表。脚本通过 xcrun 选择 Xcode，用 SDK 自带的 Ninja 在 `app/build/guest-cmake/{main,diagnostic,standalone}/ninja` 保留对象文件。切换 clang 或 SDK 后重建相应缓存。独立宿主测试传入自己的输出目录，不访问设备。
 
 ## 修改构建链
 
@@ -64,10 +66,10 @@ Gradle 通过 `scripts/generate-protocol.py` 将各模块的字段定义分别�
 | Android NDK arm64-v8a | `./gradlew :app:buildIkernel`，CMake 目标 runtime_ipc | `app/build/ikernel/libruntime_ipc.a` | ikernel、runtime_display、displayrelay |
 | iPhoneOS arm64e | `./gradlew :app:buildGuestIpc` | `app/build/ipc/iphoneos-arm64e/libruntime_ipc.a` | 位置、信任、输入、场景、CarPlay 提示和会话组件 |
 
-Guest 构建使用 Xcode 的 iPhoneOS SDK、clang 和 libtool。`guest/ipc/build.sh OUTPUT.a` 编译独立静态库。Gradle 通过 `RUNTIME_IPC_LIBRARY` 向各组件传入归档路径。单独运行组件的 build.sh 时，`guest/ipc/prepare.sh` 在输出目录临时构建同一份库，结束时回收。独立桌面探针也走此入口。协议实现与各自调用方一同编译。APK 只打包链接完成的可执行文件与动态库。
+Guest 组件用 `target_link_libraries` 链接公共静态库。独立桌面、配对提示和 Board 探针按需调用 `buildGuestIpc` 或 `buildGuestXpc`。APK 只打包链接并签名的程序、库和插件。
 
 ## Guest 管理与服务宿主
 
 RuntimeManager 是 Guest PID 1，链接 XPC 静态库的 Bootstrap 端，读取 `/System/Library/xpc/launchd.plist` 与 `/usr/local/share/runtime/providers.plist`。全部六个服务模块由同一任务 `dev.iosruntime.services` 的独立 RuntimeServices 进程承载，PID 1 不链接其业务实现。
 
-独立构建入口为 `guest/runtime-manager/build.sh OUTPUT`、`guest/runtime-services/build.sh OUTPUT` 和 `guest/xpc/build.sh OUTPUT.a`。两个程序均由 iPhoneOS SDK 编译为 arm64e 并签名。Gradle 通过 `RUNTIME_XPC_LIBRARY` 传入归档；独立构建未指定时，由 `guest/xpc/prepare.sh` 临时构建并回收。RuntimeServices 同时链接 Guest IPC 库。Release 从 runtime-manifest.json 和 runtime-files 下的 RTD 文件释放 Guest 资源。Debug 额外提供诊断程序与探针使用的 RuntimeManager、RuntimeServices 和定位库。
+单独构建使用 `./gradlew :app:buildRuntimeManager :app:buildRuntimeServices`。两个程序均为已签名的 arm64e 文件，共用 XPC 归档，RuntimeServices 另链接 IPC。Release 从 runtime-manifest.json 和 runtime-files 下的 RTD 文件释放 Guest 资源。Debug 额外提供诊断程序及正式 Manager、Services 的副本。

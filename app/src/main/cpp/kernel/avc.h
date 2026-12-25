@@ -19,6 +19,13 @@ inline std::atomic<unsigned> registered{0};
 inline std::atomic<int> mac_reg_state{0};  // 0 = uninit, 1 = registering, 2 = done
 inline std::atomic<bool> ios_hevc_hooked{false};
 inline constexpr char kService[] = "/usr/libexec/videocodecd";
+inline constexpr char kRuntimeService[] = "/usr/local/bin/runtime-services";
+inline bool runtime_video = false;
+
+inline bool is_runtime_video(const char* exe, int argc, const char* const* argv) {
+  return exe && !strcmp(exe, kRuntimeService) && argc == 2 && argv &&
+         argv[1] && !strcmp(argv[1], "--video");
+}
 inline constexpr char kMacWebKitGpuSuffix[] =
     "/WebKit.framework/Versions/A/XPCServices/com.apple.WebKit.GPU.xpc/Contents/MacOS/com.apple.WebKit.GPU";
 inline constexpr char kMacAerial[] =

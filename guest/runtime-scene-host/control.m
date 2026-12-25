@@ -75,7 +75,7 @@ static BOOL receiveRequest(int fd, NSObject *owner, SceneOperation operation) {
         !rc_read_ControlHeader(bytes, RC_CONTROL_HEADER_MIN_BYTES, &header) ||
         (header.op != RC_CONTROL_LAUNCH && header.op != RC_CONTROL_TERMINATE && header.op != RC_CONTROL_SECONDARY &&
          header.op != RC_CONTROL_DEVICE && header.op != RC_CONTROL_SHUTDOWN && header.op != RC_CONTROL_CATALOG &&
-         header.op != RC_CONTROL_CLOSE_PRIMARY) ||
+         header.op != RC_CONTROL_CLOSE_PRIMARY && header.op != RC_CONTROL_REMOVE_TASK) ||
         !header.requestId || (!header.length && header.op != RC_CONTROL_SHUTDOWN && header.op != RC_CONTROL_CATALOG) ||
         (header.op == RC_CONTROL_SHUTDOWN && header.length) ||
         header.length > sizeof bytes - RC_CONTROL_HEADER_MIN_BYTES ||
@@ -126,6 +126,7 @@ static BOOL receiveRequest(int fd, NSObject *owner, SceneOperation operation) {
         bundle = [[NSString alloc] initWithBytes:frame.payload length:frame.length encoding:NSUTF8StringEncoding];
         if (!bundle) return NO;
         op = frame.op == RC_CONTROL_LAUNCH ? @"launch-app" :
+            frame.op == RC_CONTROL_REMOVE_TASK ? @"remove-task" :
             frame.op == RC_CONTROL_CLOSE_PRIMARY ? @"close-primary" : @"terminate-app";
     }
     uint32_t request = frame.requestId;

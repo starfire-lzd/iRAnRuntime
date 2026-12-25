@@ -117,7 +117,7 @@ MapKit 的 `hasGeomagneticVector`（`0x1a7914bcc`）在 `0x1a7914be0/4bf0/4c10` 
 
 ### 项目的实现
 
-- `service.m:173-190` 收到 `kCLConnectionMessageCompassCalibrationData` 后，把 `calibration` 字典归档成二进制 plist 并放在自定义键 `RuntimeMagnetometerCalibration`，经 `NSKeyedArchiver` 放入回复的 `kCLConnectionMessageInfoKey`。
+- `service.m` 对缺少 CPAS 的 `kCLConnectionMessageCompassCalibrationData` 回复 `kCLConnectionMessageError` 和数字 `CMErrorMessage=103`。收到 `RuntimeConnectionMessageMagnetometerCalibration` 后，把 `calibration` 字典归档成二进制 plist 并放在自定义键 `RuntimeMagnetometerCalibration`，经 `NSKeyedArchiver` 放入回复的 `kCLConnectionMessageInfoKey`。
 - `calibration` 由 `service.m:126-130` 生成，只保存未校准磁场 6 个分量、磁场时间和航向时间。
 - `README.md:18-20` 也说明这是 Runtime 扩展键，原生 `CMCompassCalibrationData` 是出厂 CPAS 数据而非实时硬铁偏置。
 - Android 实时硬铁偏置仅供 `RuntimeMagnetometerCalibration` 扩展使用。没有设备标定数据时应验证原生错误回复。
@@ -146,7 +146,7 @@ MapKit 的 `hasGeomagneticVector`（`0x1a7914bcc`）在 `0x1a7914be0/4bf0/4c10` 
 | accuracy 无效值 | 原生无效常量未直接确认 | 无 accuracy 时传 -1 | `AndroidLocationBridge.java:376-378` | 高风险客户端可能误判 | 通过动态探针确认原生无效值 |
 | headingMode | 有独立 int32 字段与状态变化日志 | 恒 0 | `service.m:19-26` | 依赖 headingMode 的客户端行为不同 | 反汇编枚举后填充 |
 | 校准提示 | `kCLConnectionMessageHeadingCalibration` 事件受客户端状态过滤 | 未发送 | `service.m:200-225` 消息分发 | 应用罗盘校准界面不出现 | 增加消息与触发条件 |
-| 罗盘校准查询 | 成功返回 CMCompassCalibrationData，缺数据返回错误 103 | 归档字典和自定义键 | `service.m:173-190` | 缺原生错误回复 | 验证 CoreMotion 对错误回复的处理 |
+| 罗盘校准查询 | 成功返回 CMCompassCalibrationData，缺数据返回错误 103 | 错误 103 与独立偏置扩展 | `service.m` | 原生客户端消费行为待核对 | 验证 CoreMotion 对错误回复的处理 |
 | 磁场时间配对 | CoreMotion 共享时间基准 | Android 传感器时间与旋转向量差 250 ms | `AndroidLocationBridge.java:384-386` | 配对过严时退回已校准向量 | 保持，但记录配对状态到 calibration |
 
 ## 尚未确认与动态验证方案

@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>dev.iosruntime.video</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/local/bin/runtime-services</string>
+		<string>--video</string>
+	</array>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>RUNTIME_TRACE_SERVICES</key>
+		<string>1</string>
+	</dict>
+	<key>MachServices</key>
+	<dict>
+		<key>com.apple.coremedia.videocodecd.compressionsession</key>
+		<dict><key>ResetAtClose</key><true/></dict>
+		<key>com.apple.coremedia.videocodecd.decompressionsession.xpc</key>
+		<dict><key>ResetAtClose</key><true/></dict>
+		<key>com.apple.coremedia.videocodecd.decompressionsession</key>
+		<dict><key>ResetAtClose</key><true/></dict>
+	</dict>
+</dict>
+</plist>

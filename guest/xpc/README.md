@@ -7,9 +7,9 @@ RuntimeManager 链接 Bootstrap 端，决定提供方激活和进程回收；Run
 受监督的服务宿主退出时，RuntimeManager 用 `bootstrap_provider_exited` 释放失效端口，保留端口死亡后到达的查询。新宿主启动后由 `bootstrap_retry` 将新端口返回给等待的客户端。完整停机或移除服务使用 `bootstrap_reset`，以 BOOTSTRAP_UNKNOWN_SERVICE 结束等待。
 
 ```sh
-guest/xpc/build.sh build/xpc/libruntime_xpc.a
+./gradlew :app:buildGuestXpc
 ```
 
-构建使用 iPhoneOS SDK、clang 和 libtool，目标为 arm64e。Gradle 的 `buildGuestXpc` 输出 `app/build/xpc/iphoneos-arm64e/libruntime_xpc.a`，通过 `RUNTIME_XPC_LIBRARY` 传给两个链接方。独立组件构建未指定归档时，`prepare.sh` 临时构建并回收。公共头仅声明接口，实现在独立 C 编译单元中。
+构建使用 iPhoneOS SDK、clang 和 libtool，目标为 arm64e。Gradle 的 `buildGuestXpc` 输出 `app/build/xpc/iphoneos-arm64e/libruntime_xpc.a`。Manager 和 Services 通过 CMake 目标 `runtime_xpc` 链接。公共头仅声明接口，实现在独立 C 编译单元中。
 
 端点、具名服务、并发查找、重启和身份探针见 [runtime-xpc](../runtime-xpc/README.md)；声明解析与服务宿主验证见[测试说明](../../docs/testing.md)。

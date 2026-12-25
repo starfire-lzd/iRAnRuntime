@@ -73,7 +73,7 @@ int main(void) {
         checkStream('hvc1', true);
         const uint8_t frame[] = {0,0,0,1,0x4e,1,0x80,0,0,1,0x28,1,0xad,0xe0};
         const uint8_t expectedFrame[] = {0,0,0,3,0x4e,1,0x80,0,0,0,4,0x28,1,0xad,0xe0};
-        NSData *sample = lengthPrefixedSample(frame, sizeof frame);
+        NSData *sample = runtimeVideoLengthPrefixedSample(frame, sizeof frame);
         assert(sample.length == sizeof expectedFrame && !memcmp(sample.bytes, expectedFrame, sample.length));
         int pipes[2];
         assert(pipe(pipes) == 0);
@@ -87,7 +87,7 @@ int main(void) {
             memcpy(y + CVPixelBufferGetBytesPerRowOfPlane(pixel, 0), (uint8_t[]){128, 128}, 2);
             memcpy(CVPixelBufferGetBaseAddressOfPlane(pixel, 1), (uint8_t[]){128, 255}, 2);
             CVPixelBufferUnlockBaseAddress(pixel, 0);
-            assert(sendPixels(&e, pixel));
+            assert(runtimeVideoWritePixels(e.fd, pixel, e.size.width, e.size.height));
             uint8_t bytes[6];
             assert(read(pipes[0], bytes, 6) == 6);
             const uint8_t expected[][6] = {{0, 255, 128, 128, 128, 255}, {16, 235, 126, 126, 128, 240}};

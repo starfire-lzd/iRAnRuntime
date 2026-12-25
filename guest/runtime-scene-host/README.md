@@ -16,7 +16,7 @@ FrontBoard 的 workspace-service 在 `RegisterWorkspaces` 中预注册 `com.appl
 
 ## 独立主屏探针
 
-单独诊断时运行 `guest/runtime-scene-host/build.sh`，将已签名的产物放入隔离根目录的 `/usr/local/bin/runtime-scene-host`。使用 RuntimeManager 与原生 BackBoard 提供的 `com.apple.CARenderServer`，显示探针参数如下：
+单独诊断时运行 `./gradlew :app:buildSceneHost`，将已签名的产物放入隔离根目录的 `/usr/local/bin/runtime-scene-host`。使用 RuntimeManager 与原生 BackBoard 提供的 `com.apple.CARenderServer`，显示探针参数如下：
 
 ```text
 /usr/local/bin/runtime-manager --probe-exec /usr/local/bin/runtime-scene-host --probe

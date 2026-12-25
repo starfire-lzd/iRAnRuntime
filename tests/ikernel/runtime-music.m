@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #import <UIKit/UIKit.h>
-#import <AVFoundation/AVFoundation.h>
+#import "audio-route.h"
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -43,6 +43,7 @@ static void musicLog(NSString *event) {
     self.routeChange=[NSNotificationCenter.defaultCenter addObserverForName:AVAudioSessionRouteChangeNotification object:nil
         queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
             musicLog([NSString stringWithFormat:@"route-change reason=%@",note.userInfo[AVAudioSessionRouteChangeReasonKey]]);
+            musicLog(audioRouteSnapshot(@"change"));
         }];
     [self loadTrack];
     self.timer=[NSTimer scheduledTimerWithTimeInterval:1 repeats:YES block:^(NSTimer *timer) {
@@ -71,14 +72,16 @@ static void musicLog(NSString *event) {
     error=nil; BOOL active=[session setActive:YES error:&error];
     BOOL playing=category && active && [self.player play];
     self.wantsPlayback=playing;
+    musicLog(audioRouteSnapshot(@"play"));
     musicLog([NSString stringWithFormat:@"play active=%d isPlaying=%d error=%@",active,playing,error]); [self refresh];
 }
-- (void)pause { self.wantsPlayback=NO; [self.player pause]; musicLog(@"pause"); [self refresh]; }
+- (void)pause { self.wantsPlayback=NO; [self.player pause]; musicLog(@"pause"); musicLog(audioRouteSnapshot(@"pause")); [self refresh]; }
 - (void)stop {
     self.wantsPlayback=NO;
     [self.player stop]; self.player.currentTime=0;
     NSError *error=nil;
     BOOL inactive=[AVAudioSession.sharedInstance setActive:NO withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation error:&error];
+    musicLog(audioRouteSnapshot(@"stop"));
     musicLog([NSString stringWithFormat:@"stop session_inactive=%d error=%@",inactive,error]); [self refresh];
 }
 - (void)previous { self.track=(self.track+1)%2; [self loadTrack]; [self play]; }

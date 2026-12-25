@@ -40,6 +40,86 @@ int main() {
             subprocess.run(['c++', '-std=c++20', '-I', str(ROOT), str(cpp), '-o', str(binary)], check=True)
             subprocess.run([str(binary)], check=True)
 
+    def test_pressure_candidate_order_protection_and_budget(self):
+        source = (ROOT / 'app/src/main/cpp/kernel/proc.cpp').read_text()
+        levels = source[source.index('ShedLevels shed_levels('):source.index('namespace {', source.index('ShedLevels shed_levels('))]
+        begin = source.index('int resource_shed_tier(')
+        end = source.index('// Copies a NUL-terminated guest path', begin)
+        harness = r'''
+#include "guest/runtime-manager/resource-policy.h"
+#include <algorithm>
+#include <atomic>
+#include <cassert>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <csignal>
+#include <cstring>
+#include <string_view>
+#include <vector>
+constexpr int kMaxProcs=16;
+struct ShedLevels { long ondemand_pct, interactive_pct, severe_pct; };
+bool is_protected_daemon(const char* path) { return !strcmp(path,"system"); }
+bool is_webkit_helper(std::string_view) { return false; }
+bool is_early_shed_appex(const char*) { return false; }
+namespace commpage { uint64_t absolute_time() { return 100; } uint64_t ticks_to_ns_saturating(uint64_t t) { return t; } }
+namespace shm { struct Hold { explicit Hold(int) {} }; }
+struct Pressure { int16_t level; bool incomplete; };
+struct PressureStore { void store(Pressure) {} };
+struct MemoryPressure { Pressure sample(long total, long available) { return {static_cast<int16_t>(available*100/total),false}; } };
+MemoryPressure& memory_pressure() { static MemoryPressure p; return p; }
+struct Proc { bool used=false, exited=false; int host_pid=0, pid=0; char path[256]{}; runtime_resource_policy resource{}; };
+struct Table { int lock=0; PressureStore pressure; Proc procs[kMaxProcs]; } table;
+Table* g=&table;
+FILE* fake_meminfo(const char* path,const char* mode) {
+  assert(!strcmp(path,"/proc/meminfo") && !strcmp(mode,"re"));
+  FILE* f=tmpfile(); assert(f);
+  fputs("MemTotal: 16777216 kB\nMemAvailable: 1677721 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n",f);
+  rewind(f); return f;
+}
+std::vector<int> killed;
+int record_kill(int pid,int signal) { assert(signal==SIGKILL); killed.push_back(pid); return 0; }
+int memorystatus_level() { return 10; }
+void logf(const char*,...) {}
+#define fopen fake_meminfo
+#define kill record_kill
+'''
+        checks = r'''
+#undef fopen
+#undef kill
+int main() {
+  for (int i=0;i<12;++i) {
+    auto& p=table.procs[i];
+    p.used=true; p.pid=20+i; p.host_pid=100+i;
+    snprintf(p.path,sizeof p.path,"app-%d",i);
+    p.resource.flags=RUNTIME_RESOURCE_MANAGED;
+    p.resource.memory_priority=12-i;
+  }
+  // The lowest priority process remains protected, despite sorting first.
+  table.procs[0].resource.memory_priority=0;
+  table.procs[0].resource.protect_until_ns=101;
+  // A system daemon remains protected after its timed protection expires.
+  strcpy(table.procs[1].path,"system");
+  table.procs[1].resource.memory_priority=0;
+  table.procs[1].resource.protect_until_ns=99;
+  assert(shed_budget(16777216,1677721,0,0,0)==8);
+  shed_under_pressure();
+  assert(killed.size()==8);
+  for (int i=0;i<8;++i) assert(killed[i]==111-i);
+  // Remaining eligible priorities 9 and 10 are outside this sampling budget.
+  assert(std::find(killed.begin(),killed.end(),102)==killed.end());
+  assert(std::find(killed.begin(),killed.end(),103)==killed.end());
+  assert(std::find(killed.begin(),killed.end(),100)==killed.end());
+  assert(std::find(killed.begin(),killed.end(),101)==killed.end());
+}
+'''
+        with tempfile.TemporaryDirectory() as temp:
+            cpp = Path(temp) / 'candidates.cpp'
+            binary = Path(temp) / 'candidates'
+            cpp.write_text(harness + levels + source[begin:end] + checks)
+            subprocess.run(['c++', '-std=c++20', '-I', str(ROOT), str(cpp), '-o', str(binary)], check=True)
+            subprocess.run([str(binary)], check=True)
+
     def test_identity_permissions_expiry_and_independent_processes(self):
         source = (ROOT / 'app/src/main/cpp/kernel/proc.cpp').read_text()
         begin = source.index('int resource_policy(')

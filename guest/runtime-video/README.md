@@ -15,6 +15,25 @@ iOS 24B156 的 VideoToolbox 枚举编码器时加载 `/System/Library/VideoEncod
 
 客户端按帧发送一个同步帧请求字节（0 表示普通编码），随后发送紧密排列的 Y、UV 平面。响应长度为 32 位有符号整数，正数表示关键帧，负数表示依赖帧。载荷是 Annex B 访问单元。RuntimeVideo 将 NAL 起始码转换为 CoreMedia 需要的四字节长度。
 
+## 共享宿主传输
+
+[transport.h](transport.h) 提供插件与 RuntimeServices 共用的静态传输实现，只依赖 Foundation、CoreVideo 和 POSIX，不执行 VideoToolbox 注册或创建会话。调用方负责持有和关闭文件描述符：
+
+1. `runtimeVideoOpenEncoder()` 打开设备并完成协议版本握手。
+2. `runtimeVideoConfigureEncoder()` 发送格式和尺寸，返回 AVC 参数集或 HEVC Annex B 数据及长度。
+3. 发送一个强制关键帧字节，调用 `runtimeVideoWritePixels()` 按平面步幅发送 NV12，再用 `runtimeVideoReadFrame()` 读取 Annex B 帧与关键帧标志。
+4. `runtimeVideoEachNAL()` 与 `runtimeVideoLengthPrefixedSample()` 供参数集和样本转换使用。
+
+共享代码不依赖插件构建目标。使用它的构建任务须将该头文件计入输入；插件构建已按目录追踪。
+
+宿主回归使用 socketpair 校验 AVC/HEVC 请求、参数集、关键帧标志、Annex B 转换、NV12 步幅与全范围转换，不打开 Guest 设备：
+
+```sh
+python3 -m unittest discover -s tests/video -p test_transport.py -v
+```
+
+该测试需要 macOS、Xcode 命令行工具及系统 Foundation/CoreVideo，编译产物位于 `build/video/transport/`。
+
 ## 隔离编码探针
 
 准备好客体测试根目录和已配对的接收端后执行：

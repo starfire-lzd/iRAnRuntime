@@ -303,6 +303,21 @@ static void drop_current_frame(void) {  // g_lock held
   g_current_ready = 0;
 }
 
+// g_lock protects the buffer. Only add a reader before the last release.
+static struct FrameRelease* retain_current_frame(int* fence) {
+  struct FrameRelease* frame = NULL;
+  pthread_mutex_lock(&g_frame_release_lock);
+  if (g_current_release && g_current_release->pending && !g_current_release->failed && g_current_ready) {
+    *fence = g_current_acquire >= 0 ? fcntl(g_current_acquire, F_DUPFD_CLOEXEC, 0) : -1;
+    if (g_current_acquire < 0 || *fence >= 0) {
+      frame = g_current_release;
+      ++frame->pending;
+    }
+  }
+  pthread_mutex_unlock(&g_frame_release_lock);
+  return frame;
+}
+
 // The generation check also covers a worker completing after the socket has been replaced.
 static int acknowledge(const struct FrameRelease* frame, int fence) {
   int error = 0;
@@ -1423,17 +1438,8 @@ JNIEXPORT jboolean JNICALL Java_dev_iosruntime_ikernel_DisplayLink_setSecondaryS
     if (g_secondary_control) {
       ASurfaceTransaction_setVisibility(t, g_secondary_parent, ASURFACE_TRANSACTION_VISIBILITY_SHOW);
       ASurfaceTransaction_setZOrder(t, g_secondary_parent, 1);
-      struct FrameRelease* frame = NULL;
       int fence = -1;
-      pthread_mutex_lock(&g_frame_release_lock);
-      if (g_current_release && g_current_release->pending && !g_current_release->failed && g_current_ready) {
-        fence = g_current_acquire >= 0 ? fcntl(g_current_acquire, F_DUPFD_CLOEXEC, 0) : -1;
-        if (g_current_acquire < 0 || fence >= 0) {
-          frame = g_current_release;
-          ++frame->pending;
-        }
-      }
-      pthread_mutex_unlock(&g_frame_release_lock);
+      struct FrameRelease* frame = retain_current_frame(&fence);
       if (frame) set(t, g_secondary_control, g_current_buffer, fence, frame, on_buffer_release);
       set_secondary_look(t);
     }
@@ -1446,6 +1452,48 @@ JNIEXPORT jboolean JNICALL Java_dev_iosruntime_ikernel_DisplayLink_setSecondaryS
 }
 
 // The surface the layer lies on (null: none), from the panel's view.
+// The outgoing window can still be captured after the live layer moves to another task.
+JNIEXPORT jlong JNICALL Java_dev_iosruntime_ikernel_DisplayLink_holdPreview(JNIEnv* env, jclass cls) {
+  (void)env; (void)cls;
+  pthread_mutex_lock(&g_lock);
+  SetBufferWithRelease set = buffer_release_api();
+  ASurfaceControl* preview = NULL;
+  struct Look look;
+  look_now(&look);
+  if (set && g_window && look.visible && look.placed) {
+    preview = ASurfaceControl_createFromWindow(g_window, "AndroidRuntime task preview");
+    int fence = -1;
+    struct FrameRelease* frame = preview ? retain_current_frame(&fence) : NULL;
+    if (frame) {
+      ASurfaceTransaction* t = ASurfaceTransaction_create();
+      set(t, preview, g_current_buffer, fence, frame, on_buffer_release);
+      ASurfaceTransaction_setGeometry(t, preview, &look.source, &look.dest, look.transform);
+      ASurfaceTransaction_setBufferDataSpace(t, preview, ADATASPACE_SRGB);
+      ASurfaceTransaction_setBufferAlpha(t, preview, look.alpha);
+      ASurfaceTransaction_setZOrder(t, preview, 2);
+      ASurfaceTransaction_setVisibility(t, preview, ASURFACE_TRANSACTION_VISIBILITY_SHOW);
+      ASurfaceTransaction_apply(t);
+      ASurfaceTransaction_delete(t);
+    } else if (preview) {
+      ASurfaceControl_release(preview);
+      preview = NULL;
+    }
+  }
+  pthread_mutex_unlock(&g_lock);
+  return (jlong)(intptr_t)preview;
+}
+
+JNIEXPORT void JNICALL Java_dev_iosruntime_ikernel_DisplayLink_releasePreview(JNIEnv* env, jclass cls, jlong handle) {
+  (void)env; (void)cls;
+  ASurfaceControl* preview = (ASurfaceControl*)(intptr_t)handle;
+  ASurfaceTransaction* t = ASurfaceTransaction_create();
+  buffer_release_api()(t, preview, NULL, -1, NULL, on_buffer_release);
+  ASurfaceTransaction_reparent(t, preview, NULL);
+  ASurfaceTransaction_apply(t);
+  ASurfaceTransaction_delete(t);
+  ASurfaceControl_release(preview);
+}
+
 // Keep release fences attached to the old buffer, but never show it on a new task.
 JNIEXPORT void JNICALL Java_dev_iosruntime_ikernel_DisplayLink_beginSceneChange(JNIEnv* env, jclass cls) {
   (void)env;

@@ -116,6 +116,25 @@ int main(int argc, char **argv) {
                 self.assertEqual(raw['native.test']['KeepAlive'], {'SuccessfulExit': False})
                 self.assertTrue(raw['native.test']['RunAtLoad'])
 
+    def test_video_probe_provider(self):
+        job = plistlib.loads((ROOT / 'tests/video/provider.plist').read_bytes())
+        providers = plistlib.loads((MANAGER / 'providers.plist').read_bytes())
+        providers['Providers'].append(job)
+        firmware = [{'Label': name, 'Program': '/usr/libexec/' + name}
+                    for name in providers['FirmwareJobs']]
+        lines, _ = self.inspect(firmware, providers)
+        label = 'dev.iosruntime.video'
+        args = [line[2] for line in lines if line[:2] == ['ARG', label]]
+        self.assertEqual(args, ['/usr/local/bin/runtime-services', '--video'])
+        record, = [line for line in lines if line[:2] == ['JOB', label]]
+        self.assertEqual(record[2:4], [args[0], '0'])
+        self.assertEqual(record[7:9], ['0', '0'])
+        self.assertEqual(record[-1], '0')
+        names = [line[2:] for line in lines if line[:2] == ['NAME', label]]
+        self.assertCountEqual(names, [['com.apple.coremedia.videocodecd.' + suffix, '1']
+                                      for suffix in ('compressionsession', 'decompressionsession.xpc',
+                                                     'decompressionsession')])
+
     def test_official_declaration_is_mode_independent(self):
         providers = plistlib.loads((MANAGER / 'providers.plist').read_bytes())
         firmware = [{'Label': label, 'ProgramArguments': ['/usr/libexec/' + label],

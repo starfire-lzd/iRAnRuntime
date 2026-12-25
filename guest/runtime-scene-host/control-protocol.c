@@ -17,7 +17,7 @@ size_t rc_size_ControlHeader(const RC_ControlHeader *value) {
     if (value->magic != 1413694537) return 0;
     size += 4;
     if (value->op < 1) return 0;
-    if (value->op > 14) return 0;
+    if (value->op > 15) return 0;
     size += 4;
     size += 4;
     if (value->length > 1048576) return 0;
@@ -64,7 +64,7 @@ size_t rc_size_ControlFrame(const RC_ControlFrame *value) {
     if (value->magic != 1413694537) return 0;
     size += 4;
     if (value->op < 1) return 0;
-    if (value->op > 14) return 0;
+    if (value->op > 15) return 0;
     size += 4;
     size += 4;
     if (value->length > 1048576) return 0;

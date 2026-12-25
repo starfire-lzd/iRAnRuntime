@@ -1,6 +1,6 @@
 # Guest CMake 构建设计
 
-正式入口保持仓库根目录的 Gradle Wrapper 和 `:app`。Guest 的 C、Objective-C、静态库、链接与签名依赖迁入独立的 CMake 工程，使用 Ninja 保留对象文件并按源文件增量编译。当前可执行命令见[构建说明](build.md)，下文的目标和目录用于迁移。
+正式入口保持仓库根目录的 Gradle Wrapper 和 `:app`。Guest 的 C、Objective-C、静态库、链接与签名依赖迁入独立的 CMake 工程，使用 Ninja 保留对象文件并按源文件增量编译。当前可执行命令见[构建说明](build.md)。
 
 ## 构建边界
 
@@ -17,7 +17,7 @@ Guest 资产、固件、图形包、无线资源 → packageRuntimeAssets → AP
 
 Gradle 管理变体、协议生成、工具链定位、固件准备、资源压缩和 APK。CMake 声明源码、头文件使用关系、框架、链接参数与最终产物。独立探针按目标构建并复用同一份定义。设备控制、资源准备和测试编排保留现有脚本入口。宿主 Go 工具、GPU 构建、用户安装的 IPA 均不进入 Guest 编译图。
 
-[当前 Gradle 任务](../app/build.gradle)按组件调用脚本。[RuntimeServices](../guest/runtime-services/build.sh) 每次任务执行都会串行编译源文件，链接后清除临时对象。目标是修改单个服务实现只重编该编译单元，再链接并签名所属程序。公共头变化由 Ninja 读取编译器依赖文件确定影响范围。
+[Gradle 任务](../app/build.gradle)合并同一次请求中的目标，调用 [Guest 工程](../guest/CMakeLists.txt)。[RuntimeServices](../guest/runtime-services/CMakeLists.txt) 按文件编译，单个实现变化只重编对应对象并重新链接、签名。Ninja 从编译器依赖文件追踪跨目录头文件。
 
 ## 目标和交付位置
 
@@ -28,7 +28,7 @@ Gradle 管理变体、协议生成、工具链定位、固件准备、资源压�
 | 正式程序 5 项 | `RuntimeManager`、`RuntimeServices`、`runtime-installer`、`runtime-scene-host`、`runtime-ea-consumer` | 前四项部署到 `/usr/local/bin/`，前两项分别命名为 `runtime-manager` 和 `runtime-services`。配件程序进入 `/usr/local/libexec/runtime-ea-consumer.app/` |
 | 正式动态库 5 项 | `libRuntimeTouch.dylib`、`libRuntimeCarPlay{Pairing,Session,Service,App}.dylib` | `/usr/local/lib/` |
 | 系统插件 2 项 | `RuntimeAudio.driver/RuntimeAudio`、`H264H7.videoencoder` | `/System/Library/Audio/Plug-Ins/HAL/` 下的驱动包和 `/System/Library/VideoEncoders/` 下的视频插件 |
-| 公共静态库 | `libruntime_ipc.a`、`libruntime_xpc.a` | 仅链接，保留现有 Gradle 归档输出直到独立调用方完成迁移 |
+| 公共静态库 | `libruntime_ipc.a`、`libruntime_xpc.a` | 仅链接，归档路径供独立探针复用 |
 | Debug 诊断 5 项 | `RuntimeDisplay`、`RuntimeRender`、`runtime-carplay`、`NativeLocation`、`NativeMotion` | `app/build/generated/diagnostic/assets/`，调试用 Manager 和 Services 直接复用正式产物 |
 | 独立诊断 2 项 | `RuntimeTrust`、`idroid-dns` | `app/build/standalone/guest/`，按需请求 |
 
@@ -53,36 +53,28 @@ Gradle 管理变体、协议生成、工具链定位、固件准备、资源压�
 | 动态库和插件 | 显式指定输出名、后缀及 Guest 绝对安装名。视频插件隐藏默认符号、导出 `H264H7EncoderRegister`，保留 `-not_for_dyld_shared_cache`。SceneHost 保留嵌入的 `__TEXT,__info_plist` |
 | 签名 | 链接后对最终文件签名。签名权限和嵌入的 plist 进入链接依赖或独立签名规则，改动权限文件必须触发重新签名。SceneHost 保留 DER 权限，音频驱动先复制 Info.plist 再对整个包签名 |
 
-## 视频插件试编
+## 构建验证
 
-本机用 CMake 3.22.1、Ninja、iPhoneOS 27.2 SDK 和现有 [encoder.m](../guest/runtime-video/encoder.m) 验证单目标。关键配置如下，路径由 Gradle 解析后传入。
+`./gradlew :app:buildH264H7Videoencoder` 和 `./gradlew :app:buildGuestMain` 共用[视频插件目标](../guest/runtime-video/CMakeLists.txt)。`otool -D` 应返回 `/System/Library/VideoEncoders/H264H7.videoencoder`，`nm -gU` 只列出 `_H264H7EncoderRegister`。签名检查使用 `codesign --verify --strict`，驱动检查整个包。
 
-```cmake
-# 在 project() 前通过工具链文件或配置参数设置
-set(CMAKE_SYSTEM_NAME iOS)
-set(CMAKE_OSX_SYSROOT "${IPHONEOS_SDK}")
-set(CMAKE_OSX_ARCHITECTURES arm64e)
-set(CMAKE_OSX_DEPLOYMENT_TARGET 16.0)
-set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+与基线 `2220723` 的 12 项正式产物对照，文件名、架构、最低系统版本、加载依赖和签名权限一致。[增量回归](testing.md#guest-增量构建)覆盖正式目标。
 
-project(Guest LANGUAGES C OBJC)
-add_library(video SHARED runtime-video/encoder.m)
-set_target_properties(video PROPERTIES PREFIX "" OUTPUT_NAME H264H7
-    SUFFIX ".videoencoder" NO_SONAME YES)
-target_compile_options(video PRIVATE -fobjc-arc -O2 -Wall -Werror -fvisibility=hidden)
-target_link_options(video PRIVATE -Wl,-not_for_dyld_shared_cache
-    -Wl,-install_name,/System/Library/VideoEncoders/H264H7.videoencoder)
-target_link_libraries(video PRIVATE "-framework Foundation" "-framework CoreMedia"
-    "-framework CoreVideo" "-framework VideoToolbox")
-add_custom_command(TARGET video POST_BUILD
-    COMMAND codesign --force --sign - "$<TARGET_FILE:video>" VERBATIM)
-```
+### 双变体和 K70 验收
 
-试编结果为 arm64e Mach-O，`otool -D` 返回 `/System/Library/VideoEncoders/H264H7.videoencoder`，`nm -gU` 只列出 `_H264H7EncoderRegister`，`codesign --verify` 通过。无改动重建时 Ninja 报告 `no work to do`。该结果覆盖插件编译、链接和签名，完整 APK 仍使用当前 Gradle 和 Shell 任务。
+从空输出目录执行 `./gradlew --offline --parallel :app:assembleDebug :app:assembleRelease`，正式 Guest 任务执行一次。两个 APK 的 12 项正式产物、音频驱动 Info.plist 和 CodeResources 解压后与签名输出一致。Debug 额外包含 7 个诊断文件，Release 无诊断文件。移走驱动 CodeResources 后再次请求两个变体，Ninja 只重新组装并签名驱动包，两个 APK 均通过归档回归。
 
-## 迁移验收
+| 验收入口 | 结果 |
+| --- | --- |
+| K70 覆盖安装 Debug APK | 首页保留应用目录，RuntimeServices 启动。安装后释放的 12 项产物及驱动描述、签名资源与构建输出一致 |
+| UIKitProbe | Root 页面可见，点击 Push 后进入第二页，同一导航栈深度变为 2 |
+| RuntimeMusic | RuntimeAudio 首次 IO 为 192 帧，Android AudioTrack 报告 `head=4800` 和 `speaker=true`，停止后会话释放 |
+| K70 隔离 Guest | `VTCopyVideoEncoderList` 返回 0，枚举到 10 项。插件注册 `ftvc`、`avc1`、`hvc1` 均返回 0 |
 
-先迁移视频插件和公共静态库，再接程序、动态库、驱动和诊断目标。每批只保留一个正式产物写入方，切换时同步修改 [Gradle](../app/build.gradle)、独立探针、[构建说明](build.md)和[测试入口](testing.md)。
+### 验收范围
+
+构建期间 K70 已连接。断开设备构建、扬声器听感和真实车载接收端联调仍待验收。
+
+### 回归操作
 
 | 操作 | 应观察到的结果 |
 | --- | --- |

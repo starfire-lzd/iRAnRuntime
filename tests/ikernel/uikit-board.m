@@ -6,6 +6,7 @@
 #import <pthread.h>
 #import <sys/resource.h>
 #import <time.h>
+#import <notify.h>
 
 @interface NSObject (BoardProbeInterfaces)
 + (id)currentProcess;
@@ -71,6 +72,13 @@ static id assertionFor(NSString *name, NSArray *attributes) {
 @property(nonatomic, strong) id deadlineAssertion;
 @property(nonatomic) BOOL nativeRunning;
 @property(nonatomic) BOOL cpuRunning;
+@property(nonatomic, copy) NSString *locationScene;
+@property(nonatomic) int locationStartedToken;
+@property(nonatomic) BOOL observingLocationStarted;
+@property(nonatomic) BOOL locationSubscribed;
+@property(nonatomic) BOOL awaitingLocationAfterStart;
+@property(nonatomic) NSUInteger locationStartedCount;
+@property(nonatomic) NSUInteger locationCallbackCount;
 @end
 
 @implementation ProbeSceneDelegate
@@ -79,6 +87,21 @@ static id assertionFor(NSString *name, NSArray *attributes) {
     self.task = UIBackgroundTaskInvalid;
     self.manager = [CLLocationManager new];
     self.manager.delegate = self;
+    self.locationScene = session.persistentIdentifier;
+    __weak ProbeSceneDelegate *owner = self;
+    uint32_t registration = notify_register_dispatch("com.apple.locationd.started",
+        &_locationStartedToken, dispatch_get_main_queue(), ^(int token) {
+            (void)token;
+            ProbeSceneDelegate *sceneOwner = owner;
+            if (!sceneOwner || !sceneOwner.observingLocationStarted) return;
+            ++sceneOwner.locationStartedCount;
+            sceneOwner.awaitingLocationAfterStart = YES;
+            [sceneOwner logLocation:@"service-started"];
+        });
+    self.observingLocationStarted = registration == NOTIFY_STATUS_OK;
+    if (!self.observingLocationStarted)
+        NSLog(@"BoardProbe location observer-failed pid=%d scene=%@ manager=%p status=%u",
+            getpid(), self.locationScene, (__bridge void *)self.manager, registration);
     self.window = [[UIWindow alloc] initWithWindowScene:(UIWindowScene *)scene];
     UIViewController *controller = [UIViewController new];
     controller.view.backgroundColor = UIColor.systemBackgroundColor;
@@ -117,15 +140,25 @@ static id assertionFor(NSString *name, NSArray *attributes) {
     [UIApplication.sharedApplication endBackgroundTask:self.task];
     self.task = UIBackgroundTaskInvalid;
 }
+- (void)logLocation:(NSString *)event {
+    NSLog(@"BoardProbe location event=%@ pid=%d scene=%@ manager=%p started=%lu subscribed=%d callbacks=%lu updates=%lu",
+        event, getpid(), self.locationScene, (__bridge void *)self.manager,
+        (unsigned long)self.locationStartedCount, self.locationSubscribed,
+        (unsigned long)self.locationCallbackCount, (unsigned long)self.updates);
+}
 - (void)run:(UIButton *)button {
     switch (button.tag) {
         case 0:
             [self.manager requestWhenInUseAuthorization];
             self.manager.allowsBackgroundLocationUpdates = YES;
+            self.locationSubscribed = YES;
+            [self logLocation:@"start"];
             [self.manager startUpdatingLocation];
             break;
         case 1:
             [self.manager stopUpdatingLocation];
+            self.locationSubscribed = NO;
+            [self logLocation:@"stop"];
             break;
         case 2:
             if (self.task == UIBackgroundTaskInvalid) {
@@ -227,8 +260,19 @@ static id assertionFor(NSString *name, NSArray *attributes) {
 }
 - (void)locationManager:(CLLocationManager *)manager didUpdateLocations:(NSArray<CLLocation *> *)locations {
     (void)manager;
+    ++self.locationCallbackCount;
     self.updates += locations.count;
+    if (self.locationCallbackCount == 1 || self.awaitingLocationAfterStart) {
+        [self logLocation:@"first-update"];
+        self.awaitingLocationAfterStart = NO;
+    }
     self.status.text = [NSString stringWithFormat:@"位置回调 %lu", (unsigned long)self.updates];
+}
+- (void)locationManager:(CLLocationManager *)manager didFailWithError:(NSError *)error {
+    (void)manager;
+    [self logLocation:@"failed"];
+    NSLog(@"BoardProbe location failure pid=%d scene=%@ manager=%p domain=%@ code=%ld",
+        getpid(), self.locationScene, (__bridge void *)self.manager, error.domain, (long)error.code);
 }
 - (void)locationManagerDidChangeAuthorization:(CLLocationManager *)manager {
     NSLog(@"BoardProbe authorization=%d", manager.authorizationStatus);
@@ -236,9 +280,19 @@ static id assertionFor(NSString *name, NSArray *attributes) {
 - (void)sceneDidDisconnect:(UIScene *)scene {
     (void)scene;
     [self.manager stopUpdatingLocation];
+    self.locationSubscribed = NO;
+    [self logLocation:@"disconnect"];
+    if (self.observingLocationStarted) {
+        self.observingLocationStarted = NO;
+        notify_cancel(self.locationStartedToken);
+    }
+    self.manager.delegate = nil;
     [self endTask];
     [self.deadlineAssertion invalidate];
     self.deadlineAssertion = nil;
+}
+- (void)dealloc {
+    if (_observingLocationStarted) notify_cancel(_locationStartedToken);
 }
 @end
 

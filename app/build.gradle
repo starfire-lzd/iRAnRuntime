@@ -8,10 +8,6 @@ def guestAssets = layout.buildDirectory.dir('generated/guest/assets')
 def diagnosticAssets = layout.buildDirectory.dir('generated/diagnostic/assets')
 def debugRuntimeAssets = layout.buildDirectory.dir('generated/apk-assets/debug-runtime')
 def standaloneGuest = layout.buildDirectory.dir('standalone/guest')
-def managerFile = guestAssets.map { it.file('RuntimeManager') }
-def displayFile = diagnosticAssets.map { it.file('RuntimeDisplay') }
-def renderFile = diagnosticAssets.map { it.file('RuntimeRender') }
-def carplayFile = diagnosticAssets.map { it.file('runtime-carplay') }
 def firmwareRoot = rootProject.file(providers.gradleProperty('runtimeFirmwareRoot')
         .getOrElse('local/firmware/root'))
 
@@ -66,126 +62,99 @@ def buildIkernel = tasks.register('buildIkernel', Exec) {
     }
 }
 
-def buildManager = tasks.register('buildRuntimeManager', Exec) {
-    workingDir rootProject.projectDir
-    commandLine 'bash', 'guest/runtime-manager/build.sh', managerFile.get().asFile
-    inputs.dir rootProject.file('guest/runtime-manager')
-    outputs.file managerFile
-    doFirst {
-        guestAssets.get().asFile.mkdirs()
-    }
-}
-
-def buildRuntimeServices = tasks.register('buildRuntimeServices', Exec) {
-    workingDir rootProject.projectDir
-    commandLine 'bash', 'guest/runtime-services/build.sh', guestAssets.get().file('RuntimeServices').asFile
-    inputs.dir rootProject.file('guest/runtime-services')
-    inputs.file rootProject.file('guest/runtime-manager/running-board.h')
-    outputs.file guestAssets.get().file('RuntimeServices')
-    doFirst { guestAssets.get().asFile.mkdirs() }
-}
-
-def buildDisplay = tasks.register('buildRuntimeDisplay', Exec) {
-    workingDir rootProject.projectDir
-    commandLine 'bash', 'guest/runtime-display/build.sh', displayFile.get().asFile
-    inputs.dir rootProject.file('guest/runtime-display')
-    outputs.file displayFile
-}
-
-def buildRender = tasks.register('buildRuntimeRender', Exec) {
-    workingDir rootProject.projectDir
-    commandLine 'bash', 'guest/runtime-render/build.sh', renderFile.get().asFile
-    inputs.dir rootProject.file('guest/runtime-render')
-    inputs.file rootProject.file('guest/entitlements/runtime-displayable-context.plist')
-    outputs.file renderFile
-}
-
-def buildTrust = tasks.register('buildRuntimeTrust', Exec) {
-    workingDir rootProject.projectDir
-    commandLine 'bash', 'guest/runtime-services/trust/build.sh', standaloneGuest.get().file('RuntimeTrust').asFile
-    inputs.dir rootProject.file('guest/runtime-services/trust')
-    outputs.file standaloneGuest.get().file('RuntimeTrust')
-}
-
-def buildRuntimeCarplay = tasks.register('buildRuntimeCarplay', Exec) {
-    workingDir rootProject.projectDir
-    commandLine 'bash', 'guest/runtime-carplay/build.sh', carplayFile.get().asFile
-    inputs.dir rootProject.file('guest/runtime-carplay')
-    outputs.file carplayFile
-    doFirst {
-        guestAssets.get().asFile.mkdirs()
-    }
-}
-
-def buildAudio = tasks.register('buildRuntimeAudio', Exec) {
-    workingDir rootProject.projectDir
-    def driver = guestAssets.get().dir('RuntimeAudio.driver').asFile
-    commandLine 'bash', 'guest/runtime-audio/build.sh', driver
-    inputs.dir rootProject.file('guest/runtime-audio')
-    outputs.dir driver
-}
-
-def buildCarplayPairing = tasks.register('buildRuntimeCarPlayPairing', Exec) {
-    workingDir rootProject.projectDir
-    commandLine 'bash', 'guest/runtime-carplay-pairing/build.sh', guestAssets.get().file('libRuntimeCarPlayPairing.dylib').asFile
-    inputs.dir rootProject.file('guest/runtime-carplay-pairing')
-    outputs.file guestAssets.get().file('libRuntimeCarPlayPairing.dylib')
-    doFirst {
-        guestAssets.get().asFile.mkdirs()
-    }
-}
-
-def carplayLibraries = ['Session', 'Service', 'App'].collect { component ->
-    def directory = "guest/runtime-carplay-${component.toLowerCase()}"
-    def library = guestAssets.get().file("libRuntimeCarPlay${component}.dylib").asFile
-    tasks.register("buildRuntimeCarPlay${component}", Exec) {
+// Each CMake tree has one writer; compatibility tasks only select its targets.
+def guestMainTargets = [
+    buildRuntimeManager: ['RuntimeManager', 'RuntimeManager'],
+    buildRuntimeServices: ['RuntimeServices', 'RuntimeServices'],
+    buildRuntimeAudio: ['RuntimeAudio', 'RuntimeAudio.driver'],
+    buildRuntimeCarPlayPairing: ['RuntimeCarPlayPairing', 'libRuntimeCarPlayPairing.dylib'],
+    buildRuntimeCarPlaySession: ['RuntimeCarPlaySession', 'libRuntimeCarPlaySession.dylib'],
+    buildRuntimeCarPlayService: ['RuntimeCarPlayService', 'libRuntimeCarPlayService.dylib'],
+    buildRuntimeCarPlayApp: ['RuntimeCarPlayApp', 'libRuntimeCarPlayApp.dylib'],
+    buildRuntimeTouch: ['RuntimeTouch', 'libRuntimeTouch.dylib'],
+    buildSceneHost: ['runtime-scene-host', 'runtime-scene-host'],
+    buildRuntimeInstaller: ['runtime-installer', 'runtime-installer'],
+    buildRuntimeEaConsumer: ['runtime-ea-consumer', 'runtime-ea-consumer'],
+    buildH264H7Videoencoder: ['video', 'H264H7.videoencoder'],
+    buildGuestIpc: ['runtime_ipc', null],
+    buildGuestXpc: ['runtime_xpc', null]
+]
+def guestDiagnosticTargets = [
+    buildRuntimeDisplay: ['RuntimeDisplay', 'RuntimeDisplay'],
+    buildRuntimeRender: ['RuntimeRender', 'RuntimeRender'],
+    buildRuntimeCarplay: ['runtime-carplay', 'runtime-carplay'],
+    buildNativeLocation: ['NativeLocation', 'NativeLocation'],
+    buildNativeMotion: ['NativeMotion', 'NativeMotion']
+]
+def guestStandaloneTargets = [
+    buildRuntimeTrust: ['RuntimeTrust', 'RuntimeTrust'],
+    buildRuntimeDns: ['idroid-dns', 'idroid-dns']
+]
+def registerGuestTree = { String tree, String aggregate, targetMap, assets, archives ->
+    def buildTree = layout.buildDirectory.dir("guest-cmake/${tree}")
+    def writer = tasks.register("buildGuest${tree.capitalize()}Cmake", Exec) {
         workingDir rootProject.projectDir
-        commandLine 'bash', "${directory}/build.sh", library
-        inputs.dir rootProject.file(directory)
-        outputs.file library
-        doFirst { library.parentFile.mkdirs() }
+        inputs.files rootProject.fileTree('guest') {
+            include '**/CMakeLists.txt', '**/*.cmake', '**/*.c', '**/*.m', '**/*.h', '**/*.plist', '**/*.entitlements'
+        }
+        inputs.file rootProject.file('guest/build-cmake.sh')
+        inputs.files rootProject.files('tests/ikernel/native-location.m', 'tests/ikernel/native-motion.m',
+                'app/src/main/cpp/kernel/hostlink/protocol.h', 'app/src/main/cpp/kernel/hostlink/protocol.c')
+        inputs.property 'cmakeTools', new File(android.sdkDirectory, 'cmake/3.22.1/bin').absolutePath
+        inputs.property 'iphoneosSdk', providers.exec {
+            commandLine 'xcrun', '--sdk', 'iphoneos', '--show-sdk-path'
+        }.standardOutput.asText
+        inputs.property 'iphoneosSdkVersion', providers.exec {
+            commandLine 'xcrun', '--sdk', 'iphoneos', '--show-sdk-version'
+        }.standardOutput.asText
+        inputs.property 'clangVersion', providers.exec {
+            commandLine 'xcrun', '--sdk', 'iphoneos', 'clang', '--version'
+        }.standardOutput.asText
+        targetMap.values().findAll { it[1] != null }.each { spec ->
+            if (spec[1].endsWith('.driver')) {
+                outputs.dir assets.map { it.dir(spec[1]) }
+            } else {
+                outputs.file assets.map { it.file(spec[1]) }
+            }
+        }
+        if (tree == 'main') {
+            outputs.file layout.buildDirectory.file('ipc/iphoneos-arm64e/libruntime_ipc.a')
+            outputs.file layout.buildDirectory.file('xpc/iphoneos-arm64e/libruntime_xpc.a')
+        }
+        localState.register(buildTree)
+        // Ninja tracks included headers and restores individual missing outputs.
+        outputs.upToDateWhen { false }
+        doFirst {
+            def selected = aggregate != null && gradle.taskGraph.hasTask(":app:${aggregate}")
+                    ? [tree == 'main' ? 'guest_main' : 'guest_diagnostic']
+                    : targetMap.findAll { name, spec -> gradle.taskGraph.hasTask(":app:${name}") }
+                            .values().collect { it[0] }.unique()
+            if (selected.isEmpty()) {
+                selected = tree == 'main' ? ['guest_main'] : tree == 'diagnostic'
+                        ? ['guest_diagnostic'] : targetMap.values().collect { it[0] }
+            }
+            commandLine(['bash', rootProject.file('guest/build-cmake.sh'),
+                    new File(android.sdkDirectory, 'cmake/3.22.1/bin'), buildTree.get().asFile,
+                    assets.get().asFile, archives.get().asFile] + selected)
+        }
     }
-}
-
-def buildCarplayTouch = tasks.register('buildRuntimeTouch', Exec) {
-    workingDir rootProject.projectDir
-    commandLine 'bash', 'guest/runtime-carplay-touch/build.sh', guestAssets.get().file('libRuntimeTouch.dylib').asFile
-    inputs.dir rootProject.file('guest/runtime-carplay-touch')
-    outputs.file guestAssets.get().file('libRuntimeTouch.dylib')
-    doFirst {
-        guestAssets.get().asFile.mkdirs()
+    targetMap.keySet().each { name -> tasks.register(name) { dependsOn writer } }
+    if (aggregate != null) {
+        tasks.register(aggregate) { dependsOn writer }
     }
+    return writer
 }
+def buildGuestMain = registerGuestTree('main', 'buildGuestMain', guestMainTargets, guestAssets,
+        layout.buildDirectory)
+def buildGuestDiagnostic = registerGuestTree('diagnostic', 'buildGuestDiagnostic', guestDiagnosticTargets,
+        diagnosticAssets, layout.buildDirectory.dir('guest-cmake/diagnostic/archives'))
+def buildGuestStandalone = registerGuestTree('standalone', null, guestStandaloneTargets,
+        standaloneGuest, layout.buildDirectory.dir('guest-cmake/standalone/archives'))
+def buildManager = tasks.named('buildRuntimeManager')
+def buildRuntimeServices = tasks.named('buildRuntimeServices')
+def sceneHost = tasks.named('buildSceneHost')
 
-tasks.named('preBuild') {
-    dependsOn buildIkernel, buildManager, buildRuntimeServices, buildCarplayTouch, buildCarplayPairing
-}
-
-def buildNativeLocation = tasks.register('buildNativeLocation', Exec) {
-    def source = rootProject.file('tests/ikernel/native-location.m')
-    def probe = diagnosticAssets.get().file('NativeLocation').asFile
-    def ipc = layout.buildDirectory.file('ipc/iphoneos-arm64e/libruntime_ipc.a')
-    dependsOn 'buildGuestIpc'
-    inputs.files source, ipc, rootProject.file('guest/ipc/unix.h')
-    outputs.file probe
-    doFirst { probe.parentFile.mkdirs() }
-    commandLine 'xcrun', '--sdk', 'iphoneos', 'clang', '-target', 'arm64e-apple-ios16.0',
-            '-fobjc-arc', '-Wall', '-Wextra', '-Werror', '-framework', 'Foundation',
-            '-framework', 'CoreLocation', source, ipc.get().asFile, '-o', probe
-    doLast { project.exec { commandLine 'codesign', '--force', '--sign', '-', probe } }
-}
-
-def buildNativeMotion = tasks.register('buildNativeMotion', Exec) {
-    def source = rootProject.file('tests/ikernel/native-motion.m')
-    def probe = diagnosticAssets.get().file('NativeMotion').asFile
-    inputs.file source
-    outputs.file probe
-    doFirst { probe.parentFile.mkdirs() }
-    commandLine 'xcrun', '--sdk', 'iphoneos', 'clang', '-target', 'arm64e-apple-ios16.0',
-            '-fobjc-arc', '-Wall', '-Wextra', '-Werror', '-framework', 'Foundation',
-            '-framework', 'CoreMotion', source, '-o', probe
-    doLast { project.exec { commandLine 'codesign', '--force', '--sign', '-', probe } }
-}
+tasks.named('preBuild') { dependsOn buildIkernel, tasks.named('buildGuestMain') }
 
 def stageDebugRuntimeAssets = tasks.register('stageDebugRuntimeAssets', Sync) {
     dependsOn buildManager, buildRuntimeServices
@@ -193,7 +162,7 @@ def stageDebugRuntimeAssets = tasks.register('stageDebugRuntimeAssets', Sync) {
     into debugRuntimeAssets
 }
 tasks.matching { it.name == 'preDebugBuild' }.configureEach {
-    dependsOn buildDisplay, buildRender, buildRuntimeCarplay, buildNativeLocation, buildNativeMotion, stageDebugRuntimeAssets
+    dependsOn tasks.named('buildGuestDiagnostic'), stageDebugRuntimeAssets
 }
 
 def localSettings = new Properties()
@@ -225,21 +194,6 @@ def buildRuntimeGpu = tasks.register('buildRuntimeGpu', Exec) {
             android.ndkVersion, gpuSources, gpuNativeFiles.get().asFile
 }
 
-def sceneHost = tasks.register('buildSceneHost', Exec) {
-    inputs.dir rootProject.file('guest/runtime-scene-host')
-    inputs.file rootProject.file('guest/runtime-manager/running-board.h')
-    inputs.file rootProject.file('guest/entitlements/runtime-displayable-context.plist')
-    outputs.file guestAssets.get().file('runtime-scene-host')
-    commandLine 'bash', rootProject.file('guest/runtime-scene-host/build.sh'),
-            guestAssets.get().file('runtime-scene-host').asFile
-}
-def dns = tasks.register('buildRuntimeDns', Exec) {
-    inputs.file rootProject.file('scripts/build-runtime-dns.sh')
-    inputs.dir rootProject.file('guest/runtime-services/dns')
-    outputs.file standaloneGuest.get().file('idroid-dns')
-    commandLine 'bash', rootProject.file('scripts/build-runtime-dns.sh'),
-            standaloneGuest.get().file('idroid-dns').asFile
-}
 def graphicsBundle = new File(firmwareRoot, 'System/Library/Extensions/reims-graphics.bundle')
 def gpuBundle = tasks.register('stageGpuBundle', Sync) {
     inputs.file new File(graphicsBundle, 'reims-graphics')
@@ -252,21 +206,6 @@ tasks.named('preBuild') { dependsOn buildRuntimeGpu, sceneHost, gpuBundle }
 def runtimeAssets = layout.buildDirectory.dir('generated/runtime/assets')
 android.sourceSets.main.assets.setSrcDirs([runtimeAssets])
 android.androidResources.noCompress += ['rtd']
-def wirelessServices = [
-    'runtime-installer': 'runtime-manager/build-installer.sh',
-    'runtime-ea-consumer': 'runtime-ea-consumer/build.sh',
-    'H264H7.videoencoder': 'runtime-video/build.sh'
-].collect { binary, script ->
-    tasks.register("build" + binary.split('[-.]').collect { it.capitalize() }.join(''), Exec) {
-        workingDir rootProject.projectDir
-        inputs.dir rootProject.file("guest/$script").parentFile
-        inputs.dir rootProject.file("guest/entitlements")
-        outputs.file guestAssets.get().file(binary)
-        doFirst { guestAssets.get().asFile.mkdirs() }
-        commandLine 'bash', "guest/$script", guestAssets.get().file(binary).asFile
-    }
-}
-
 def prepareFirmwareTool = tasks.register('buildHostFwprep', Exec) {
     workingDir rootProject.projectDir
     inputs.dir rootProject.file('tools/fwprep')
@@ -283,8 +222,7 @@ def prepareFirmwareTool = tasks.register('buildHostFwprep', Exec) {
 }
 
 def packageRuntimeAssets = tasks.register('packageRuntimeAssets', Exec) {
-    dependsOn buildManager, buildRuntimeServices, buildCarplayTouch, buildCarplayPairing, carplayLibraries, sceneHost, gpuBundle
-    dependsOn wirelessServices, prepareFirmwareTool, buildAudio
+    dependsOn tasks.named('buildGuestMain'), gpuBundle, prepareFirmwareTool
     inputs.dir firmwareRoot
     inputs.dir guestAssets
     inputs.dir rootProject.file('local/carplay')
@@ -312,15 +250,6 @@ tasks.matching { it.name in ['packageDebug', 'packageRelease'] }.configureEach {
     outputs.upToDateWhen { false }
 }
 
-
-// The Android NDK and iOS SDK produce separate archives for their own ABIs.
-def guestIpcArchive = layout.buildDirectory.file('ipc/iphoneos-arm64e/libruntime_ipc.a')
-def buildGuestIpc = tasks.register('buildGuestIpc', Exec) {
-    def script = rootProject.file('guest/ipc/build.sh')
-    inputs.files script, rootProject.file('guest/ipc/unix.c'), rootProject.file('guest/ipc/unix.h')
-    outputs.file guestIpcArchive
-    commandLine 'bash', script, guestIpcArchive.get().asFile
-}
 
 def generateProtocol = { String name, String prefix, String directory, String stem, schemas ->
     def header = rootProject.file(stem + '.h')
@@ -356,37 +285,9 @@ def controlProtocol = generateProtocol('RuntimeControl', 'RC', 'runtime-control'
 def promptProtocol = generateProtocol('CarPlayPrompt', 'CP', 'carplay-prompt',
         'guest/runtime-services/carplay-prompt/prompt-protocol', rootProject.files('scripts/carplay-prompt.json'))
 
-def carplaySession = tasks.named('buildRuntimeCarPlaySession')
-[buildIkernel, buildRuntimeServices, buildAudio, buildCarplayTouch, sceneHost].each { hostProtocol(it) }
-controlProtocol(sceneHost)
-[buildRuntimeServices, carplaySession].each { promptProtocol(it) }
-
-[buildRuntimeServices, buildCarplayTouch, sceneHost, buildTrust, carplaySession].each { task ->
-    task.configure {
-        dependsOn buildGuestIpc
-        inputs.files rootProject.files('guest/ipc/unix.h', 'guest/ipc/prepare.sh')
-        inputs.file guestIpcArchive
-        environment 'RUNTIME_IPC_LIBRARY', guestIpcArchive.get().asFile.absolutePath
-    }
-}
-buildCarplayTouch.configure { inputs.file rootProject.file('guest/runtime-panel-input/panel-input.h') }
-sceneHost.configure {
-    inputs.files rootProject.files('guest/runtime-panel-input/foreground.h', 'guest/runtime-panel-input/foreground.m')
-}
-
-
-def guestXpcArchive = layout.buildDirectory.file('xpc/iphoneos-arm64e/libruntime_xpc.a')
-def buildGuestXpc = tasks.register('buildGuestXpc', Exec) {
-    def script = rootProject.file('guest/xpc/build.sh')
-    inputs.dir rootProject.file('guest/xpc')
-    outputs.file guestXpcArchive
-    commandLine 'bash', script, guestXpcArchive.get().asFile
-}
-[buildManager, buildRuntimeServices, buildTrust, dns].each { task ->
-    task.configure {
-        dependsOn buildGuestXpc
-        inputs.files rootProject.files('guest/xpc/bootstrap.h', 'guest/xpc/listener.h', 'guest/xpc/prepare.sh')
-        inputs.file guestXpcArchive
-        environment 'RUNTIME_XPC_LIBRARY', guestXpcArchive.get().asFile.absolutePath
-    }
+hostProtocol(buildIkernel)
+[buildGuestMain, buildGuestDiagnostic, buildGuestStandalone].each { task ->
+    hostProtocol(task)
+    controlProtocol(task)
+    promptProtocol(task)
 }

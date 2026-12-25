@@ -15,8 +15,9 @@ device "test -x '$remote/ikernel' && test -x '$remote/root/usr/sbin/cfprefsd'" |
     exit 1
 }
 mkdir -p "$out"
-"$repo/guest/runtime-manager/build.sh" "$out/$manager"
-"$repo/guest/runtime-services/build.sh" "$out/runtime-services"
+(cd "$repo" && ./gradlew :app:buildRuntimeManager :app:buildRuntimeServices)
+cp -p "$repo/app/build/generated/guest/assets/RuntimeManager" "$out/$manager"
+cp -p "$repo/app/build/generated/guest/assets/RuntimeServices" "$out/runtime-services"
 xcrun --sdk iphoneos clang -target arm64-apple-ios16.0 -Wall -Wextra -Werror \
     -framework CoreFoundation "$repo/tests/ikernel/preferences.c" -o "$out/$client"
 codesign --force --sign - "$out/$client"

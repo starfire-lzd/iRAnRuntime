@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+    <key>CFBundleExecutable</key><string>LocationTrace</string>
+    <key>CFBundleIdentifier</key><string>dev.androidruntime.location-trace</string>
+    <key>CFBundleName</key><string>定位对照</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleVersion</key><string>1</string>
+    <key>CFBundleShortVersionString</key><string>1.0</string>
+    <key>MinimumOSVersion</key><string>15.0</string>
+    <key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>
+    <key>NSLocationWhenInUseUsageDescription</key><string>采集定位回调、缓存与精度授权对照。</string>
+    <key>NSLocationAlwaysAndWhenInUseUsageDescription</key><string>采集后台连续定位和撤权行为对照。</string>
+    <key>UIBackgroundModes</key><array><string>location</string></array>
+    <key>UIFileSharingEnabled</key><true/>
+    <key>LSSupportsOpeningDocumentsInPlace</key><true/>
+    <key>UILaunchScreen</key><dict/>
+    <key>UIApplicationSceneManifest</key><dict>
+        <key>UIApplicationSupportsMultipleScenes</key><false/>
+        <key>UISceneConfigurations</key><dict>
+            <key>UIWindowSceneSessionRoleApplication</key><array><dict>
+                <key>UISceneConfigurationName</key><string>定位采集</string>
+                <key>UISceneDelegateClassName</key><string>TraceScene</string>
+            </dict></array>
+        </dict>
+    </dict>
+</dict></plist>

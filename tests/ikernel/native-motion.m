@@ -5,6 +5,7 @@
 #include <math.h>
 #include <dlfcn.h>
 #include <stdio.h>
+#include <unistd.h>
 #include <string.h>
 
 __attribute__((used, section("__TEXT,__info_plist")))
@@ -212,6 +213,7 @@ static void checkPressure(NativeMotionProbe *probe) {
 int main(void) {
     @autoreleasepool {
         if (injected()) { fputs("NATIVE_MOTION FAIL injected=1\n",stderr); return 1; }
+        fprintf(stderr, "NATIVE_MOTION pid=%d\n", getpid());
         NativeMotionProbe *probe=[NativeMotionProbe new];
         CMMotionManager *manager=[CMMotionManager new];
         manager.accelerometerUpdateInterval=.05; manager.gyroUpdateInterval=.05;
@@ -229,8 +231,8 @@ int main(void) {
         stopSamples(manager,probe);
         bool barometer = getenv("PROBE_BAROMETER") && !strcmp(getenv("PROBE_BAROMETER"), "1");
         if (!checkHidService(0x20, 0x31, barometer)) [probe fail:"barometer-hid" sensor:4];
-        if (barometer && [CMAltimeter authorizationStatus] == CMAuthorizationStatusAuthorized) {
-            if (!CMAltimeter.isRelativeAltitudeAvailable) [probe fail:"barometer-unavailable" sensor:4];
+        if (CMAltimeter.isRelativeAltitudeAvailable != barometer) [probe fail:"barometer-capability" sensor:4];
+        if (barometer && CMAltimeter.isRelativeAltitudeAvailable && [CMAltimeter authorizationStatus] == CMAuthorizationStatusAuthorized) {
             for (int round = 0; round < 2; ++round) checkPressure(probe);
         }
         if (injected()) [probe fail:"injected-during-run" sensor:4];

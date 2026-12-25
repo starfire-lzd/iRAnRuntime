@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 from pathlib import Path
+import gzip
 import unittest
 import json
 import xml.etree.ElementTree as ET
@@ -10,6 +11,29 @@ ANDROID = '{http://schemas.android.com/apk/res/android}'
 
 
 class RuntimeApkTest(unittest.TestCase):
+    def check_guest_products(self, apk, entries):
+        assets = APP / 'build/generated/guest/assets'
+        products = {
+            'RuntimeManager': 'usr/local/bin/runtime-manager',
+            'RuntimeServices': 'usr/local/bin/runtime-services',
+            'runtime-installer': 'usr/local/bin/runtime-installer',
+            'runtime-scene-host': 'usr/local/bin/runtime-scene-host',
+            'runtime-ea-consumer': 'usr/local/libexec/runtime-ea-consumer.app/runtime-ea-consumer',
+            'H264H7.videoencoder': 'System/Library/VideoEncoders/H264H7.videoencoder',
+        }
+        for component in ('Touch', 'CarPlayApp', 'CarPlayPairing', 'CarPlayService', 'CarPlaySession'):
+            name = f'libRuntime{component}.dylib'
+            products[name] = 'usr/local/lib/' + name
+        for part in ('RuntimeAudio', 'Info.plist', '_CodeSignature/CodeResources'):
+            name = 'RuntimeAudio.driver/' + part
+            products[name] = 'System/Library/Audio/Plug-Ins/HAL/' + name
+        for source, destination in products.items():
+            with self.subTest(destination=destination):
+                self.assertIn(destination, entries)
+                key = '/'.join('f-' + part for part in destination.split('/'))
+                payload = gzip.decompress(apk.read(f'assets/runtime-files/{key}.rtd'))
+                self.assertTrue(payload == (assets / source).read_bytes(), destination)
+
     def test_workspace_entry(self):
         for variant in ('main', 'debug'):
             manifest = ET.parse(APP / 'src' / variant / 'AndroidManifest.xml')
@@ -61,6 +85,7 @@ class RuntimeApkTest(unittest.TestCase):
                         self.assertNotIn('lib/arm64-v8a/libamapgpu.so', apk.namelist())
 
                         entries = json.loads(apk.read('assets/runtime-manifest.json'))
+                        self.check_guest_products(apk, entries)
                         self.assertIn("System/Library/Extensions/IOHIDFamily.kext/PlugIns/IOHIDLib.plugin/Info.plist", entries)
                         virtual = 'Library/Audio/Plug-Ins/HAL/VirtualAudio.plugin/'
                         self.assertTrue(entries[virtual + 'VirtualAudio']['mode'] & 0o111)

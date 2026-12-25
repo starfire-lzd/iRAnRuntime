@@ -118,6 +118,15 @@ final class RuntimeControl implements AutoCloseable {
                 id.getBytes(StandardCharsets.UTF_8), done);
     }
 
+    synchronized int generation(String id) {
+        RuntimeControlProtocol.ProcessRecord record = processes.get(id);
+        return record == null ? 0 : record.generation;
+    }
+
+    void removeTask(String id, Consumer<String> done) {
+        send(id, RuntimeControlProtocol.CONTROL_REMOVE_TASK, id.getBytes(StandardCharsets.UTF_8), done);
+    }
+
     void closePrimary(String id, Consumer<String> done) {
         send(id, RuntimeControlProtocol.CONTROL_CLOSE_PRIMARY, id.getBytes(StandardCharsets.UTF_8), done);
     }
@@ -225,6 +234,7 @@ final class RuntimeControl implements AutoCloseable {
                         pending.operation == RuntimeControlProtocol.CONTROL_DEVICE ||
                         pending.operation == RuntimeControlProtocol.CONTROL_SHUTDOWN ||
                         pending.operation == RuntimeControlProtocol.CONTROL_CATALOG ||
+                        pending.operation == RuntimeControlProtocol.CONTROL_REMOVE_TASK ||
                         pending.operation == RuntimeControlProtocol.CONTROL_CLOSE_PRIMARY) continue;
                 RuntimeControlProtocol.ProcessRecord record = processes.get(pending.bundle);
                 pending.observed = pending.operation == RuntimeControlProtocol.CONTROL_TERMINATE ? record == null : record != null && record.state == 2;
@@ -272,6 +282,7 @@ final class RuntimeControl implements AutoCloseable {
                 if (pending.observed || pending.operation == RuntimeControlProtocol.CONTROL_DEVICE ||
                         pending.operation == RuntimeControlProtocol.CONTROL_SHUTDOWN ||
                         pending.operation == RuntimeControlProtocol.CONTROL_CATALOG ||
+                        pending.operation == RuntimeControlProtocol.CONTROL_REMOVE_TASK ||
                         pending.operation == RuntimeControlProtocol.CONTROL_CLOSE_PRIMARY)
                     finish(frame.requestId, null);
             }

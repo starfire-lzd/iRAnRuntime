@@ -8,7 +8,8 @@ out=$(mktemp -d "$repo/build/location-service.XXXXXX")
 xcrun --sdk iphoneos clang -target arm64e-apple-ios16.0 -O1 -fobjc-arc \
     -framework Foundation -framework CoreLocation "$repo/tests/ikernel/location-service.m" -o "$out/location-service"
 codesign --force --sign - "$out/location-service"
-"$repo/guest/runtime-services/build.sh" "$out/runtime-services"
+(cd "$repo" && ./gradlew :app:buildRuntimeServices)
+cp -p "$repo/app/build/generated/guest/assets/RuntimeServices" "$out/runtime-services"
 adb -s "$ANDROID_SERIAL" push "$out/runtime-services" "$base/root/usr/local/bin/runtime-services" >/dev/null
 adb -s "$ANDROID_SERIAL" push "$out/location-service" "$base/root/usr/local/bin/location-service" >/dev/null
 # The foreground Android viewer supplies real locations and compass samples.

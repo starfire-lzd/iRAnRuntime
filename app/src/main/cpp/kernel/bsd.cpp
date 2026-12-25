@@ -922,14 +922,15 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
     }
     return host(fd);
   }
-  if (unsigned codec = avc::requested ? avc::device_codec(host_path) : 0) {
-    if (!(avc::registered.load() & codec)) return Sys::fail(d::EACCES_);
-    if (!avc::is_service(g_exe_path) || (lflags & O_ACCMODE) != O_RDWR)
+  if (unsigned codec = (avc::requested || avc::runtime_video) ? avc::device_codec(host_path) : 0) {
+    const bool runtime = avc::runtime_video && (codec == avc::kAvc || codec == avc::kHevc);
+    if (!runtime && !(avc::registered.load() & codec)) return Sys::fail(d::EACCES_);
+    if ((!runtime && !avc::is_service(g_exe_path)) || (lflags & O_ACCMODE) != O_RDWR)
       return Sys::fail(d::EACCES_);
     // A reattached listener must understand the entire negotiated protocol.
     unsigned required = codec;
-    if (codec == avc::kHevc && avc::active.aerial) required |= avc::kAerial;
-    if (avc::active.mac) required |= avc::kSurfaces;
+    if (!runtime && codec == avc::kHevc && avc::active.aerial) required |= avc::kAerial;
+    if (!runtime && avc::active.mac) required |= avc::kSurfaces;
     return open_bridge(lflags | O_CLOEXEC, "avc.sock", 0, required);
   }
   if (!strcmp(host_path, "/dev/idroid-video-encoder")) {

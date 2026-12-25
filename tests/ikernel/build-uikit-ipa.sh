@@ -56,6 +56,7 @@ with TemporaryDirectory() as stage:
     program = app / name
     sources = [f"{here}/uikit-multi.m" if multi else f"{here}/uikit.m"]
     if mode in ("navigation", "text-input"): sources = [f"{here}/uikit-{mode}.m"]
+    if mode == "text-input": sources += ["-framework", "WebKit"]
     if mode == "board": sources = [f"{here}/uikit-board.m", "-framework", "CoreLocation"]
     if multi: sources += ["-Wno-deprecated-declarations"]
     if mode == "catalog": sources = ["-DCATALOG_PROBE", f"{here}/uikit-navigation.m"]

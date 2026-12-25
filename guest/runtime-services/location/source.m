@@ -16,6 +16,7 @@
     pthread_t reader;
     BOOL readerStarted, running, receivedState;
     BOOL wantsLocation, wantsHeading, wantsBackground, wantsPermission, permissionSent;
+    BOOL sentLocation, sentHeading, sentBackground;
     int connection;
     NSDictionary *state;
     dispatch_queue_t callbacks;
@@ -90,6 +91,19 @@ static struct timespec deadline(unsigned seconds) {
     }
     return YES;
 }
+- (void)syncDemand {
+    if (!receivedState || connection < 0) return;
+    BOOL allowed = [state[@"enabled"] boolValue] && [state[@"authorization"] intValue] == 4;
+    BOOL location = allowed && wantsLocation;
+    BOOL heading = allowed && wantsHeading;
+    if (location != sentLocation || (location && sentBackground != wantsBackground)) {
+        if ([self command:location ? 4 : 5]) {
+            sentLocation = location;
+            sentBackground = location && wantsBackground;
+        }
+    }
+    if (heading != sentHeading && [self command:heading ? 7 : 8]) sentHeading = heading;
+}
 - (void)permission {
     if (!wantsPermission || !receivedState || connection < 0) return;
     NSNumber *authorization = state[@"authorization"];
@@ -105,6 +119,7 @@ static struct timespec deadline(unsigned seconds) {
         current[@"connected"] = @YES;
         state = [current copy];
         receivedState = YES;
+        [self syncDemand];
         [self permission];
         pthread_cond_broadcast(&changed);
         NSDictionary *update = state;
@@ -114,7 +129,7 @@ static struct timespec deadline(unsigned seconds) {
         NSArray *values = value[@"fix"];
         unsigned minimum = kind == 2 ? 11 : 7;
         pthread_mutex_lock(&lock);
-        BOOL subscribed = running && receivedState && (kind == 2 ? wantsLocation : wantsHeading);
+        BOOL subscribed = running && receivedState && (kind == 2 ? sentLocation : sentHeading);
         pthread_mutex_unlock(&lock);
         if (subscribed && [values isKindOfClass:NSArray.class] && values.count >= minimum && values.count <= 13)
             [self deliver:value];
@@ -136,8 +151,7 @@ static struct timespec deadline(unsigned seconds) {
                 connection = fd;
                 receivedState = NO;
                 permissionSent = NO;
-                if (wantsLocation) [self command:4];
-                if (wantsHeading) [self command:7];
+                sentLocation = sentHeading = sentBackground = NO;
                 pthread_mutex_unlock(&lock);
                 char *line = NULL;
                 size_t capacity = 0;
@@ -173,11 +187,10 @@ static struct timespec deadline(unsigned seconds) {
 - (void)updateLocation:(BOOL)location heading:(BOOL)heading background:(BOOL)background {
     pthread_mutex_lock(&lock);
     if (running) {
-        if (wantsLocation != location || wantsBackground != background) {
-            wantsLocation = location; wantsBackground = background;
-            [self command:location ? 4 : 5];
-        }
-        if (wantsHeading != heading) { wantsHeading = heading; [self command:heading ? 7 : 8]; }
+        wantsLocation = location;
+        wantsHeading = heading;
+        wantsBackground = background;
+        [self syncDemand];
     }
     pthread_mutex_unlock(&lock);
 }

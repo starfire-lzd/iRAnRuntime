@@ -146,6 +146,7 @@ public final class NativePanelActivity extends Activity {
             if (virtualPanel != null) virtualPanel.close();
             virtualPanel = null;
             secondaryInputView = null;
+            backFocus = 0;
             editorStates[1] = null;
             selectInput(panel);
             return;
@@ -241,6 +242,10 @@ public final class NativePanelActivity extends Activity {
     @Override
     public void onCreate(Bundle state) {
         super.onCreate(state);
+        if (!restoreInstallation()) {
+            stopped = true;
+            return;
+        }
         NativePanelActivity previous = session.get();
         if (previous != null && !getIntent().hasExtra("panel_socket")
                 && !getIntent().getBooleanExtra("carplay_bridges_only", false)) {
@@ -263,7 +268,7 @@ public final class NativePanelActivity extends Activity {
         }
         locationBridge.bind(this);
         if (!bundled) devices.start(new AudioLink(endpoints.path("audio")));
-        if (bundled && existingRuntime && state == null) {
+        if (bundled && existingRuntime) {
             String id = getIntent().getStringExtra("runtime_bundle_id");
             if (id != null) {
                 // After a foreground exit, the buffer can still belong to the departed app.
@@ -485,6 +490,7 @@ public final class NativePanelActivity extends Activity {
     }
 
     private android.view.View backTarget;
+    private int backFocus, backGeneration;
     private String backBundle;
     private boolean backSplit, trackingBack, fromRight;
     private int occupiedFingers;
@@ -496,8 +502,11 @@ public final class NativePanelActivity extends Activity {
         @Override public void later(Runnable step, long delay) { panel.postDelayed(step, delay); }
         @Override public boolean current() {
             return resumed && !stopped && hasWindowFocus() && session.get() == NativePanelActivity.this &&
-                    panel.powered && panelLink != null && panelLink.isConnected() && backTarget == inputView &&
+                    panel.powered && !switchingApplication && pendingApplication == null &&
+                    panelLink != null && panelLink.isConnected() &&
+                    backTarget != null && backTarget.isShown() && backBounds.equals(backRegion(backTarget)) &&
                     backSplit == (RuntimeService.secondaryBundle != null) && backBundle != null &&
+                    backGeneration == RuntimeService.processGeneration(backBundle) &&
                     backBundle.equals(backTarget == panel ? RuntimeService.bundleId : RuntimeService.secondaryBundle);
         }
     });
@@ -511,7 +520,7 @@ public final class NativePanelActivity extends Activity {
                 trackingBack = fromRight || event.getSwipeEdge() == android.window.BackEvent.EDGE_LEFT;
                 if (!trackingBack) return;
                 Log.d("NativePanel", "Back edge=" + event.getSwipeEdge());
-                beginBack(event.getTouchY());
+                beginBack(event.getTouchX(), event.getTouchY());
                 onBackProgressed(event);
             }
             @Override public void onBackProgressed(android.window.BackEvent event) {
@@ -528,33 +537,42 @@ public final class NativePanelActivity extends Activity {
         };
     }
 
-    private void beginBack(float screenY) {
-        backBounds.setEmpty();
-        if (inputView == null || inputView.getHeight() == 0 || inputView.getWidth() == 0) return;
-        backTarget = inputView;
-        backSplit = RuntimeService.secondaryBundle != null;
-        if (backTarget == panel) {
-            backBundle = RuntimeService.bundleId;
-            backBounds.set(panel.bounds);
-        } else {
-            backBundle = RuntimeService.secondaryBundle;
-            int w = RuntimeService.secondaryWidth, h = RuntimeService.secondaryHeight;
-            if (w <= 0 || h <= 0) return;
-            RectF b = VirtualPanelDisplay.bounds(w, h);
-            float sx = (float)backTarget.getWidth() / w, sy = (float)backTarget.getHeight() / h;
-            backBounds.set(b.left * sx, b.top * sy, b.right * sx, b.bottom * sy);
-        }
-        if (backBounds.isEmpty()) return;
+    private RectF backRegion(android.view.View target) {
+        RectF bounds = new RectF();
+        if (target == null || !target.isShown() || target.getHeight() == 0 || target.getWidth() == 0) return bounds;
+        if (target == panel && RuntimeService.bundleId != null) bounds.set(panel.bounds);
+        else if (target == secondaryInputView && RuntimeService.secondaryBundle != null && virtualPanel != null) {
+            bounds.set(0, 0, target.getWidth(), target.getHeight());
+        } else return bounds;
         int[] location = new int[2];
-        backTarget.getLocationOnScreen(location);
-        backBounds.offset(location[0], location[1]);
+        target.getLocationOnScreen(location);
+        bounds.offset(location[0], location[1]);
+        return bounds;
+    }
+
+    private PanelBackSwipe.Region routeRegion(RectF bounds) {
+        return bounds.isEmpty() ? null : new PanelBackSwipe.Region(
+                bounds.left, bounds.top, bounds.right, bounds.bottom);
+    }
+
+    private void beginBack(float screenX, float screenY) {
+        backSwipe.cancel();
+        backBounds.setEmpty();
+        RectF main = backRegion(panel), secondary = backRegion(secondaryInputView);
+        int target = PanelBackSwipe.target(routeRegion(main), routeRegion(secondary), screenX, screenY, backFocus);
+        if (target < 0) return;
+        backTarget = target == 0 ? panel : secondaryInputView;
+        backSplit = RuntimeService.secondaryBundle != null;
+        backBundle = target == 0 ? RuntimeService.bundleId : RuntimeService.secondaryBundle;
+        backGeneration = RuntimeService.processGeneration(backBundle);
+        backBounds.set(target == 0 ? main : secondary);
         float y = Float.isNaN(screenY) ? .5f : (screenY - backBounds.top) / backBounds.height();
         backSwipe.start(occupiedFingers, y);
     }
 
     private void commitBack() {
         Log.d("NativePanel", "Back commit interactive=" + trackingBack);
-        if (!trackingBack) beginBack(Float.NaN);
+        if (!trackingBack) beginBack(Float.NaN, Float.NaN);
         backSwipe.end(true, !trackingBack);
         trackingBack = false;
     }
@@ -573,8 +591,27 @@ public final class NativePanelActivity extends Activity {
         if (digitizer != null) digitizer.send(PanelCodec.touch(finger, phase, x, y));
     }
 
+    private boolean restoreInstallation() {
+        android.net.Uri uri = getIntent().getData();
+        if (uri == null || !"androidruntime".equals(uri.getScheme())
+                || !"application".equals(uri.getAuthority())) return true;
+        try {
+            org.json.JSONObject app = IpaTaskActivity.resolve(this, getIntent().getData());
+            if (app != null) {
+                getIntent().putExtra("runtime_bundle_id", app.getString("id"));
+                return true;
+            }
+            android.widget.Toast.makeText(this, "应用已卸载", android.widget.Toast.LENGTH_LONG).show();
+        } catch (Exception error) {
+            android.widget.Toast.makeText(this, error.toString(), android.widget.Toast.LENGTH_LONG).show();
+        }
+        finishAndRemoveTask();
+        return false;
+    }
+
     @Override protected void onResume() {
         super.onResume();
+        if (stopped || !restoreInstallation()) return;
         resumed = true;
         RuntimeControl.observeIdleSleep(idleSleepObserver, true);
         if (promptLink != null) promptLink.setResumed(true);
@@ -601,7 +638,7 @@ public final class NativePanelActivity extends Activity {
         RuntimeControl.observeIdleSleep(idleSleepObserver, false);
         idleSleepObserver.accept(false);
         if (promptLink != null) promptLink.setResumed(false);
-        locationBridge.pause(this);
+        if (locationBridge != null) locationBridge.pause(this);
         // Keep the last frame attached until Android captures the task snapshot.
         if (virtualPanel != null) virtualPanel.setResumed(false);
         super.onPause();
@@ -616,7 +653,16 @@ public final class NativePanelActivity extends Activity {
         }
     }
 
+    private long preview;
+
+    private void releasePreview() {
+        if (preview == 0) return;
+        DisplayLink.releasePreview(preview);
+        preview = 0;
+    }
+
     @Override protected void onDestroy() {
+        releasePreview();
         releasePanel(false);
         super.onDestroy();
     }
@@ -635,6 +681,9 @@ public final class NativePanelActivity extends Activity {
         }
         if (bridgeStop != null) unregisterReceiver(bridgeStop);
         if (textInput != null) textInput.close();
+        if (switching && panel != null && !switchingApplication && pendingApplication == null
+                && getIntent().getData() != null && panel.getHolder().getSurface().isValid())
+            preview = DisplayLink.holdPreview();
         if (virtualPanel != null) virtualPanel.close();
         if (panel != null) {
             DisplayLink.setSplit(false);
@@ -659,6 +708,7 @@ public final class NativePanelActivity extends Activity {
         int action = event.getActionMasked(), index = event.getActionIndex();
         if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) backSwipe.cancel();
         if (action == MotionEvent.ACTION_DOWN && !bounds.contains(event.getX() * scaleX, event.getY() * scaleY)) return false;
+        if (action == MotionEvent.ACTION_DOWN) backFocus = secondary ? 1 : 0;
         if (action == MotionEvent.ACTION_UP && !getWindow().getDecorView().getRootWindowInsets()
                 .isVisible(WindowInsets.Type.ime())) textInput.showIfEditing();
         for (int i = 0; i < event.getPointerCount(); ++i) {
@@ -697,7 +747,9 @@ public final class NativePanelActivity extends Activity {
         }
 
         void updateGeometry() {
-            if (stopped) return;
+            // Android can capture the task after onPause and before surfaceDestroyed.
+            // Late size callbacks must preserve the last visible frame during that interval.
+            if (stopped || !resumed) return;
             long size = DisplayLink.frameSizeNative();
             int frameWidth = (int)(size >>> 32), frameHeight = (int)size;
             if (frameWidth == 0 || frameHeight == 0) {
@@ -736,6 +788,7 @@ public final class NativePanelActivity extends Activity {
         }
 
         @Override public void surfaceDestroyed(SurfaceHolder holder) {
+            releasePreview();
             backSwipe.cancel();
             setSystemGestureExclusionRects(java.util.Collections.emptyList());
             if (!stopped) DisplayLink.setSurface(null);

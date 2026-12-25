@@ -6,6 +6,7 @@
 #include <time.h>
 
 #include "battery.h"
+#include "avc.h"
 #include "bsd_aio.h"
 #include "fileport.h"
 #include "gpu.h"
@@ -892,6 +893,7 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
   char resolved[path::kMax];
   record_exec_image(path_buf, resolved, sizeof resolved);
   snprintf(g_exe_path, 1024, "%s", resolved);
+  avc::runtime_video = identity::phone() && avc::is_runtime_video(resolved, argc, argv);
   // Opt-in rootless ElleKit / TweakInject injection into SpringBoard, UIKit apps and the
   // daemons tweaks name (load_tweak_daemons). Disabled by default. Both --sileo and --tweaks must be enabled; a guest process
   // setting DYLD_INSERT_LIBRARIES itself does not activate managed injection.

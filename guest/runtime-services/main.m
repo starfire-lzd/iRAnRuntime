@@ -5,10 +5,12 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 #include <time.h>
 #include <unistd.h>
 #include "builtins.h"
 #include "device.h"
+#include "video/service.h"
 
 static bool terminating;
 static dispatch_source_t shutdown_timer;
@@ -39,7 +41,8 @@ static void stop_services(void) {
     dispatch_resume(shutdown_timer);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--video")) return video_run();
     @autoreleasepool {
         signal(SIGTERM, SIG_IGN);
         signal(SIGUSR1, SIG_IGN);

@@ -51,7 +51,7 @@
 3. RuntimeManager 注册 `carkitd` 的 MachServices，并按需拉起 `carkitd`，以 mobile persona（uid 501/gid 501）运行。
 4. RuntimeManager 启动 `runtime-carplay`。探针通过 `NSXPCConnection` 连接 carkitd 的 Mach 服务，完成真实往返查询。
 
-权限：carkitd 会校验客户端 entitlement。`guest/runtime-carplay/entitlements.plist` 声明 `com.apple.private.carkit`，`build.sh` 使用 ad-hoc codesign 写入 entitlement；缺失时 carkitd 日志会输出 `Process N does not have the com.apple.private.carkit entitlement` 并断开连接，客户端得到 `NSXPCConnection` 4097 错误。
+权限：carkitd 会校验客户端 entitlement。`guest/runtime-carplay/entitlements.plist` 声明 `com.apple.private.carkit`，[诊断目标](../guest/runtime-carplay/CMakeLists.txt)使用 ad-hoc codesign 写入 entitlement；缺失时 carkitd 日志会输出 `Process N does not have the com.apple.private.carkit entitlement` 并断开连接，客户端得到 `NSXPCConnection` 4097 错误。
 
 当前阶段依赖候选中，`airplayd` 已作为无线 CarPlay 会话候选按需启用（`--autostart-provider dev.iosruntime.airplayd /usr/libexec/airplayd` 由 RuntimeManager 拉起，MachServices 可查）；`caraccessoryd`、`bluetoothd`、`rapportd`、`RunningBoard`、`CoreMedia`、`CarPlaySupport` 等其余服务仍未全量启用。真机日志显示部分相关缺失（例如 containermanagerd、biome、bluetooth/WiFiManager、carplay mobile assets），但不阻塞无车状态下的 CarKit 车辆查询。
 

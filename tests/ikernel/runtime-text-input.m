@@ -56,10 +56,15 @@
 @interface TextInputUnderTest : RuntimeTextInput
 @property NSMutableArray<NSData *> *sent;
 @property BOOL allowed;
+@property uint32_t display;
 @end
 @implementation TextInputUnderTest
 - (BOOL)send:(NSData *)data { [self.sent addObject:data]; return YES; }
-- (void)validate:(RuntimeTextSession *)entry completion:(void (^)(BOOL))completion { (void)entry; completion(self.allowed); }
+- (void)validate:(RuntimeTextSession *)entry completion:(void (^)(BOOL))completion {
+    if (self.allowed) [self route:entry toDisplay:self.display];
+    else [self blur:entry];
+    completion(self.allowed);
+}
 @end
 static void issue(TextInputUnderTest *input, uint32_t identifier, uint32_t operation, NSData *data) {
     dispatch_sync(input.queue, ^{
@@ -95,9 +100,76 @@ static void testDelayedFocus(void) {
     assert(!input.active.count);
 }
 
+static void testRouteChanges(void) {
+    TextInputUnderTest *input = [TextInputUnderTest new];
+    input.allowed = YES;
+    input.sent = [NSMutableArray array];
+    FakeEditor *editor = [FakeEditor new];
+    [input inputSystemService:nil inputSessionDidBegin:editor];
+    dispatch_sync(input.queue, ^{});
+    RuntimeTextSession *entry = input.active[@0];
+    uint32_t main = entry.identifier;
+    NSData *value = [@"x" dataUsingEncoding:NSUTF8StringEncoding];
+    input.display = 1;
+    issue(input, main, HL_EDIT_COMMIT, value);
+    assert(!editor.operations.count && !input.active[@0] && input.active[@1] == entry);
+    uint32_t external = entry.identifier;
+    assert(external && external != main);
+    issue(input, main, HL_EDIT_COMMIT, value);
+    assert(!editor.operations.count);
+    issue(input, external, HL_EDIT_COMMIT, value);
+    issue(input, external, HL_EDIT_COMMIT, value);
+    assert(entry.pending.count == 1);
+    dispatch_sync(input.queue, ^{
+        input.stopped = YES;
+        [input disconnectPanel];
+        input.stopped = NO;
+        [input refresh:entry];
+    });
+    uint32_t connected = entry.identifier;
+    assert(connected && connected != external && !entry.pending.count);
+    issue(input, external, HL_EDIT_COMMIT, value);
+    issue(input, connected, HL_EDIT_COMMIT, value);
+    assert(entry.pending.count == 1);
+    finish(input, editor);
+    finish(input, editor);
+    assert(editor.operations.count == 2 && !editor.reply);
+    input.display = 0;
+    [input inputSystemService:nil inputSession:editor documentStateDidChange:editor];
+    dispatch_sync(input.queue, ^{});
+    assert(input.active[@0] == entry && !input.active[@1] && entry.identifier != connected);
+    issue(input, connected, HL_EDIT_COMMIT, value);
+    assert(editor.operations.count == 2);
+    uint32_t retired = entry.identifier;
+    issue(input, retired, HL_EDIT_COMMIT, value);
+    issue(input, retired, HL_EDIT_COMMIT, value);
+    owner = input;
+    runtime_text_stop();
+    TextInputUnderTest *replacement = [TextInputUnderTest new];
+    replacement.allowed = YES;
+    FakeEditor *next = [FakeEditor new];
+    [replacement inputSystemService:nil inputSessionDidBegin:next];
+    dispatch_sync(replacement.queue, ^{});
+    finish(input, editor);
+    assert(editor.operations.count == 3 && !input.active.count && !input.sessions.count);
+    issue(replacement, retired, HL_EDIT_COMMIT, value);
+    assert(!next.operations.count);
+    uint32_t current = replacement.active[@0].identifier;
+    HL_EditorRange selection = {.first = 1, .second = 3};
+    uint8_t encoded[HL_EDITOR_RANGE_MIN_BYTES];
+    hl_write_EditorRange(encoded, sizeof encoded, &selection);
+    issue(replacement, current, HL_EDIT_SELECT, [NSData dataWithBytes:encoded length:sizeof encoded]);
+    issue(replacement, current, HL_EDIT_COMMIT, value);
+    assert(([next.operations isEqual:@[NSStringFromRange(NSMakeRange(1, 2))]]));
+    finish(replacement, next);
+    finish(replacement, next);
+    assert(next.operations.count == 2 && [next.operations.lastObject isEqual:@"commit:x"]);
+}
+
 int main(void) {
     @autoreleasepool {
         testDelayedFocus();
+        testRouteChanges();
         TextInputUnderTest *input = [TextInputUnderTest new];
         input.sent = [NSMutableArray array];
         input.allowed = YES;
@@ -189,8 +261,9 @@ int main(void) {
         assert(!input.received.length && entry.revision == revision);
         input.stopped = NO;
         input.allowed = YES;
-        issue(input, 7, HL_EDIT_COMMIT, [@"pending" dataUsingEncoding:NSUTF8StringEncoding]);
-        issue(input, 7, HL_EDIT_COMMIT, [@"discard" dataUsingEncoding:NSUTF8StringEncoding]);
+        dispatch_sync(input.queue, ^{ [input refresh:entry]; });
+        issue(input, entry.identifier, HL_EDIT_COMMIT, [@"pending" dataUsingEncoding:NSUTF8StringEncoding]);
+        issue(input, entry.identifier, HL_EDIT_COMMIT, [@"discard" dataUsingEncoding:NSUTF8StringEncoding]);
         [input inputSystemService:nil inputSessionDidEnd:editor];
         dispatch_sync(input.queue, ^{});
         assert(!input.sessions.count && !input.active.count && !entry.pending.count);

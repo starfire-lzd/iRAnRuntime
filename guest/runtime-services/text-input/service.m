@@ -88,9 +88,22 @@ static NSUInteger deletionCount(NSString *text, NSUInteger cursor, NSUInteger un
     [self disconnectPanel];
     return NO;
 }
+- (uint32_t)newIdentifier {
+    uint32_t identifier;
+    do {
+        identifier = arc4random();
+    } while (!identifier || [self identifierInUse:identifier]);
+    return identifier;
+}
+- (void)invalidateRoute:(RuntimeTextSession *)entry {
+    ++entry.revision;
+    [entry.pending removeAllObjects];
+    entry.identifier = [self newIdentifier];
+}
 - (void)blur:(RuntimeTextSession *)entry {
     if (self.active[@(entry.display)] != entry) return;
     [self.active removeObjectForKey:@(entry.display)];
+    [self invalidateRoute:entry];
     HL_PanelFocusInput focus = {.magic = HL_FOCUS_MAGIC, .display = entry.display};
     uint8_t packet[HL_PANEL_FOCUS_INPUT_MIN_BYTES];
     hl_write_PanelFocusInput(packet, sizeof packet, &focus);
@@ -120,6 +133,11 @@ static NSUInteger deletionCount(NSString *text, NSUInteger cursor, NSUInteger un
     NSMutableData *packet = [NSMutableData dataWithLength:hl_size_PanelFocusInput(&focus)];
     if (hl_write_PanelFocusInput(packet.mutableBytes, packet.length, &focus)) [self send:packet];
 }
+- (void)route:(RuntimeTextSession *)entry toDisplay:(uint32_t)display {
+    if (entry.display == display) return;
+    [self blur:entry];
+    entry.display = display;
+}
 - (void)validate:(RuntimeTextSession *)entry completion:(void (^)(BOOL))completion {
     RBRecord app = {.role = RB_APP, .pid = entry.traits.processId};
     if (self.stopped || self.sessions[entry.uuid] != entry || !entry.traits.sceneID.length ||
@@ -143,7 +161,6 @@ static NSUInteger deletionCount(NSString *text, NSUInteger cursor, NSUInteger un
             RuntimeTextInput *self = weakSelf;
             if (!self || self.stopped) return;
             for (RuntimeTextSession *entry in self.active.allValues) {
-                ++entry.revision;
                 [self blur:entry];
             }
         });
@@ -161,8 +178,7 @@ static NSUInteger deletionCount(NSString *text, NSUInteger cursor, NSUInteger un
             xpc_dictionary_get_bool(reply, "allowed");
         uint64_t display = allowed ? xpc_dictionary_get_uint64(reply, "display") : 0;
         if (allowed && display <= 1) {
-            if (entry.display != display) [self blur:entry];
-            entry.display = (uint32_t)display;
+            [self route:entry toDisplay:(uint32_t)display];
             if (self.active[@(entry.display)] != entry)
                 NSLog(@"TextInputService validated session=%u pid=%d generation=%u display=%u", entry.identifier,
                     entry.traits.processId, entry.generation, entry.display);
@@ -178,17 +194,17 @@ static NSUInteger deletionCount(NSString *text, NSUInteger cursor, NSUInteger un
     [entry.session documentTraitsSafeAccess:^(id<RuntimeTextTraits> traits) { entry.traits = [(NSObject *)traits copy]; }];
     [entry.session documentStateSafeAccess:^(id<RuntimeDocument> document) { entry.document = [(NSObject *)document copy]; }];
     [self validate:entry completion:^(BOOL allowed) {
-        if (!allowed) return;
-        // Scene focus may arrive after session begin. Never revive a superseded session.
-        if (entry.order > self->_focusOrder[entry.display]) {
-            RuntimeTextSession *previous = self.active[@(entry.display)];
-            ++previous.revision;
-            [previous.pending removeAllObjects];
-            self->_focusOrder[entry.display] = entry.order;
-            self.active[@(entry.display)] = entry;
-        }
-        [self publish:entry];
+        if (allowed) [self activate:entry];
     }];
+}
+- (void)activate:(RuntimeTextSession *)entry {
+    // A returning scene can reclaim its display until a newer session takes focus.
+    if (entry.order < self->_focusOrder[entry.display]) return;
+    RuntimeTextSession *previous = self.active[@(entry.display)];
+    if (previous && previous != entry) [self invalidateRoute:previous];
+    self->_focusOrder[entry.display] = entry.order;
+    self.active[@(entry.display)] = entry;
+    [self publish:entry];
 }
 - (void)inputSystemService:(id)service inputSessionDidBegin:(id<RuntimeEditingSession>)session {
     (void)service;
@@ -199,9 +215,7 @@ static NSUInteger deletionCount(NSString *text, NSUInteger cursor, NSUInteger un
         RuntimeTextSession *entry = [RuntimeTextSession new];
         entry.session = session;
         entry.uuid = session.uuid;
-        do {
-            entry.identifier = arc4random();
-        } while (!entry.identifier || [self identifierInUse:entry.identifier]);
+        entry.identifier = [self newIdentifier];
         entry.order = ++self.order;
         entry.pending = [NSMutableArray array];
         NSLog(@"TextInputService begin session=%u", entry.identifier);
@@ -229,8 +243,6 @@ static NSUInteger deletionCount(NSString *text, NSUInteger cursor, NSUInteger un
     dispatch_async(self.queue, ^{
         RuntimeTextSession *entry = [self entryForSession:session];
         if (!entry) return;
-        ++entry.revision;
-        [entry.pending removeAllObjects];
         NSLog(@"TextInputService end session=%u pid=%d", entry.identifier, entry.traits.processId);
         [self blur:entry];
         [self.sessions removeObjectForKey:entry.uuid];
@@ -276,7 +288,8 @@ static NSUInteger deletionCount(NSString *text, NSUInteger cursor, NSUInteger un
     entry.editing = YES;
     NSUInteger revision = entry.revision;
     [self validate:entry completion:^(BOOL allowed) {
-        if (!allowed || self.active[@(entry.display)] != entry) {
+        if (!allowed || entry.revision != revision || self.active[@(entry.display)] != entry) {
+            if (allowed && entry.revision != revision) [self activate:entry];
             entry.editing = NO;
             if (entry.revision == revision) [entry.pending removeAllObjects];
             else [self drainEdits:entry];
@@ -376,10 +389,7 @@ static NSUInteger deletionCount(NSString *text, NSUInteger cursor, NSUInteger un
     for (RuntimeTextSession *entry in self.active.allValues) [self refresh:entry];
 }
 - (void)disconnectPanel {
-    for (RuntimeTextSession *entry in self.sessions.allValues) {
-        ++entry.revision;
-        [entry.pending removeAllObjects];
-    }
+    for (RuntimeTextSession *entry in self.active.allValues) [self invalidateRoute:entry];
     if (self.reader) { dispatch_source_cancel(self.reader); self.reader = nil; }
     else if (self.socket >= 0) close(self.socket);
     self.socket = -1;

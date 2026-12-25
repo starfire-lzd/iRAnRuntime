@@ -15,8 +15,9 @@ case "${1:-}" in
     *) echo "usage: $0 [--require-pixels]" >&2; exit 1 ;;
 esac
 
-"$here/build.sh" "$output/runtime-render-test"
-"$repo/guest/runtime-manager/build.sh" "$output/runtime-manager-render-test"
+(cd "$repo" && ./gradlew :app:buildRuntimeRender :app:buildRuntimeManager)
+cp -p "$repo/app/build/generated/diagnostic/assets/RuntimeRender" "$output/runtime-render-test"
+cp -p "$repo/app/build/generated/guest/assets/RuntimeManager" "$output/runtime-manager-render-test"
 python3 - "$repo/guest/runtime-manager/providers.plist" "$output/render-providers.plist" <<'PYPROVIDERS'
 import plistlib, sys
 from pathlib import Path

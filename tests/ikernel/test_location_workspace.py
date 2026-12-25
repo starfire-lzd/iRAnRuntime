@@ -45,6 +45,17 @@ class LocationWorkspaceContract(unittest.TestCase):
         self.assertIn('context.unregisterReceiver(providerChanged)', bridge)
         self.assertIn('context = owner.getApplicationContext();', bridge)
 
+    def test_permission_request_survives_missing_panel_only_for_live_peer(self):
+        bridge = (JAVA / 'AndroidLocationBridge.java').read_text()
+        self.assertIn('if (action == 3) peer.needsPermission = true;', bridge)
+        self.assertIn('foreground && !permissionPending && peers.stream().anyMatch(peer -> peer.needsPermission)', bridge)
+        self.assertIn('for (Peer peer : peers) peer.needsPermission = false;', bridge)
+        self.assertIn('peers.remove(peer)', bridge)
+        self.assertIn('if (!history.getBoolean("requested", false)) history.edit().putBoolean("requested", true).apply()', bridge)
+        self.assertIn('!collectLocation || !granted(Manifest.permission.ACCESS_FINE_LOCATION)', bridge)
+        self.assertIn('gnssRegistered = locations.registerGnssStatusCallback', bridge)
+        self.assertIn('gnssMeasurementsRegistered = locations.registerGnssMeasurementsCallback', bridge)
+
     def test_background_requires_subscription_permission_and_foreground_type(self):
         bridge = (JAVA / 'AndroidLocationBridge.java').read_text()
         service = (JAVA / 'RuntimeService.java').read_text()

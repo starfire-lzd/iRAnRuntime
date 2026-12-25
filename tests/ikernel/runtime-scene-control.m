@@ -90,6 +90,7 @@ int main(void) {
         testRequest(RC_CONTROL_DEVICE, [NSData dataWithBytes:&connected length:1], @"device-state", @"1");
         testRequest(RC_CONTROL_DEVICE, [NSData dataWithBytes:&disconnected length:1], @"device-state", @"0");
         testRequest(RC_CONTROL_DEVICE, [NSData dataWithBytes:&invalid length:1], nil, nil);
+        testRequest(RC_CONTROL_REMOVE_TASK, [@"second.app" dataUsingEncoding:NSUTF8StringEncoding], @"remove-task", @"second.app");
         testRequest(RC_CONTROL_CLOSE_PRIMARY, [@"first.app" dataUsingEncoding:NSUTF8StringEncoding], @"close-primary", @"first.app");
         testRequest(RC_CONTROL_SHUTDOWN, [NSData data], @"shutdown", @"");
     }

@@ -28,8 +28,9 @@ device "test -x '$remote/$kernel' && test -f '$remote/root/usr/lib/dyld'" || {
     exit 1
 }
 
-"$repo/guest/runtime-manager/build.sh" "$out/runtime-manager-test"
-"$repo/guest/runtime-services/build.sh" "$out/runtime-services"
+(cd "$repo" && ./gradlew :app:buildRuntimeManager :app:buildRuntimeServices)
+cp -p "$repo/app/build/generated/guest/assets/RuntimeManager" "$out/runtime-manager-test"
+cp -p "$repo/app/build/generated/guest/assets/RuntimeServices" "$out/runtime-services"
 "$repo/guest/runtime-xpc/build.sh" "$out/runtime-xpc-test"
 
 xcrun --sdk iphoneos clang -target arm64-apple-ios16.0 -O2 -Wall -Wextra -Werror \

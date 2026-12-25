@@ -43,7 +43,7 @@ static void pump(NSTimeInterval seconds) {
         [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:MIN(0.05, end.timeIntervalSinceNow)]];
 }
 
-static NSDictionary *readCalibration(void) {
+static NSDictionary *readCalibrationReply(const char *name, const char *expectedName) {
     typedef xpc_connection_t (*Connect)(const char *, dispatch_queue_t, uint64_t);
     Connect connect = dlsym(RTLD_DEFAULT, "xpc_connection_create_mach_service");
     if (!connect) return nil;
@@ -52,17 +52,29 @@ static NSDictionary *readCalibration(void) {
     xpc_connection_set_event_handler(peer, ^(xpc_object_t event) { (void)event; });
     xpc_connection_resume(peer);
     xpc_object_t request = xpc_dictionary_create(NULL, NULL, 0);
-    xpc_dictionary_set_string(request, "kCLConnectionMessageNameKey", "kCLConnectionMessageCompassCalibrationData");
+    xpc_dictionary_set_string(request, "kCLConnectionMessageNameKey", name);
     xpc_object_t reply = xpc_connection_send_message_with_reply_sync(peer, request);
     xpc_connection_cancel(peer);
     if (!reply || xpc_get_type(reply) != XPC_TYPE_DICTIONARY ||
         !xpc_dictionary_get_bool(reply, "kCLConnectionMessageIsReplyingKey")) return nil;
+    const char *replyName = xpc_dictionary_get_string(reply, "kCLConnectionMessageNameKey");
+    if (!replyName || strcmp(replyName, expectedName)) return nil;
     size_t length = 0;
     const void *bytes = xpc_dictionary_get_data(reply, "kCLConnectionMessageInfoKey", &length);
     if (!bytes) return nil;
-    NSSet *classes = [NSSet setWithObjects:NSDictionary.class, NSString.class, NSData.class, nil];
+    NSSet *classes = [NSSet setWithObjects:NSDictionary.class, NSString.class, NSData.class, NSNumber.class, nil];
     NSDictionary *info = [NSKeyedUnarchiver unarchivedObjectOfClasses:classes
         fromData:[NSData dataWithBytes:bytes length:length] error:NULL];
+    fprintf(stderr, "NATIVE_LOCATION compass request=%s reply=%s CMErrorMessage=%ld\n",
+            name, replyName, (long)[info[@"CMErrorMessage"] integerValue]);
+    return info;
+}
+
+static NSDictionary *readCalibration(void) {
+    NSDictionary *native = readCalibrationReply("kCLConnectionMessageCompassCalibrationData", "kCLConnectionMessageError");
+    if (native.count != 1 || ![native[@"CMErrorMessage"] isEqual:@103]) return nil;
+    NSDictionary *info = readCalibrationReply("RuntimeConnectionMessageMagnetometerCalibration",
+        "RuntimeConnectionMessageMagnetometerCalibration");
     if (!info || info[@"CMCompassCalibrationData"]) return nil;
     NSData *payload = info[@"RuntimeMagnetometerCalibration"];
     return payload ? [NSPropertyListSerialization propertyListWithData:payload options:0 format:NULL error:NULL] : @{};

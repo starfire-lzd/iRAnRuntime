@@ -19,6 +19,7 @@
 | [07-implementation-gaps.md](07-implementation-gaps.md) | G01–G16 差异清单，按 P0/P1/P2 分级，含原生证据、首次差异位置、影响和回归方式 |
 | [08-implementation-plan.md](08-implementation-plan.md) | 四阶段实施方案、验收标准和验证矩阵 |
 | [09-simulator.md](09-simulator.md) | 两地定点、移动轨迹、缓存、授权与记录布局对照 |
+| [10-device.md](10-device.md) | 真机采集矩阵、授权切换、缓存字段比较和后台撤权联验 |
 
 辅助工具和提取产物在 `build/locationd-analysis/`：
 

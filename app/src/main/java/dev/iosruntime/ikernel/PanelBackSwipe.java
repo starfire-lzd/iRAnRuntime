@@ -9,6 +9,29 @@ final class PanelBackSwipe {
         boolean current();
     }
 
+    static final class Region {
+        final float left, top, right, bottom;
+        Region(float left, float top, float right, float bottom) {
+            this.left = left; this.top = top; this.right = right; this.bottom = bottom;
+        }
+        boolean contains(float x, float y) {
+            return x >= left && x < right && y >= top && y < bottom;
+        }
+    }
+
+    static int target(Region main, Region secondary, float x, float y, int focused) {
+        if (Float.isNaN(x)) {
+            if (secondary != null && (focused == 1 || main == null)) return 1;
+            return main != null ? 0 : -1;
+        }
+        if (secondary != null && secondary.contains(x, y)) return 1;
+        // A system edge can start in the horizontal margin of a fitted viewport.
+        if (secondary != null && x >= secondary.right && y >= secondary.top && y < secondary.bottom) return 1;
+        if (main != null && (main.contains(x, y) || ((x < main.left || secondary == null)
+                && y >= main.top && y < main.bottom))) return 0;
+        return -1;
+    }
+
     private static final int END_STEPS = 4;
     private static final int BUTTON_STEPS = 20;
     private static final long STEP_MS = 12;
@@ -44,6 +67,7 @@ final class PanelBackSwipe {
 
     void end(boolean commit, boolean button) {
         if (finger < 0 || ending) return;
+        if (!output.current()) { cancel(); return; }
         ending = true;
         int steps = button ? BUTTON_STEPS : END_STEPS;
         int token = sequence;

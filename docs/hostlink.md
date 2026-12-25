@@ -23,7 +23,11 @@ audiomxd 加载固件的 [VirtualAudio.plugin](dependencies.md#原生虚拟音�
 
 `RuntimeAudio` 通过 HAL 的 HDMI 数字输出类型交付立体声，Guest 可见端口为 `phdm`。Android 负责实际扬声器选择和硬件保护，无需外接显示器。数字输出的首个客户端 StartIO 打开 `/dev/idroid-audio`，使用生成的 HostLink 编码器写入格式头。WriteMix 交付 48 kHz 双声道 Float32 PCM，最后一个客户端 StopIO 关闭设备。RuntimeService 在 Guest 运行期间持有唯一的 AudioLink，按格式创建 AudioTrack 并处理部分写入。面板重建和车载连接变化不影响音频设备。独立探针由面板持有 AudioLink。蓝牙扬声器由 Android 选择，Guest 不加载依赖 bluetoothd 的 BTAudioHALPlugin。音频传输不判断进程是否可以挂起。
 
-内建扬声器路由限制见[待办](todo.md#runningboard-原生断言与进程调度)。
+### 内建扬声器与数字端口
+
+24B156 的 VirtualAudio 将 UID `Speaker` 发布为 `pspk`。该路径选择 `speakerProtectionType = 3`，创建 `DSPGraphChain_HAL_SpeakerProtection`，向 HAL 写入 `hdsp/outp/0` 时收到 `1852797029 (nope)`。RuntimeAudio 没有实现该保护链，不能仅靠改 UID 或接受属性写入提供内建扬声器语义。现有 `phdm` 虚拟流记录为 `DSP chain 'none'`、`HAL DSP override 'no'`，满足普通立体声输出。
+
+[端口验收](testing.md#普通音乐应用与音频输出)分别读取 VirtualAudio 的流类型、应用的 `AVAudioSession.currentRoute.outputs` 和 Android 播放头越过非静音帧时的 `AudioTrack.getRoutedDevice()`。Android 选择内建扬声器时，应用仍可能只看到数字端口。
 
 ## 设备与连接
 

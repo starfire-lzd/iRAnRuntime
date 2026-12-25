@@ -350,6 +350,77 @@ public final class AndroidTextInputBridgeTest {
         assertNoComposition(current);
     }
 
+    private void assertInactive(InputConnection connection) {
+        int sent = edits.size();
+        assertFalse(connection.commitText("stale", 1));
+        assertFalse(connection.setComposingText("stale", 1));
+        assertFalse(connection.finishComposingText());
+        assertFalse(connection.setComposingRegion(0, 1));
+        assertFalse(connection.setSelection(0, 0));
+        assertFalse(connection.deleteSurroundingText(1, 0));
+        assertFalse(connection.deleteSurroundingTextInCodePoints(1, 0));
+        assertFalse(connection.performEditorAction(EditorInfo.IME_ACTION_DONE));
+        assertFalse(connection.sendKeyEvent(new android.view.KeyEvent(
+                android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_ENTER)));
+        assertEquals("", connection.getTextBeforeCursor(10, 0).toString());
+        assertEquals("", connection.getTextAfterCursor(10, 0).toString());
+        assertEquals("", connection.getSelectedText(0).toString());
+        assertNull(connection.getExtractedText(new ExtractedTextRequest(), 0));
+        assertNull(connection.getSurroundingText(10, 10, 0));
+        assertEquals(sent, edits.size());
+    }
+
+    @Test public void reconnectWithReusedSessionRejectsOldConnections() {
+        for (boolean secure : new boolean[] {false, true}) {
+            InputConnection old = connect(secure);
+            assertTrue(old.setComposingText("old", 1));
+            bridge.close();
+            assertInactive(old);
+            assertNull(bridge.connection(new EditorInfo()));
+            InputConnection current = connect(secure);
+            assertInactive(old);
+            assertTrue(current.setComposingText("new", 1));
+            old.closeConnection();
+            assertComposition(current, "new");
+            int sent = edits.size();
+            assertTrue(current.finishComposingText());
+            assertEquals(sent + 1, edits.size());
+            assertEdit(sent, 7, secure ? HostLinkProtocol.EDIT_COMMIT
+                    : HostLinkProtocol.EDIT_FINISH, secure ? "new" : "");
+        }
+    }
+
+    @Test public void screenBridgeReplacementRejectsOldConnections() {
+        for (boolean secure : new boolean[] {false, true}) {
+            InputConnection old = connect(secure);
+            assertTrue(old.setComposingText("old", 1));
+            bridge.close();
+            bridge = new AndroidTextInputBridge(new View(RuntimeEnvironment.getApplication()),
+                    (session, operation, data) -> edits.add(new Edit(session, operation, data)));
+            InputConnection current = connect(secure);
+            assertTrue(current.setComposingText("new", 1));
+            assertInactive(old);
+            old.closeConnection();
+            assertComposition(current, "new");
+            assertTrue(current.commitText("current", 1));
+            assertEdit(edits.size() - 1, 7, HostLinkProtocol.EDIT_COMMIT, "current");
+        }
+    }
+
+    @Test public void replacementConnectionSurvivesLateCloseOfOldConnection() {
+        for (boolean secure : new boolean[] {false, true}) {
+            InputConnection old = connect(secure);
+            assertTrue(old.setComposingText("old", 1));
+            InputConnection current = bridge.connection(new EditorInfo());
+            assertTrue(current.setComposingText("new", 1));
+            assertInactive(old);
+            old.closeConnection();
+            assertComposition(current, "new");
+            assertTrue(current.commitText("current", 1));
+            assertEdit(edits.size() - 1, 7, HostLinkProtocol.EDIT_COMMIT, "current");
+        }
+    }
+
     @Test public void ordinaryCompositionKeepsComposeAndFinishProtocol() {
         InputConnection connection = connect(false);
         assertTrue(connection.setComposingText("h", 1));

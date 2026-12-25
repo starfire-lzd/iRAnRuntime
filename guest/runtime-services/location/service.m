@@ -169,12 +169,15 @@ static void *openClient(xpc_connection_t connection, void *context) {
     (void)context;
     LocationPeer *peer = [LocationPeer new];
     peer.connection = connection;
+    dprintf(2, "LocationService open pid=%d provider=%d\n", runtime_peer_pid(connection), getpid());
     [clients addObject:peer];
     return (__bridge_retained void *)peer;
 }
 
 static void closeClient(void *context) {
     LocationPeer *peer = (__bridge_transfer LocationPeer *)context;
+    dprintf(2, "LocationService close pid=%d registered=%d location=%d background=%d\n",
+            peer.pid, peer.registered, peer.location, peer.background);
     [clients removeObject:peer];
     updateDemand(runtime_location_source_state());
 }
@@ -183,18 +186,22 @@ static void receive(void *context, xpc_object_t message) {
     LocationPeer *peer = (__bridge LocationPeer *)context;
     const char *name = xpc_dictionary_get_string(message, "kCLConnectionMessageNameKey");
     if (!name) return;
-    if (!strcmp(name, "kCLConnectionMessageCompassCalibrationData")) {
+    if (!strcmp(name, "kCLConnectionMessageCompassCalibrationData") ||
+        !strcmp(name, "RuntimeConnectionMessageMagnetometerCalibration")) {
         xpc_object_t reply = xpc_dictionary_create_reply(message);
         if (reply) {
-            // CMCompassCalibrationData is factory CPAS data, not a live hard-iron bias.
-            NSDictionary *info = @{};
-            if (calibration && fabs(NSDate.date.timeIntervalSince1970 - [calibration[@"timestamp"] doubleValue]) < 1) {
+            BOOL native = !strcmp(name, "kCLConnectionMessageCompassCalibrationData");
+            NSDictionary *info = native ? @{@"CMErrorMessage": @103} : @{};
+            if (!native && calibration && fabs(NSDate.date.timeIntervalSince1970 - [calibration[@"timestamp"] doubleValue]) < 1) {
                 NSData *sample = [NSPropertyListSerialization dataWithPropertyList:calibration
                     format:NSPropertyListBinaryFormat_v1_0 options:0 error:NULL];
                 if (sample) info = @{@"RuntimeMagnetometerCalibration": sample};
             }
             NSData *data = [NSKeyedArchiver archivedDataWithRootObject:info requiringSecureCoding:YES error:NULL];
-            xpc_dictionary_set_string(reply, "kCLConnectionMessageNameKey", name);
+            xpc_dictionary_set_string(reply, "kCLConnectionMessageNameKey",
+                native ? "kCLConnectionMessageError" : name);
+            if (native) dprintf(2, "LocationService compass pid=%d request=%s reply=kCLConnectionMessageError CMErrorMessage=103\n",
+                                runtime_peer_pid(peer.connection), name);
             xpc_dictionary_set_bool(reply, "kCLConnectionMessageIsReplyingKey", true);
             if (data) xpc_dictionary_set_data(reply, "kCLConnectionMessageInfoKey", data.bytes, data.length);
             xpc_connection_send_message(peer.connection, reply);
@@ -236,6 +243,8 @@ static void receive(void *context, xpc_object_t message) {
     } else if (!strcmp(name, "kCLConnectionMessageAllowsBackgroundLocationUpdates")) {
         peer.background = [info[@"kCLConnectionMessageAllowsBackgroundLocationUpdatesKey"] boolValue];
     } else return;
+    dprintf(2, "LocationService demand pid=%d location=%d background=%d heading=%d\n",
+            peer.pid, peer.location, peer.background, peer.heading);
     updateDemand(runtime_location_source_state());
 }
 
@@ -254,9 +263,8 @@ int runtime_location_start(void) {
     if (!error) error = runtime_location_sync_start();
     if (error) runtime_location_stop();
     else {
-        // CoreLocation re-registers live managers after both locationd endpoints are ready.
         uint32_t status = notify_post("com.apple.locationd.started");
-        if (status) dprintf(2, "LocationService startup notification status=%u\n", status);
+        dprintf(2, "LocationService startup notification status=%u provider=%d\n", status, getpid());
     }
     return error;
 }

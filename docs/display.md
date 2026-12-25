@@ -27,9 +27,13 @@ DisplayLink 对接 `app/src/main/cpp/display/display.c`，由显示模块独占�
 
 每个 IPA 文档任务单独创建面板，主屏由 BackBoard 合成。切换目标应用时，DisplayLink 隐藏旧缓冲区，继续遵守原有释放栅栏。场景宿主在同一笔无动画事务中隐藏旧图层并显示目标图层。手机启动请求收到目标 PID、代次、内容上下文匹配的渲染确认后才完成，Android 同时要求前台快照。返回已处于前台的静态场景时，先挂接 Surface 再重新提交场景。
 
+面板暂停后保留最后一次有效几何。交接时，支持独立释放回调的设备在旧窗口上用单独的 SurfaceControl 持有当前可见缓冲区，沿用原裁剪和 acquire fence。旧 Surface 销毁或 Activity 销毁时解除引用。主屏、副屏和任务预览共用一条帧回执，所有读者释放后合并栅栏归还。预览不会跟随新任务更新。
+
 ### 独立场景输出的验证边界
 
 K70 上的 BackBoard 会话中，UIKitProbe 与 TextProbe 有各自的窗口 CAContext。以 1170×2532 BGRA IOSurface 为目标，分别用父上下文与应用图层、子上下文与应用图层、父上下文与根图层调用 CARenderServerRenderLayerWithTransform，均返回失败。CARenderServerRenderDisplay 对 LCD 返回成功，但两个应用前台时采样均为不透明黑色，屏幕上的实际页面有白底、文字和控件。当前未取得独立的原生场景像素输出。正式呈现沿用共享合成帧，保留已有 GPU 零拷贝通道。
+
+[RuntimeRender 虚拟显示探针](../guest/runtime-render/README.md)能枚举显示 ID 3，远端上下文的 displayId 为 0，帧计数为 0，两种测试色的有效像素均为 0/76800。当前 IOMobileFramebufferShim 的 SwapEnd 向 GPU 提交合成帧，DisplayLink 的 IDFR 只携带缓冲区标识、序号与标志。独立输出验收需要两路可区分的原生帧，分别记录来源、提交序号与释放回执，延迟一路释放时另一路仍应持续更新。
 
 ## 手机与虚拟副屏
 

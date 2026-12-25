@@ -10,7 +10,7 @@ RuntimeSceneHost 在 FrontBoard 服务域注册键盘管理服务，由 UIKit �
 
 ## 面板传输与编辑队列
 
-服务订阅 `/private/var/tmp/hl-panel`，使用版本 2、`reserved0=3` 的 `PanelControl`。状态经生成的 `EditorState` 和 `PanelFocusInput` 发布，编辑经 `PanelTextOutput` 和 `EditorRange` 接收。每个 RTI UUID 分配非零随机会话编号，结束时发布编号 0。密码属性随状态传递，已有正文不发送给 Android。文本密码框向普通 Android 输入法声明禁止建议标志，数字密码框保留数字键盘类型。两者均禁用个性化学习，掩码由 UIKit 绘制。当前输入的字符经过所选输入法，应用不调用厂商安全键盘。密码框的[组合输入](../../../docs/password-input.md)由 UIKit 管理标记区，服务通过 RTI 发送预编辑和确认操作。密码文档没有可供拼写检查使用的上文，提交前清除 RTI 的拼写标注。输入法仍可能显示候选词。
+服务订阅 `/private/var/tmp/hl-panel`，使用版本 2、`reserved0=3` 的 `PanelControl`。状态经生成的 `EditorState` 和 `PanelFocusInput` 发布，编辑经 `PanelTextOutput` 和 `EditorRange` 接收。面板以非零随机编号标识当前编辑目标，失焦时发布编号 0。即使 RTI UUID 不变，换屏、失焦或面板断开也会更换编号并丢弃待发编辑。旧编号的请求不能进入新队列。同一会话返回原屏时，仅在该屏没有更新的会话接管过焦点时恢复。密码属性随状态传递，已有正文不发送给 Android。文本密码框向普通 Android 输入法声明禁止建议标志，数字密码框保留数字键盘类型。两者均禁用个性化学习，掩码由 UIKit 绘制。当前输入的字符经过所选输入法，应用不调用厂商安全键盘。密码框的[组合输入](../../../docs/password-input.md)由 UIKit 管理标记区，服务通过 RTI 发送预编辑和确认操作。密码文档没有可供拼写检查使用的上文，提交前清除 RTI 的拼写标注。输入法仍可能显示候选词。
 
 会话与编辑在独立串行队列处理，文档和属性通过原生 safe-access 接口取得副本。同一会话等待上次原生结果后提交下一条操作。文档更新刷新已有目标，不能抢占新会话焦点。每次编辑核对 RuntimeManager 的 PID、代次与可见性，再异步查询 RuntimeSceneHost 的 `input-target`，由实际场景决定主屏或副屏。
 
@@ -22,7 +22,7 @@ RuntimeSceneHost 在 FrontBoard 服务域注册键盘管理服务，由 UIKit �
 python3 -m unittest discover -s tests/ikernel -p test_runtime_text_input.py
 ```
 
-用例覆盖连续编辑顺序、组合输入与确认、表情删除、返回键、密码正文隔离、旧会话拒绝、结束后的待发操作清理，以及初始面板状态和画面跳过。UIKit 控件与 Android 输入法的实际往返仍按真机验收记录判断。
+用例覆盖连续编辑顺序、组合输入与确认、表情删除、返回键、密码正文隔离、选区替换顺序、跨屏往返、断连时的待发操作清理、重连后迟到的提交回调、服务实例替换后的旧编号拒绝，以及初始面板状态和画面跳过。UIKit 控件与 Android 输入法的实际往返仍按真机验收记录判断。
 
 ## K70 接入状态
 

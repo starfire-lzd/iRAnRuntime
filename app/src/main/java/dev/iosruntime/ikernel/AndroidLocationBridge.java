@@ -72,6 +72,7 @@ public final class AndroidLocationBridge implements HostDevice {
     private boolean gnssRegistered, gnssMeasurementsRegistered;
     private final GnssStatus.Callback gnssCallback = new GnssStatus.Callback() {
         @Override public void onSatelliteStatusChanged(GnssStatus status) {
+            if (!gnssRegistered) return;
             int visible = status.getSatelliteCount(), used = 0, mask = 0;
             double max = 0, sum = 0;
             JSONArray satellites = new JSONArray();
@@ -109,6 +110,7 @@ public final class AndroidLocationBridge implements HostDevice {
     };
     private final GnssMeasurementsEvent.Callback measurementsCallback = new GnssMeasurementsEvent.Callback() {
         @Override public void onGnssMeasurementsReceived(GnssMeasurementsEvent event) {
+            if (!gnssMeasurementsRegistered) return;
             try {
                 JSONObject clockJson = new JSONObject();
                 GnssClock clock = event.getClock();
@@ -220,7 +222,7 @@ public final class AndroidLocationBridge implements HostDevice {
     }
     private final class Peer {
         final LocalSocket socket;
-        boolean location, compass, motion, altimeter, background;
+        boolean location, compass, motion, altimeter, background, needsPermission;
         Peer(LocalSocket value) { socket = value; }
         void send(JSONObject value) throws Exception {
             byte[] bytes = (value.toString() + "\n").getBytes(StandardCharsets.UTF_8);
@@ -245,10 +247,8 @@ public final class AndroidLocationBridge implements HostDevice {
                 int action = command.getInt("action");
                 boolean background = command.optBoolean("background", false);
                 main.post(() -> {
-                    if (closed) return;
-                    if (action == 3 && authorization() == 0 && !permissionPending) {
-                        requestPermission();
-                    }
+                    if (closed || !peers.contains(peer)) return;
+                    if (action == 3) peer.needsPermission = true;
                     if (action == 4 || action == 5) {
                         peer.location = action == 4;
                         peer.background = peer.location && background;
@@ -309,8 +309,6 @@ public final class AndroidLocationBridge implements HostDevice {
     }
     private void updatePanels() {
         foreground = panels.containsValue(true);
-        if (!permissionPending && authorization() == 0 && peers.stream().anyMatch(peer -> peer.location))
-            requestPermission();
         refresh(); broadcastState();
     }
     private void requestPermission() {
@@ -550,11 +548,22 @@ public final class AndroidLocationBridge implements HostDevice {
     };
     private void refresh() {
         if (closed) return;
-        boolean authorized = authorization() == 4;
+        int status = authorization();
+        if (status != 0) {
+            for (Peer peer : peers) peer.needsPermission = false;
+        } else if (foreground && !permissionPending && peers.stream().anyMatch(peer -> peer.needsPermission)) {
+            requestPermission();
+        }
+        boolean authorized = status == 4;
+        // A grant made in Settings has no Activity permission result.
+        if (authorized) {
+            android.content.SharedPreferences history = context.getSharedPreferences("location", 0);
+            if (!history.getBoolean("requested", false)) history.edit().putBoolean("requested", true).apply();
+        }
         boolean background = workspaceActive && authorized && peers.stream().anyMatch(peer -> peer.location && peer.background);
         backgroundAuthorized = backgroundForeground.test(background) && background;
         boolean collectLocation = authorized && locationActive() && peers.stream().anyMatch(peer -> peer.location);
-        if (!collectLocation) {
+        if (!collectLocation || !granted(Manifest.permission.ACCESS_FINE_LOCATION)) {
             if (gnssRegistered) locations.unregisterGnssStatusCallback(gnssCallback);
             if (gnssMeasurementsRegistered) locations.unregisterGnssMeasurementsCallback(measurementsCallback);
             gnssRegistered = gnssMeasurementsRegistered = false;
@@ -566,14 +575,12 @@ public final class AndroidLocationBridge implements HostDevice {
         } else {
             if (!gnssRegistered) {
                 try {
-                    locations.registerGnssStatusCallback(context.getMainExecutor(), gnssCallback);
-                    gnssRegistered = true;
+                    gnssRegistered = locations.registerGnssStatusCallback(context.getMainExecutor(), gnssCallback);
                 } catch (SecurityException | IllegalArgumentException unavailable) { }
             }
             if (!gnssMeasurementsRegistered) {
                 try {
-                    locations.registerGnssMeasurementsCallback(context.getMainExecutor(), measurementsCallback);
-                    gnssMeasurementsRegistered = true;
+                    gnssMeasurementsRegistered = locations.registerGnssMeasurementsCallback(context.getMainExecutor(), measurementsCallback);
                 } catch (SecurityException | IllegalArgumentException | UnsupportedOperationException unavailable) { }
             }
         }

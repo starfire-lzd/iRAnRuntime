@@ -37,6 +37,19 @@ public class SwipeTest implements PanelBackSwipe.Output {
         frames.clear();
     }
     void run() {
+        PanelBackSwipe.Region main = new PanelBackSwipe.Region(0, 100, 500, 600);
+        PanelBackSwipe.Region secondary = new PanelBackSwipe.Region(500, 200, 800, 500);
+        assert PanelBackSwipe.target(null, secondary, Float.NaN, Float.NaN, 0) == 1;
+        assert PanelBackSwipe.target(main, secondary, 950, 300, 0) == 1;
+        assert PanelBackSwipe.target(main, null, 950, 300, 1) == 0;
+        assert PanelBackSwipe.target(main, secondary, 10, 300, 1) == 0;
+        assert PanelBackSwipe.target(main, secondary, 799, 300, 0) == 1;
+        assert PanelBackSwipe.target(main, secondary, 600, 100, 1) == -1;
+        assert PanelBackSwipe.target(main, secondary, 500, 600, 0) == -1;
+        assert PanelBackSwipe.target(main, secondary, Float.NaN, Float.NaN, 1) == 1;
+        assert PanelBackSwipe.target(main, secondary, Float.NaN, Float.NaN, 0) == 0;
+        assert PanelBackSwipe.target(main, null, Float.NaN, Float.NaN, 1) == 0;
+        assert PanelBackSwipe.target(null, null, Float.NaN, Float.NaN, 0) == -1;
         swipe.start(31, .5f);
         assert phases.isEmpty();
         for (boolean right : new boolean[]{false, true}) {
@@ -62,6 +75,11 @@ public class SwipeTest implements PanelBackSwipe.Output {
         flush();
         assert x == 0 && phases.get(phases.size()-1) == 2;
         swipe.start(0,.5f);
+        current = false;
+        swipe.end(true,false);
+        assert frames.isEmpty() && phases.get(phases.size()-1) == 3;
+        current = true;
+        swipe.start(0,.5f);
         swipe.end(true,true);
         assert frames.size() == 20;
         current = false;
@@ -84,7 +102,9 @@ public class SwipeTest implements PanelBackSwipe.Output {
     public static void main(String[] args) { new SwipeTest().run(); }
 }
 """
-        with tempfile.TemporaryDirectory() as directory:
+        output = ROOT / 'build/display-task'
+        output.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=output) as directory:
             test = Path(directory) / 'SwipeTest.java'
             test.write_text(source)
             subprocess.run(['javac', '-d', directory, JAVA / 'PanelBackSwipe.java', test], check=True)

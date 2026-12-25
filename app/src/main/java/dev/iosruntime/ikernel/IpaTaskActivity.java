@@ -29,6 +29,14 @@ public final class IpaTaskActivity extends Activity {
                 .appendPath(key(app)).build();
     }
 
+    static JSONObject resolve(Context context, Uri uri) throws Exception {
+        if (uri == null) return null;
+        for (JSONObject app : new AppManager(context).list()) {
+            if (uri(app).equals(uri)) return app;
+        }
+        return null;
+    }
+
     static Intent document(Context context, JSONObject app) {
         return new Intent(Intent.ACTION_VIEW, uri(app), context, IpaTaskActivity.class)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_DOCUMENT);
@@ -110,20 +118,20 @@ public final class IpaTaskActivity extends Activity {
     @Override protected void onResume() {
         super.onResume();
         try {
-            for (JSONObject app : new AppManager(this).list()) {
-                if (!uri(app).equals(getIntent().getData())) continue;
-                String label = app.getString("name");
-                setTaskDescription(new ActivityManager.TaskDescription(label, icon(this, app)));
-                TextView loading = new TextView(this);
-                loading.setGravity(android.view.Gravity.CENTER);
-                loading.setText(label);
-                setContentView(loading);
-                String id = app.getString("id");
-                if (RuntimeService.stopping) fail("运行环境正在停止");
-                else showPanel(id);
+            JSONObject app = resolve(this, getIntent().getData());
+            if (app == null) {
+                fail("应用已卸载");
                 return;
             }
-            fail("应用已卸载");
+            String label = app.getString("name");
+            setTaskDescription(new ActivityManager.TaskDescription(label, icon(this, app)));
+            TextView loading = new TextView(this);
+            loading.setGravity(android.view.Gravity.CENTER);
+            loading.setText(label);
+            setContentView(loading);
+            String id = app.getString("id");
+            if (RuntimeService.stopping) fail("运行环境正在停止");
+            else showPanel(id);
         } catch (Exception error) {
             fail(error.toString());
         }
@@ -131,6 +139,7 @@ public final class IpaTaskActivity extends Activity {
 
     private void showPanel(String id) {
         startActivity(new Intent(this, NativePanelActivity.class)
+                .setData(getIntent().getData())
                 .addFlags(Intent.FLAG_ACTIVITY_NO_ANIMATION)
                 .putExtra("panel_control", true).putExtra("runtime_bundle_id", id));
     }

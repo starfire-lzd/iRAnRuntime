@@ -12,7 +12,7 @@ RuntimeManager 将 `com.apple.trustd` 与 `com.apple.dnssd.service` 映射到同
 
 每个客户端单独持有验证请求和 Android 通道。断开客户端或停止模块时取消其请求，
 通过套接字关闭读写唤醒等待中的验证；其他客户端和 DNS 服务继续工作。
-重新启动模块建立新的原生监听器。`build.sh` 保留单独编译入口；正式包及 SecTrust 探针均使用 [RuntimeServices](../README.md)。
+重新启动模块建立新的原生监听器。单独编译用 `./gradlew :app:buildRuntimeTrust`。正式包及 SecTrust 探针均使用 [RuntimeServices](../README.md)。
 
 `python3 tests/ikernel/test_runtime_builtins.py` 验证请求字段转换、验证通道取消、客户端隔离、
 宿主内模块调度及异步停止完成状态。

@@ -29,7 +29,9 @@
 #include "isa_compat.h"
 #include "log.h"
 #include "memobj.h"
+#include "iokit.h"
 #include "macho.h"
+#include "motion_capabilities.h"
 #include "pacga.h"
 #include "path.h"
 #include "signals.h"
@@ -574,11 +576,14 @@ void patch_shared_cache_fast_svc(std::vector<vm::Range>& tsd_text) {
 
   std::vector<std::pair<uint64_t, uint32_t>> word_patches;
   size_t total_svc = 0, total_tpidr = 0;
+  bool need_pressure_mask = identity::phone() && !iokit::g_barometer;
 
   for (uint32_t idx = 0; idx < images[1]; ++idx) {
     struct { uint64_t address, mod_time, inode; uint32_t path_offset, pad; } info;
     memcpy(&info, reinterpret_cast<const void*>(base + images[0] + idx * sizeof info), sizeof info);
     const char* name = reinterpret_cast<const char*>(base + info.path_offset);
+    const bool motion = need_pressure_mask &&
+        !strcmp(name, "/System/Library/Frameworks/CoreMotion.framework/CoreMotion");
     bool do_svc = (strcmp(name, "/usr/lib/system/libsystem_kernel.dylib") == 0 ||
                    strcmp(name, "/usr/lib/dyld") == 0 ||
                    strcmp(name, "/System/Library/Frameworks/IOKit.framework/Versions/A/IOKit") == 0 ||
@@ -588,7 +593,7 @@ void patch_shared_cache_fast_svc(std::vector<vm::Range>& tsd_text) {
     bool do_tpidr = do_svc || is_pthread ||
                     strcmp(name, "/usr/lib/system/libsystem_malloc.dylib") == 0 ||
                     strcmp(name, "/usr/lib/system/libdispatch.dylib") == 0;
-    if (!do_tpidr && !do_tsd) continue;
+    if (!do_tpidr && !do_tsd && !motion) continue;
 
     uint32_t mh[8];
     memcpy(mh, reinterpret_cast<const void*>(info.address), sizeof mh);
@@ -609,11 +614,18 @@ void patch_shared_cache_fast_svc(std::vector<vm::Range>& tsd_text) {
             uint64_t ssize = rd<uint64_t>(sect + 40);
             uint32_t sflags = rd<uint32_t>(sect + 64);
             if (!(sflags & 0x80000400u) || ssize < 4) continue;
-            if (do_tsd) {
+            if (do_tsd || motion) {
               auto contains = [=](vm::Range r) {
                 return saddr >= r.lo && saddr < r.hi && ssize <= r.hi - saddr;
               };
               if ((saddr & 3) || !std::any_of(g_exec_maps, g_exec_maps + g_nexec_maps, contains)) continue;
+              if (motion) {
+                if (!strncmp(reinterpret_cast<const char*>(sect), "__text", 16) &&
+                    !strncmp(reinterpret_cast<const char*>(sect + 16), "__TEXT", 16))
+                  need_pressure_mask = !motion_capabilities(info.address, saddr, ssize,
+                      identity::get().os_build, iokit::g_barometer, word_patches);
+                continue;
+              }
               // A prepared read is indistinguishable from a plain mov. Restrict
               // this to pure code in these two libraries, where x18 is reserved.
               if ((sflags & 0x80000000u) &&
@@ -664,6 +676,8 @@ void patch_shared_cache_fast_svc(std::vector<vm::Range>& tsd_text) {
     }
   }
 
+  if (need_pressure_mask)
+    logf("CoreMotion: pressure capability unchanged (unsupported image or masks, build %s)", identity::get().os_build);
   patch_pages_words(word_patches);
   ILOG(kLoad, "fast-svc: patched %zu svc + %zu tpidr_el0 sites in shared cache", total_svc, total_tpidr);
 }

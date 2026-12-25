@@ -53,6 +53,12 @@ BoardProbe 1.2 在两次标准 APK 覆盖安装后均由首页启动。日志显
 
 切换 UIApplication.idleTimerDisabled 后，Android 窗口记录从空变为 NativePanelActivity，按 Home 后清空。从最近任务恢复时重新持有，关闭常亮后清空。系统服务的防休眠断言和场景常亮请求独立撤销。
 
+### 定位授权与连接恢复
+
+Android 设置授予过定位权限后，定位桥保留已授权过的记录。工作区重建时重新读取系统权限，撤权后返回拒绝状态。只保留大致位置时解除 GNSS 状态和测量回调，保留系统允许的位置更新。
+
+硬件通道重连时，LocationService 等待新授权快照后恢复订阅。RuntimeServices 整个进程重建时，旧 XPC 连接及其需求已失效，必须由原生客户端重新登记并提交需求。按[后台执行资格与定位订阅](testing.md#后台执行资格与定位订阅)分别核对两条路径。
+
 ### 已知限制
 
 重建 RuntimeServices 时，PID 1 回收定位令牌，Android 释放定位前台服务类型。K70 上新宿主 PID 16 已领取两个 locationd 端口。原应用 PID 14 的 RunningBoard 断言仍能收发，CoreLocation 未重新登记，停止再开始定位也未获得新令牌。重启该应用后 PID 17 能重新登记并取得令牌。需要继续跟踪原生 CoreLocation 连接中断与重新登记事件。

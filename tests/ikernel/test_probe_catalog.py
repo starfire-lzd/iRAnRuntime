@@ -54,7 +54,8 @@ class ProbeCatalogTest(unittest.TestCase):
                          'tests/ikernel/test-trust-service.sh', 'tests/ikernel/test-location-service.sh',
                          'tools/ikernel/test-runtime.sh', 'tools/ikernel/test-preferences.sh', 'tools/ikernel/run-ipa'):
             source = (ROOT / relative).read_text()
-            self.assertIn('guest/runtime-services/build.sh', source, relative)
+            self.assertIn(':app:buildRuntimeServices', source, relative)
+            self.assertIn('app/build/generated/guest/assets/RuntimeServices', source, relative)
             self.assertIn('runtime-services', source, relative)
         harness = (ROOT / 'guest/runtime-render/test-backboard.sh').read_text()
         self.assertIn('guest_binaries=("$output/runtime-manager" "$output/runtime-services")', harness)

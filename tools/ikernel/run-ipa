@@ -29,11 +29,12 @@ device "test -x '$remote/ikernel' && test -f '$remote/root/usr/lib/dyld' && test
 }
 mkdir -p "$out/m3-root"
 manager_name=runtime-manager-$run_name
-"$repo/guest/runtime-manager/build.sh" "$out/$manager_name"
-"$repo/guest/runtime-services/build.sh" "$out/runtime-services"
-"$repo/guest/runtime-scene-host/build.sh" "$out/runtime-scene-host"
+(cd "$repo" && ./gradlew :app:buildRuntimeManager :app:buildRuntimeServices :app:buildSceneHost :app:buildRuntimeInstaller)
+cp -p "$repo/app/build/generated/guest/assets/RuntimeManager" "$out/$manager_name"
+cp -p "$repo/app/build/generated/guest/assets/RuntimeServices" "$out/runtime-services"
+cp -p "$repo/app/build/generated/guest/assets/runtime-scene-host" "$out/runtime-scene-host"
 "$repo/guest/runtime-services/board/build.sh" "$out/runtime-board-xpc"
-"$repo/guest/runtime-manager/build-installer.sh" "$out/runtime-installer"
+cp -p "$repo/app/build/generated/guest/assets/runtime-installer" "$out/runtime-installer"
 "$repo/guest/runtime-services/mobilegestalt/build.sh" "$out/MobileGestaltHelper"
 python3 "$repo/tools/ikernel/ipa.py" "$out/m3-root" "$1" --data-root "$data_root" >"$out/$run_name-launch.json"
 app=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["app"])' "$out/$run_name-launch.json")

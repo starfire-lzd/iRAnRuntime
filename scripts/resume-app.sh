@@ -12,7 +12,8 @@ fi
 if [[ -n ${RUNTIME_SERVICES:-} ]]; then
     cp -p "$RUNTIME_SERVICES" "$run/runtime-services"
 else
-    "$repo/guest/runtime-services/build.sh" "$run/runtime-services"
+    (cd "$repo" && ./gradlew :app:buildRuntimeServices)
+    cp -p "$repo/app/build/generated/guest/assets/RuntimeServices" "$run/runtime-services"
 fi
 base=$(tr -d '\r\n' < "$run/device-root")
 [[ $base =~ ^/data/local/tmp/iosruntime-androidruntime-backboard\.[a-zA-Z0-9]+$ ]] || exit 2

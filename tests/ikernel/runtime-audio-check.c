@@ -8,24 +8,36 @@
 #undef write
 #include <assert.h>
 #include <math.h>
-static unsigned opens, closes, writes;
+static unsigned opens, closes, writes, headers;
+static Boolean needs_header;
 int test_open(const char *path, int flags, ...) {
-    assert(!strcmp(path, "/dev/idroid-audio")); ++opens; return 99;
+    assert(!strcmp(path, "/dev/idroid-audio"));
+    assert(opens == closes);
+    needs_header = true;
+    ++opens; return 99;
 }
 int test_close(int fd) { assert(fd == 99); ++closes; return 0; }
 ssize_t test_write(int fd, const void *data, size_t bytes) {
     assert(fd == 99);
-    if (!writes) {
+    if (needs_header) {
         HL_AudioHeader header;
         assert(bytes == HL_AUDIO_HEADER_MIN_BYTES);
         assert(hl_read_AudioHeader(data, bytes, &header));
         assert(header.magic == HL_AUDIO_MAGIC && header.rate == 48000 && header.channels == 2 && header.bits == 32);
+        needs_header = false;
+        ++headers;
     } else {
         assert(bytes == 512 * 8);
         const float *samples = data;
         assert(samples[0] == .25f && samples[1] == -.25f);
     }
     ++writes; return bytes;
+}
+static void check_running(AudioObjectID device, UInt32 expected) {
+    AudioObjectPropertyAddress address = {kAudioDevicePropertyDeviceIsRunning, kAudioObjectPropertyScopeGlobal, 0};
+    UInt32 running = 99, bytes = 0;
+    assert(get(driver, device, 0, &address, 0, NULL, sizeof running, &bytes, &running) == 0);
+    assert(bytes == sizeof running && running == expected);
 }
 int main(void) {
     assert(RuntimeAudioFactory(NULL, kAudioServerPlugInTypeUUID) == driver);
@@ -56,20 +68,43 @@ int main(void) {
     CFRelease(uid);
     uid = CFSTR("VirtualAudioDevice_Default");
     assert(get(driver, 1, 0, &address, sizeof uid, &uid, sizeof object, &bytes, &object) == 0 && object == kAudioObjectUnknown);
+    uid = CFSTR("Speaker");
+    object = Device;
+    assert(get(driver, 1, 0, &address, sizeof uid, &uid, sizeof object, &bytes, &object) == 0 && object == kAudioObjectUnknown);
+    address = (AudioObjectPropertyAddress){'hdsp', 'outp', 0};
+    UInt32 dsp = 1;
+    Boolean writable = true;
+    assert(!has(driver, Device, 0, &address));
+    assert(size(driver, Device, 0, &address, 0, NULL, &bytes) == kAudioHardwareUnknownPropertyError);
+    assert(get(driver, Device, 0, &address, 0, NULL, sizeof dsp, &bytes, &dsp) == kAudioHardwareUnknownPropertyError);
+    assert(settable(driver, Device, 0, &address, &writable) == kAudioHardwareUnknownPropertyError);
+    assert(set(driver, Device, 0, &address, 0, NULL, sizeof dsp, &dsp) == kAudioHardwareUnknownPropertyError);
     address.mSelector = kAudioDevicePropertyStreams; address.mScope = kAudioObjectPropertyScopeInput;
     assert(size(driver, Device, 0, &address, 0, NULL, &bytes) == 0 && bytes == 0);
     address.mScope = kAudioObjectPropertyScopeOutput;
     assert(get(driver, Device, 0, &address, 0, NULL, sizeof object, &bytes, &object) == 0 && object == Stream);
+    address.mSelector = kAudioStreamPropertyTerminalType;
+    UInt32 terminal = 0;
+    assert(get(driver, Stream, 0, &address, 0, NULL, sizeof terminal, &bytes, &terminal) == 0);
+    assert(terminal == kAudioStreamTerminalTypeDigitalAudioInterface);
     address.mSelector = kAudioStreamPropertyPhysicalFormat;
     AudioStreamBasicDescription stream_format;
     assert(get(driver, Stream, 0, &address, 0, NULL, sizeof stream_format, &bytes, &stream_format) == 0);
     assert(stream_format.mSampleRate == Rate && stream_format.mChannelsPerFrame == 2 && stream_format.mBytesPerFrame == 8);
     assert(get(driver, Stream, 0, &address, 0, NULL, 1, &bytes, &stream_format) == kAudioHardwareBadPropertySizeError);
+    check_running(Device, 0);
+    check_running(NullDevice, 0);
     assert(start(driver, NullDevice, 3) == 0 && opens == 0);
+    check_running(NullDevice, 1);
+    check_running(Device, 0);
     assert(io(driver, NullDevice, NullStream, 3, kAudioServerPlugInIOOperationWriteMix, 192, NULL, NULL, NULL) == 0);
     assert(writes == 0);
     assert(start(driver, Device, 1) == 0 && start(driver, Device, 2) == 0 && opens == 1);
+    assert(headers == 1);
+    check_running(Device, 1);
     assert(stop(driver, NullDevice, 3) == 0 && closes == 0);
+    check_running(NullDevice, 0);
+    check_running(Device, 1);
     Boolean supported, in_place;
     assert(will(driver, Device, 1, kAudioServerPlugInIOOperationWriteMix, &supported, &in_place) == 0 && supported && in_place);
     Float64 first_sample, second_sample; UInt64 first_time, second_time, seed;
@@ -81,8 +116,15 @@ int main(void) {
     float samples[1024] = {.25f, -.25f};
     assert(io(driver, Device, Stream, 1, kAudioServerPlugInIOOperationWriteMix, 512, NULL, samples, NULL) == 0 && writes == 2);
     assert(stop(driver, Device, 1) == 0 && closes == 0);
+    check_running(Device, 1);
     assert(stop(driver, Device, 2) == 0 && closes == 1);
+    check_running(Device, 0);
     assert(io(driver, Device, Stream, 1, kAudioServerPlugInIOOperationWriteMix, 512, NULL, samples, NULL) == kAudioHardwareNotRunningError);
+    assert(start(driver, Device, 4) == 0 && opens == 2 && headers == 2 && writes == 3);
+    check_running(Device, 1);
+    assert(io(driver, Device, Stream, 4, kAudioServerPlugInIOOperationWriteMix, 512, NULL, samples, NULL) == 0 && writes == 4);
+    assert(stop(driver, Device, 4) == 0 && closes == 2);
+    check_running(Device, 0);
     puts("RuntimeAudio HAL properties, clock and PCM IO passed");
     return 0;
 }

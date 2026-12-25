@@ -11,6 +11,8 @@
 
 正式入口和调试入口都用 Android SensorManager 查询 TYPE_PRESSURE。存在传感器时向 ikernel 传入 `--barometer`，由 IOKit 注册传感器页 0x20、用途 0x31 的大气压服务。硬件存在性独立于身体活动授权。
 
+24B156 的原生 CMAltimeter 初始化时检查 CoreMotion 机型能力掩码的第 4 位，结果缓存在进程中。无气压计时，[ikernel 加载器](../../../app/src/main/cpp/kernel/loader.cpp)在首次映射共享缓存时核对固件版本、CoreMotion 可执行段和[五处能力常量](../../../app/src/main/cpp/kernel/motion_capabilities.h)，在私有映射中只清除 0x10。其余位、机型身份和原生调用路径保持不变。有气压计时保留固件原值。fork 后的 exec 复用只读映射时保留该页，完整重映射时按同一启动参数重新处理。
+
 原生 CMAltimeter 订阅后，IOHID 写入 ReportInterval。MotionService 通过同一面板通道的 6 号传感器接收间隔，通过 hl-location 动作 12、13 启停气压。Android 前台且已授权时采样，kind 6 携带 hPa 和自开机起的秒数。MotionService 按请求间隔过滤并将 hPa 除以 10，经 PanelMotionVector 的 x 字段发送 kPa。ikernel 按 IOHID 类型 31 写入 16.16 定点气压和序号，原生 CoreMotion 负责滤波、相对高度计算与重订阅基准。
 
 ## 设备姿态快速读取
@@ -36,4 +38,4 @@ adb -s DEVICE shell run-as dev.androidruntime.ikernel grep NATIVE_MOTION files/r
 
 ## 已知限制
 
-24B156 的 CMAltimeter.isRelativeAltitudeAvailable 按机型能力表的第 4 位初始化高度计，结果缓存在调用进程。K70 无气压计，Android 报告 altimeter=false，原生接口仍报告可用。授权状态与硬件可用性独立。
+无气压计时仅适配 24B156。镜像、范围或任一常量不符时保留全部原值，日志出现 `CoreMotion: pressure capability unchanged`。K70 待复测 `barometer=0 hid=0 native=0`，有气压计设备待复测三项均为 1。

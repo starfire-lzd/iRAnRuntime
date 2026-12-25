@@ -17,7 +17,7 @@ RuntimeManager 为该进程加入 CarPlay 触控和模板场景桥：
 
 ## 构建与探针
 
-`guest/runtime-manager/build.sh OUTPUT` 使用 iPhoneOS SDK 编译并签名程序。正式入口固定为 `/usr/local/bin/runtime-manager`。应用目录读取 `/private/var/tmp/runtime-users.json`，应用按 Bundle ID 激活。应用沿用 Info.plist 中的 BSServiceDomains。FrontBoard 系统服务域由 RuntimeSceneHost 独占，应用按需创建自己的托管工作区。
+`./gradlew :app:buildRuntimeManager` 使用 iPhoneOS SDK 编译并签名程序。正式入口固定为 `/usr/local/bin/runtime-manager`。应用目录读取 `/private/var/tmp/runtime-users.json`，应用按 Bundle ID 激活。应用沿用 Info.plist 中的 BSServiceDomains。FrontBoard 系统服务域由 RuntimeSceneHost 独占，应用按需创建自己的托管工作区。
 
 独立探针使用 `--probe-app BUNDLE [DYLIB_PATH]` 启动已登记应用，或使用 `--probe-exec PATH [ARG...]` 执行诊断程序。前者可指定仅注入目标应用的绝对路径动态库；后者继承环境并跳过 SceneHost 自动启动。两者均使用同一固件与补充声明，测试根目录须部署 RuntimeServices。
 

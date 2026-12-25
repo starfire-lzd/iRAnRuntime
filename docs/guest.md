@@ -61,15 +61,11 @@
   :app:buildRuntimeRender :app:buildRuntimeServices --offline
 ```
 
-单独构建时显式指定输出，避免各脚本默认目录的差异：
+场景宿主与独立探针可按需构建，Gradle 产物位置见[构建说明](build.md)。
 
 ```sh
+./gradlew :app:buildSceneHost
 mkdir -p build/guest
-guest/runtime-manager/build.sh build/guest/runtime-manager
-guest/runtime-display/build.sh build/guest/runtime-display
-guest/runtime-render/build.sh build/guest/runtime-render
-guest/runtime-services/build.sh build/guest/runtime-services
-guest/runtime-scene-host/build.sh build/guest/runtime-scene-host
 guest/runtime-services/board/build.sh build/guest/runtime-services/board-xpc
 guest/runtime-services/mobilegestalt/build.sh build/guest/MobileGestaltHelper
 guest/runtime-xpc/build.sh "$PWD/build/guest/runtime-xpc"
