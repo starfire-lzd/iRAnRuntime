@@ -6,13 +6,15 @@
 
 ## 场景连接与导航栈
 
-后台场景通过 FrontBoard settings 设置 foreground 和 occluded，保留 FBScene 的活动连接。UIKit 收到进入后台事件后，原有 UIScene、UIWindow 和导航控制器仍由应用持有。恢复时复用连接并按现有内容上下文重新挂接图层。仅在明确移除场景或进程退出时断开和销毁场景。单条 XPC 连接失效不释放该进程的窗口。
+后台场景通过 FrontBoard settings 设置 foreground 和 occluded，保留 FBScene 的活动连接。UIKit 收到进入后台事件后，原有 UIScene、UIWindow 和导航控制器仍由应用持有。恢复时复用连接。每个场景分别保留正文层的 renderID，UIKit 重建 contextID 时按 renderID 重新挂接同一窗口。过渡期间只剩键盘层时保留原标识，避免恢复后把输入附加层当作正文。仅在明确移除场景或进程退出时断开和销毁场景。单条 XPC 连接失效不释放该进程的窗口。
 
 ## 键盘场景与输入目标
 
 FrontBoard 的 workspace-service 在 `RegisterWorkspaces` 中预注册 `com.apple.InputUI.keyboard`。原生 UIKit 持有键盘工作区并负责场景配对，场景宿主在主队列启动仲裁器。重连状态使用独立的 `RuntimeSceneHost` 共享内存标识。RuntimeBoard 为场景宿主提供稳定的作业身份。
 
 [TextInputService](../runtime-services/text-input/README.md) 通过 `input-target` 查询进程 PID、代次和场景标识对应的活动显示器。查询不切换前台，不允许已退出或正在终止的应用取得焦点。主屏标识使用当前前台进程，副屏标识来自已连接的副屏场景。
+
+TextInputService 用 `input-focus` 和 `input-blur` 按屏登记和清除正在编辑的场景。新服务启用原生监听器后发送 `input-ready`。场景宿主只对仍在原屏前台的活动场景更新一次 FrontBoard 前台状态。等待退出前台的设置生效后，再核对当前场景并恢复。UIKit 由此为原响应者建立新会话。该过程保留 FBScene 和进程，应用可收到前后台回调。
 
 ## 独立主屏探针
 

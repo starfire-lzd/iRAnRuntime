@@ -97,9 +97,11 @@ final class AndroidTextInputBridge implements AutoCloseable {
     private final class EditorConnection extends BaseInputConnection {
         final int target;
         final boolean secure;
+        boolean localRegion;
         EditorConnection(int target, boolean secure) { super(view, true); this.target = target; this.secure = secure; }
         boolean active() { return current == this && session == target && state != null; }
         void restore() {
+            localRegion = false;
             String text = new String(state.text, java.nio.charset.StandardCharsets.UTF_8);
             getEditable().replace(0, getEditable().length(), text);
             removeComposingSpans(getEditable());
@@ -108,6 +110,15 @@ final class AndroidTextInputBridge implements AutoCloseable {
                     Math.min(length, Math.max(0, state.selectionEnd)));
             if (state.markedStart >= 0 && state.markedEnd >= state.markedStart && state.markedEnd <= length)
                 super.setComposingRegion(state.markedStart, state.markedEnd);
+        }
+        // Marking existing text must not move the UIKit selection or rewrite the document.
+        void selectRegionForReplacement() {
+            if (!localRegion) return;
+            localRegion = false;
+            int start = getComposingSpanStart(getEditable());
+            int end = getComposingSpanEnd(getEditable());
+            if (start >= 0 && end > start)
+                send(HostLinkProtocol.EDIT_SELECT, PanelCodec.range(start, end));
         }
         boolean send(int operation, byte[] data) {
             if (!active()) return false;
@@ -118,12 +129,14 @@ final class AndroidTextInputBridge implements AutoCloseable {
             return commitText(text, cursor);
         }
         @Override public boolean commitText(CharSequence text, int cursor) {
+            selectRegionForReplacement();
             int operation = secure && text.length() == 0 ? HostLinkProtocol.EDIT_COMPOSE : HostLinkProtocol.EDIT_COMMIT;
             if (!send(operation, PanelCodec.utf8(text))) return false;
             if (secure) clearComposition();
             return secure || super.commitText(text, cursor);
         }
         @Override public boolean setComposingText(CharSequence text, int cursor) {
+            selectRegionForReplacement();
             // UIKit owns the marked range even when the secure RTI snapshot omits it.
             if (!send(HostLinkProtocol.EDIT_COMPOSE, PanelCodec.utf8(text))) return false;
             return super.setComposingText(text, cursor);
@@ -142,7 +155,9 @@ final class AndroidTextInputBridge implements AutoCloseable {
                 int end = getComposingSpanEnd(getEditable());
                 return start < 0 || end <= start || commitText(getEditable().subSequence(start, end), 1);
             }
-            if (!send(HostLinkProtocol.EDIT_FINISH, new byte[0])) return false;
+            if (!active()) return false;
+            if (!localRegion) send(HostLinkProtocol.EDIT_FINISH, new byte[0]);
+            localRegion = false;
             return super.finishComposingText();
         }
         @Override public boolean deleteSurroundingText(int before, int after) {
@@ -171,9 +186,9 @@ final class AndroidTextInputBridge implements AutoCloseable {
         }
         @Override public boolean setComposingRegion(int start, int end) {
             if (!active() || secure || start < 0 || end < start || end > getEditable().length()) return false;
-            CharSequence composing = getEditable().subSequence(start, end).toString();
-            if (!setSelection(start, end)) return false;
-            return setComposingText(composing, 1);
+            if (!super.setComposingRegion(start, end)) return false;
+            localRegion = state.markedStart < 0 && start != end;
+            return true;
         }
         @Override public android.view.inputmethod.ExtractedText getExtractedText(
                 android.view.inputmethod.ExtractedTextRequest request, int flags) {

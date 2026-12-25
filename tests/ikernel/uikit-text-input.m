@@ -80,6 +80,7 @@ static void reportClient(UIWindowScene *scene) {
 @property(nonatomic, strong) UIWindow *window;
 @property(nonatomic, strong) UILabel *status;
 @property(nonatomic, strong) UILabel *validation;
+@property(nonatomic, strong) UITextField *first;
 @end
 
 @implementation ProbeSceneDelegate
@@ -109,7 +110,7 @@ static void reportClient(UIWindowScene *scene) {
         if (strstr(_dyld_get_image_name(i), "/libRuntime")) header.text = @"Runtime library loaded";
     [stack addArrangedSubview:header];
     NSLog(@"TextProbe scene=%@ %@", session.persistentIdentifier, header.text);
-    for (NSString *name in @[@"First", @"Second", @"Password", @"Password 2"]) {
+    for (NSString *name in @[@"First", @"Second", @"Password"]) {
         UITextField *field = [ProbeTextField new];
         field.placeholder = name;
         field.borderStyle = UITextBorderStyleRoundedRect;
@@ -117,7 +118,12 @@ static void reportClient(UIWindowScene *scene) {
         field.secureTextEntry = [name hasPrefix:@"Password"];
         field.returnKeyType = [name isEqual:@"First"] ? UIReturnKeySearch : UIReturnKeyDone;
         [stack addArrangedSubview:field];
+        if ([name isEqual:@"First"]) self.first = field;
     }
+    UIButton *pairedPassword = [UIButton buttonWithType:UIButtonTypeSystem];
+    [pairedPassword setTitle:@"Add second password field (paired test)" forState:UIControlStateNormal];
+    [pairedPassword addTarget:self action:@selector(addPassword:) forControlEvents:UIControlEventTouchUpInside];
+    [stack addArrangedSubview:pairedPassword];
     self.validation = [UILabel new];
     self.validation.numberOfLines = 0;
     self.validation.text = @"Password validation: not edited";
@@ -134,6 +140,10 @@ static void reportClient(UIWindowScene *scene) {
     [done setTitle:@"End editing" forState:UIControlStateNormal];
     [done addTarget:self action:@selector(endEditing) forControlEvents:UIControlEventTouchUpInside];
     [stack addArrangedSubview:done];
+    UIButton *prepareSelection = [UIButton buttonWithType:UIButtonTypeSystem];
+    [prepareSelection setTitle:@"Prepare First: a😀b, select emoji" forState:UIControlStateNormal];
+    [prepareSelection addTarget:self action:@selector(prepareSelection) forControlEvents:UIControlEventTouchUpInside];
+    [stack addArrangedSubview:prepareSelection];
     UIButton *openWeb = [UIButton buttonWithType:UIButtonTypeSystem];
     [openWeb setTitle:@"Open Web editing sample" forState:UIControlStateNormal];
     [openWeb addTarget:self action:@selector(openWeb:) forControlEvents:UIControlEventTouchUpInside];
@@ -143,6 +153,31 @@ static void reportClient(UIWindowScene *scene) {
             UITextViewTextDidChangeNotification, UITextViewTextDidEndEditingNotification])
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(change:) name:name object:nil];
     [self.window makeKeyAndVisible];
+}
+- (void)addPassword:(UIButton *)button {
+    button.enabled = NO;
+    UIStackView *stack = (UIStackView *)button.superview;
+    ProbeTextField *field = [ProbeTextField new];
+    field.placeholder = @"Password 2";
+    field.borderStyle = UITextBorderStyleRoundedRect;
+    field.delegate = self;
+    field.secureTextEntry = YES;
+    field.returnKeyType = UIReturnKeyDone;
+    NSUInteger index = [stack.arrangedSubviews indexOfObject:button];
+    [stack insertArrangedSubview:field atIndex:index];
+    NSLog(@"TextProbe paired password field added");
+}
+- (void)prepareSelection {
+    self.first.text = @"a😀b";
+    [self.first becomeFirstResponder];
+    UITextPosition *start = [self.first positionFromPosition:self.first.beginningOfDocument offset:1];
+    UITextPosition *end = [self.first positionFromPosition:self.first.beginningOfDocument offset:3];
+    self.first.selectedTextRange = [self.first textRangeFromPosition:start toPosition:end];
+    UITextRange *selected = self.first.selectedTextRange;
+    NSLog(@"TextProbe prepared First length=%lu selection=%ld…%ld; awaiting IME replacement",
+        (unsigned long)self.first.text.length,
+        (long)[self.first offsetFromPosition:self.first.beginningOfDocument toPosition:selected.start],
+        (long)[self.first offsetFromPosition:self.first.beginningOfDocument toPosition:selected.end]);
 }
 - (void)openWeb:(UIButton *)button {
     button.enabled = NO;

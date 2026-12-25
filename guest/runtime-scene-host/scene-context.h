@@ -8,22 +8,24 @@
 - (NSArray *)layers;
 - (BOOL)isKeyboardLayer;
 - (BOOL)isKeyboardProxyLayer;
+- (uint64_t)renderID;
 - (uint32_t)contextID;
 - (uint32_t)contextId;
 - (void)setContextId:(uint32_t)value;
 @end
 
-static inline uint32_t runtimeSceneContentContext(id scene, uint32_t current) {
-    uint32_t content = 0;
+static inline uint32_t runtimeSceneContentContext(id scene, uint32_t current,
+                                                  NSMapTable *contentRenderIDs) {
+    uint64_t renderID = [[contentRenderIDs objectForKey:scene] unsignedLongLongValue];
+    id content = nil;
     for (id layer in [[scene layerManager] layers]) {
-        if ([layer isKeyboardLayer] || [layer isKeyboardProxyLayer]) continue;
-        uint32_t context = [layer contextID];
-        if (!context) continue;
-        // A transient overlay may precede the still-live content layer.
-        if (context == current) return current;
-        content = context;
+        if ([layer isKeyboardLayer] || [layer isKeyboardProxyLayer] || ![layer contextID]) continue;
+        // UIKit recreates contexts on resume but retains the content window's render ID.
+        if (renderID && [layer renderID] == renderID) return [layer contextID];
+        if (!content || [content contextID] != current) content = layer;
     }
-    return content;
+    if (content) [contentRenderIDs setObject:@([content renderID]) forKey:scene];
+    return [content contextID];
 }
 
 static inline BOOL runtimeBindSceneContext(id layer, uint32_t context) {

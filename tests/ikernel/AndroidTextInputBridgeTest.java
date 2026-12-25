@@ -421,6 +421,42 @@ public final class AndroidTextInputBridgeTest {
         }
     }
 
+    @Test public void markingExistingTextDoesNotRewriteTheSelection() {
+        HostLinkProtocol.EditorState initial = state(false, 1);
+        initial.selectionEnd = 3;
+        initial.text = PanelCodec.utf8("a😀b");
+        initial.length = initial.text.length;
+        bridge.update(7, initial);
+        InputConnection connection = bridge.connection(new EditorInfo());
+        for (int i = 0; i < 2; i++) {
+            assertTrue(connection.setComposingRegion(3, 4));
+            assertTrue(connection.finishComposingText());
+        }
+        assertTrue(edits.isEmpty());
+        assertEquals("😀", connection.getSelectedText(0).toString());
+        assertTrue(connection.commitText("好", 1));
+        assertEquals(1, edits.size());
+        assertEdit(0, 7, HostLinkProtocol.EDIT_COMMIT, "好");
+        assertEquals("a好b", ((BaseInputConnection) connection).getEditable().toString());
+    }
+
+    @Test public void existingRegionIsSelectedOnceWhenCompositionChanges() {
+        HostLinkProtocol.EditorState initial = state(false, 4);
+        initial.text = PanelCodec.utf8("a😀b");
+        initial.length = initial.text.length;
+        bridge.update(7, initial);
+        InputConnection connection = bridge.connection(new EditorInfo());
+        assertTrue(connection.setComposingRegion(1, 3));
+        assertTrue(edits.isEmpty());
+        assertTrue(connection.setComposingText("h", 1));
+        assertTrue(connection.commitText("好", 1));
+        assertEquals(3, edits.size());
+        assertEquals(HostLinkProtocol.EDIT_SELECT, edits.get(0).operation);
+        assertEdit(1, 7, HostLinkProtocol.EDIT_COMPOSE, "h");
+        assertEdit(2, 7, HostLinkProtocol.EDIT_COMMIT, "好");
+        assertEquals("a好b", ((BaseInputConnection) connection).getEditable().toString());
+    }
+
     @Test public void ordinaryCompositionKeepsComposeAndFinishProtocol() {
         InputConnection connection = connect(false);
         assertTrue(connection.setComposingText("h", 1));

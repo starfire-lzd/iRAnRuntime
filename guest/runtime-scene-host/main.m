@@ -174,6 +174,7 @@ static int dismissInterstitialOverlayForExperiment(void) {
 - (void)setSpecification:(id)specification;
 - (void)setClientIdentity:(id)identity;
 - (id)specification;
+- (void)updateSettings:(id)settings withTransitionContext:(id)transition completion:(void (^)(void))completion;
 - (id)settings;
 - (id)clientSettings;
 - (id)uiClientSettings;
@@ -290,6 +291,8 @@ static int dismissInterstitialOverlayForExperiment(void) {
 @property(nonatomic, strong) id<SceneWorkspaceEndpoint> workspaceEndpoint;
 @property(nonatomic) uint32_t lastCommit;
 @property(nonatomic, strong) id foregroundScene;
+@property(nonatomic, strong) NSMapTable *contentRenderIDs;
+@property(nonatomic, strong) NSMapTable<NSNumber *, id> *editingScenes;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, id<SceneNamedWorkspace>> *workspaces;
 @property(nonatomic, strong) NSMutableDictionary<NSNumber *, id> *scenesByPID;
 @property(nonatomic, strong) NSMutableDictionary<NSNumber *, id> *applicationScenesByPID;
@@ -511,7 +514,7 @@ static void showLayerForPID(RuntimeSceneHost *host, pid_t pid) {
         for (NSNumber *key in self.scenesByPID) {
             if (self.scenesByPID[key] != scene || key.intValue != self.owner) continue;
             uint32_t current = [self.layersByPID[key] contextId];
-            if (runtimeSceneContentContext(scene, current) != current)
+            if (runtimeSceneContentContext(scene, current, self.contentRenderIDs) != current)
                 attachForegroundLayer(self, key.intValue, self.foregroundApp.generation, 0);
             break;
         }
@@ -524,7 +527,7 @@ static void showLayerForPID(RuntimeSceneHost *host, pid_t pid) {
             attachSecondaryScene(self, slot, 0);
             return;
         }
-        uint32_t context = runtimeSceneContentContext(scene, slot.layer.contextId);
+        uint32_t context = runtimeSceneContentContext(scene, slot.layer.contextId, self.contentRenderIDs);
         if (context) {
             [CATransaction begin];
             [CATransaction setDisableActions:YES];
@@ -1092,7 +1095,7 @@ static void attachForegroundLayer(RuntimeSceneHost *host, pid_t pid, uint32_t ge
     if ([host.terminatingPIDs containsObject:@(pid)] || host.owner != pid || host.foregroundApp.generation != generation)
         return;
     id activeScene = host.scenesByPID[@(pid)];
-    uint32_t context = runtimeSceneContentContext(activeScene, [host.layersByPID[@(pid)] contextId]);
+    uint32_t context = runtimeSceneContentContext(activeScene, [host.layersByPID[@(pid)] contextId], host.contentRenderIDs);
     if (context) {
         Class<SceneScreen> screenClass = (Class<SceneScreen>)NSClassFromString(@"UIScreen");
         id<SceneScreen> screen = [screenClass mainScreen];
@@ -1523,7 +1526,7 @@ static void attachSecondaryScene(RuntimeSceneHost *host, RuntimeDisplayScene *sl
         failSecondaryScene(host, slot, error ?: ESRCH);
         return;
     }
-    uint32_t contextID = runtimeSceneContentContext(slot.scene, 0);
+    uint32_t contextID = runtimeSceneContentContext(slot.scene, 0, host.contentRenderIDs);
     if (!contextID) {
         if (slot == host.pendingCarPlay) {
             // A receiver may join after device services start. The layer observer delivers its first frame.
@@ -1942,14 +1945,43 @@ static void performApplicationOperation(RuntimeSceneHost *host, NSString *op, NS
     resolveLaunchedApp(host, bundle, 0, completion);
 }
 
+static BOOL isCurrentInputScene(RuntimeSceneHost *host, id scene, BOOL secondary) {
+    pid_t pid = secondary ? host.secondary.process.pid : host.owner;
+    return pid > 0 && ![host.terminatingPIDs containsObject:@(pid)] && [scene isActive] &&
+        scene == (secondary ? host.secondary.scene : host.scenesByPID[@(pid)]);
+}
+
 static void handleMessage(RuntimeSceneHost *host, xpc_connection_t peer,
                           pid_t pid, xpc_object_t message) {
     if (xpc_get_type(message) != XPC_TYPE_DICTIONARY)
         return;
     xpc_object_t reply = xpc_dictionary_create_reply(message);
     const char *op = xpc_dictionary_get_string(message, "op");
-    if (op && !strcmp(op, "input-target")) {
-        if (!peer || !reply) return;
+    if (op && !strcmp(op, "input-ready")) {
+        NSDictionary *editing = host.editingScenes.dictionaryRepresentation;
+        [host.editingScenes removeAllObjects];
+        for (NSNumber *display in editing) {
+            id scene = editing[display];
+            BOOL secondary = display.boolValue;
+            if (!isCurrentInputScene(host, scene, secondary)) continue;
+            // UIKit reconnects the first responder on foreground entry. Keep the FBScene alive.
+            sceneLog("RuntimeSceneHost renew input peer=%d display=%u\n", pid, display.unsignedIntValue);
+            id settings = [[scene settings] mutableCopy];
+            [settings setForeground:NO];
+            [scene updateSettings:settings withTransitionContext:nil completion:^{
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (isCurrentInputScene(host, scene, secondary)) runtimeSetSceneForeground(scene, YES);
+                });
+            }];
+        }
+        return;
+    }
+    if (op && !strcmp(op, "input-blur")) {
+        [host.editingScenes removeObjectForKey:@(xpc_dictionary_get_uint64(message, "display"))];
+        return;
+    }
+    if (op && (!strcmp(op, "input-target") || !strcmp(op, "input-focus"))) {
+        if (!peer) return;
         pid_t target = (pid_t)xpc_dictionary_get_uint64(message, "pid");
         uint32_t generation = (uint32_t)xpc_dictionary_get_uint64(message, "generation");
         const char *identifier = xpc_dictionary_get_string(message, "scene-id");
@@ -1960,6 +1992,12 @@ static void handleMessage(RuntimeSceneHost *host, xpc_connection_t peer,
             ![host.terminatingPIDs containsObject:@(target)] &&
             (secondary || (host.owner == target &&
              [scene isEqualToString:mainSceneIdentifier(host.bundleByPID[@(target)], generation)]));
+        if (!strcmp(op, "input-focus")) {
+            id editing = secondary ? host.secondary.scene : host.scenesByPID[@(target)];
+            if (editing && allowed) [host.editingScenes setObject:editing forKey:@(secondary)];
+            return;
+        }
+        if (!reply) return;
         xpc_dictionary_set_bool(reply, "allowed", allowed);
         xpc_dictionary_set_uint64(reply, "display", secondary ? 1 : 0);
         xpc_connection_send_message(peer, reply);
@@ -2244,6 +2282,8 @@ int main(int argc, char **argv) {
         host.generationsByPID = [NSMutableDictionary dictionary];
         host.resolvingTasks = [NSMutableDictionary dictionary];
         host.terminatingPIDs = [NSMutableSet set];
+        host.contentRenderIDs = [NSMapTable weakToStrongObjectsMapTable];
+        host.editingScenes = [NSMapTable strongToWeakObjectsMapTable];
         host.layersByPID = [NSMutableDictionary dictionary];
         host.dashboardScenesByPID = [NSMutableDictionary dictionary];
         host.clusterScenesByPID = [NSMutableDictionary dictionary];

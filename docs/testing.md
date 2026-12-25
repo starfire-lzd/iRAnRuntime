@@ -43,8 +43,10 @@
 
 用 `bash tests/ikernel/build-uikit-ipa.sh text-input build/TextProbe.ipa` 生成独立的 UIKit 输入样本，按普通 IPA 导入。依次点击 First、Second、密码框、多行框和 End editing。对照 `runtime-manager.log` 中 TextProbe 的动态库加载情况、场景标识、原生编辑通知、UTF-16 选区与 TextInputService 的会话标识。First 输入 `Hello AndroidRuntime` 后应有变更通知、`expected=1` 和选区 20…20。切换至 Second 后验证旧会话不能修改新控件。仅有焦点通知或监听器启动日志不能证明 RTI 编辑成功。
 
-- 从 Second 单击 Password，再单击 Password 2，每次只输入一个测试字符。结合录屏、`TextProbe tap`、`focus`、RTI 会话和各框掩码确认首次点按是否生效。两个密码框分别统计[即时校验](password-input.md#即时校验)，不记录正文。
+- 从 Second 单击 Password，先在单框模式完成两轮组合确认。另起一轮，点「Add second password field (paired test)」再分别单击两个密码框。结合录屏、`TextProbe focus`、RTI 会话和各框掩码确认首次点按是否生效。UIKit 手势可能截获触摸，不能单靠 `tap` 计数判断。两个密码框分别统计[即时校验](password-input.md#即时校验)，不记录正文。
+- 点「Prepare First」，样本设置 `a😀b` 并选中 1…3，核对 `TextProbe prepared` 和实际选区。等待输入法显示，不输入时正文应保持不变。用键盘确认替换，再退格至空并重新输入，核对 RuntimeServices PID 与代次不变。
 - 点「Open Web editing sample」，滚动到本地网页。分别在 First、网页单行框和多行框输入 `a😀b`，选中表情，确认 UTF-16 选区 1…3，替换为「好」后应显示 `a好b`，光标在 2。多行框另测换行，在富文本区选中一个单词后用中文候选替换。对照 `TextProbe web` 的目标、焦点、input 和选区事件及画面。若页面未加载，单独记录 WebKit 启动状态。
+- 单屏恢复测试用 TextProbe 和 UIKitProbe。First 输入 1，记录应用与 RuntimeServices 的 PID、代次和会话。仅重启 RuntimeServices，等待新会话，原框继续输入 2 后应显示 12。切到 UIKitProbe，返回 TextProbe 后先不触摸，核对正文、光标和键盘。用密码框复测，只记录掩码数量。点 End editing 后再次重启服务，键盘应保持收起。用 `runtime-scene-host.log` 的 `rebound layer` 和 `runtime-manager.log` 的 `TextInputService validated` 分别核对图层与输入目标。
 - 在主副屏分别建立输入会话，保留未确认组合后切换应用、移除副屏、重连面板、重启 RuntimeServices，每次恢复后仅提交一次新字符。对照各屏编号、RTI 操作和控件最终内容，旧编号不得再发起编辑，已提交操作不得重放。
 
 用 `bash tests/ikernel/build-uikit-ipa.sh navigation build/Navigation.ipa` 生成 UIKitProbe，通过首页「安装 IPA」导入。样本枚举已加载的动态库，应显示 No Runtime injection。点 Push 后分别测试左缘右滑、导航栏返回和 Android 系统返回。NativePanelActivity 通过 HostLink 触控发送左缘右滑；Push 应退一层。点 Present 后从标题栏下滑，Present 应关闭，Locked 应保留并由 Done 关闭。根页通过 Android Home 回到桌面。逐次核对页面标题、深度和任务恢复后的状态，不能只看触控日志。

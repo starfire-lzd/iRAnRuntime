@@ -8,6 +8,7 @@
 @property NSMutableArray<NSString *> *operations;
 @property(copy) void (^reply)(NSUInteger);
 @property BOOL secure;
+@property BOOL annotationsCleared;
 @end
 @implementation FakeEditor
 - (instancetype)init { if ((self = [super init])) { _uuid = [NSUUID UUID]; _operations = [NSMutableArray array]; } return self; }
@@ -16,7 +17,7 @@
 - (NSString *)sceneID { return @"application.main.7"; }
 - (BOOL)isSingleLineDocument { return YES; }
 - (id)textInputTraits { return self; }
-- (void)setTextCheckingAnnotatedString:(NSAttributedString *)value { assert(self.secure && !value); }
+- (void)setTextCheckingAnnotatedString:(NSAttributedString *)value { assert(!value); self.annotationsCleared = YES; }
 - (BOOL)secureTextEntry { return self.secure; }
 - (NSInteger)keyboardType { return 0; }
 - (NSInteger)returnKeyType { return 1; }
@@ -56,9 +57,13 @@
 @interface TextInputUnderTest : RuntimeTextInput
 @property NSMutableArray<NSData *> *sent;
 @property BOOL allowed;
+@property NSMutableArray<NSNumber *> *focusChanges;
 @property uint32_t display;
 @end
 @implementation TextInputUnderTest
+- (void)reportFocus:(BOOL)focused entry:(RuntimeTextSession *)entry {
+    [self.focusChanges addObject:@(focused ? (NSInteger)entry.display + 1 : 0)];
+}
 - (BOOL)send:(NSData *)data { [self.sent addObject:data]; return YES; }
 - (void)validate:(RuntimeTextSession *)entry completion:(void (^)(BOOL))completion {
     if (self.allowed) [self route:entry toDisplay:self.display];
@@ -82,14 +87,18 @@ static void finish(TextInputUnderTest *input, FakeEditor *editor) {
 }
 static void testDelayedFocus(void) {
     TextInputUnderTest *input = [TextInputUnderTest new];
+    input.focusChanges = [NSMutableArray array];
     FakeEditor *first = [FakeEditor new], *second = [FakeEditor new];
     [input inputSystemService:nil inputSessionDidBegin:first];
     dispatch_sync(input.queue, ^{});
-    assert(!input.active.count);
+    assert(!input.active.count && !input.focusChanges.count);
     input.allowed = YES;
     [input inputSystemService:nil inputSession:first documentStateDidChange:first];
     dispatch_sync(input.queue, ^{});
     assert(input.active[@0].session == first);
+    [input inputSystemService:nil inputSession:first documentStateDidChange:first];
+    dispatch_sync(input.queue, ^{});
+    assert(([input.focusChanges isEqual:@[@1]]));
     [input inputSystemService:nil inputSessionDidBegin:second];
     [input inputSystemService:nil inputSession:first documentStateDidChange:first];
     dispatch_sync(input.queue, ^{});
@@ -98,6 +107,7 @@ static void testDelayedFocus(void) {
     [input inputSystemService:nil inputSession:first documentStateDidChange:first];
     dispatch_sync(input.queue, ^{});
     assert(!input.active.count);
+    assert(([input.focusChanges isEqual:@[@1, @1, @0]]));
 }
 
 static void testRouteChanges(void) {
@@ -203,6 +213,16 @@ int main(void) {
         issue(input, 7, HL_EDIT_DELETE, [NSData dataWithBytes:encoded length:sizeof encoded]);
         finish(input, editor);
         assert([editor.operations[editor.operations.count - 2] isEqual:@"back:1"]);
+        assert(editor.annotationsCleared);
+        editor.annotationsCleared = NO;
+        range.first = 3;
+        hl_write_EditorRange(encoded, sizeof encoded, &range);
+        issue(input, 7, HL_EDIT_DELETE, [NSData dataWithBytes:encoded length:sizeof encoded]);
+        assert(editor.annotationsCleared);
+        finish(input, editor);
+        assert([editor.operations[editor.operations.count - 2] isEqual:@"back:2"]);
+        range.first = 2;
+        hl_write_EditorRange(encoded, sizeof encoded, &range);
         issue(input, 7, HL_EDIT_RETURN, [NSData data]);
         finish(input, editor);
         assert([editor.operations.lastObject isEqual:@"insertNewline:"]);

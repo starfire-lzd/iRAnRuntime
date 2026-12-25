@@ -100,8 +100,28 @@ static NSUInteger deletionCount(NSString *text, NSUInteger cursor, NSUInteger un
     [entry.pending removeAllObjects];
     entry.identifier = [self newIdentifier];
 }
+- (xpc_object_t)sceneRequest:(const char *)operation entry:(RuntimeTextSession *)entry {
+    xpc_object_t request = xpc_dictionary_create(NULL, NULL, 0);
+    xpc_dictionary_set_string(request, "op", operation);
+    xpc_dictionary_set_uint64(request, "pid", entry.traits.processId);
+    xpc_dictionary_set_uint64(request, "generation", entry.generation);
+    xpc_dictionary_set_string(request, "scene-id", entry.traits.sceneID.UTF8String);
+    return request;
+}
+- (void)reportFocus:(BOOL)focused entry:(RuntimeTextSession *)entry {
+    if (!self.sceneConnection) return;
+    if (focused) {
+        xpc_connection_send_message(self.sceneConnection, [self sceneRequest:"input-focus" entry:entry]);
+    } else {
+        xpc_object_t message = xpc_dictionary_create(NULL, NULL, 0);
+        xpc_dictionary_set_string(message, "op", "input-blur");
+        xpc_dictionary_set_uint64(message, "display", entry.display);
+        xpc_connection_send_message(self.sceneConnection, message);
+    }
+}
 - (void)blur:(RuntimeTextSession *)entry {
     if (self.active[@(entry.display)] != entry) return;
+    [self reportFocus:NO entry:entry];
     [self.active removeObjectForKey:@(entry.display)];
     [self invalidateRoute:entry];
     HL_PanelFocusInput focus = {.magic = HL_FOCUS_MAGIC, .display = entry.display};
@@ -138,6 +158,31 @@ static NSUInteger deletionCount(NSString *text, NSUInteger cursor, NSUInteger un
     [self blur:entry];
     entry.display = display;
 }
+- (BOOL)connectScene {
+    if (!self.sceneConnection) {
+        xpc_connection_t (*createConnection)(const char *, dispatch_queue_t, uint64_t) =
+            dlsym(RTLD_DEFAULT, "xpc_connection_create_mach_service");
+        if (!createConnection) return NO;
+        self.sceneConnection = createConnection(RB_SCENE_SERVICE, self.queue, 0);
+        if (!self.sceneConnection) return NO;
+        __weak RuntimeTextInput *weakSelf = self;
+        xpc_connection_set_event_handler(self.sceneConnection, ^(xpc_object_t event) {
+            if (xpc_get_type(event) != XPC_TYPE_ERROR) return;
+            RuntimeTextInput *self = weakSelf;
+            if (!self || self.stopped) return;
+            if (event == XPC_ERROR_CONNECTION_INVALID) self.sceneConnection = nil;
+            for (RuntimeTextSession *entry in self.active.allValues) [self blur:entry];
+        });
+        xpc_connection_resume(self.sceneConnection);
+    }
+    return YES;
+}
+- (void)notifySceneReady {
+    if (![self connectScene]) return;
+    xpc_object_t message = xpc_dictionary_create(NULL, NULL, 0);
+    xpc_dictionary_set_string(message, "op", "input-ready");
+    xpc_connection_send_message(self.sceneConnection, message);
+}
 - (void)validate:(RuntimeTextSession *)entry completion:(void (^)(BOOL))completion {
     RBRecord app = {.role = RB_APP, .pid = entry.traits.processId};
     if (self.stopped || self.sessions[entry.uuid] != entry || !entry.traits.sceneID.length ||
@@ -149,28 +194,8 @@ static NSUInteger deletionCount(NSString *text, NSUInteger cursor, NSUInteger un
         [self blur:entry]; completion(NO); return;
     }
     entry.generation = app.generation;
-    if (!self.sceneConnection) {
-        xpc_connection_t (*createConnection)(const char *, dispatch_queue_t, uint64_t) =
-            dlsym(RTLD_DEFAULT, "xpc_connection_create_mach_service");
-        if (!createConnection) { [self blur:entry]; completion(NO); return; }
-        self.sceneConnection = createConnection(RB_SCENE_SERVICE, self.queue, 0);
-        if (!self.sceneConnection) { [self blur:entry]; completion(NO); return; }
-        __weak RuntimeTextInput *weakSelf = self;
-        xpc_connection_set_event_handler(self.sceneConnection, ^(xpc_object_t event) {
-            if (xpc_get_type(event) != XPC_TYPE_ERROR) return;
-            RuntimeTextInput *self = weakSelf;
-            if (!self || self.stopped) return;
-            for (RuntimeTextSession *entry in self.active.allValues) {
-                [self blur:entry];
-            }
-        });
-        xpc_connection_resume(self.sceneConnection);
-    }
-    xpc_object_t request = xpc_dictionary_create(NULL, NULL, 0);
-    xpc_dictionary_set_string(request, "op", "input-target");
-    xpc_dictionary_set_uint64(request, "pid", (uint64_t)app.pid);
-    xpc_dictionary_set_uint64(request, "generation", app.generation);
-    xpc_dictionary_set_string(request, "scene-id", entry.traits.sceneID.UTF8String);
+    if (![self connectScene]) { [self blur:entry]; completion(NO); return; }
+    xpc_object_t request = [self sceneRequest:"input-target" entry:entry];
     NSUInteger revision = entry.revision;
     xpc_connection_send_message_with_reply(self.sceneConnection, request, self.queue, ^(xpc_object_t reply) {
         BOOL current = !self.stopped && self.sessions[entry.uuid] == entry && entry.revision == revision;
@@ -204,6 +229,7 @@ static NSUInteger deletionCount(NSString *text, NSUInteger cursor, NSUInteger un
     if (previous && previous != entry) [self invalidateRoute:previous];
     self->_focusOrder[entry.display] = entry.order;
     self.active[@(entry.display)] = entry;
+    if (previous != entry) [self reportFocus:YES entry:entry];
     [self publish:entry];
 }
 - (void)inputSystemService:(id)service inputSessionDidBegin:(id<RuntimeEditingSession>)session {
@@ -296,14 +322,14 @@ static NSUInteger deletionCount(NSString *text, NSUInteger cursor, NSUInteger un
             return;
         }
         HL_EditorRange range = decoded;
-        if (operation == HL_EDIT_DELETE && ![entry.traits.textInputTraits secureTextEntry]) {
+        if (operation == HL_EDIT_DELETE && !secure) {
             NSRange selection, marked;
             NSString *context = documentContext(entry.document, &selection, &marked);
             range.first = (uint32_t)deletionCount(context, selection.location, range.first, NO);
             range.second = (uint32_t)deletionCount(context, NSMaxRange(selection), range.second, YES);
         }
-        // A secure document has no contextBeforeInput for RTI to reannotate after deletion.
-        if (secure) [entry.session documentStateSafeAccess:^(id<RuntimeDocument> document) {
+        // RTI cannot rebuild spelling annotations when deletion leaves no contextBeforeInput.
+        if (secure || operation == HL_EDIT_DELETE) [entry.session documentStateSafeAccess:^(id<RuntimeDocument> document) {
             [document setTextCheckingAnnotatedString:nil];
         }];
         id intermediate = nil;
@@ -411,7 +437,7 @@ int runtime_text_start(void) {
     owner = input;
     [service setDelegate:input];
     [service setEnabled:YES];
-    dispatch_async(input.queue, ^{ [input connectPanel]; });
+    dispatch_async(input.queue, ^{ [input connectPanel]; [input notifySceneReady]; });
     return 0;
 }
 void runtime_text_stop(void) {

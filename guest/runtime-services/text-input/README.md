@@ -32,6 +32,18 @@ python3 -m unittest discover -s tests/ikernel -p test_runtime_text_input.py
 
 标准 Debug APK 通过系统文件选择器安装 TextProbe 2.0。K70 主屏使用系统键盘输入英文、选择中文候选「你好」、退格至「你」，点击搜索后 UIKit 结束编辑并收起键盘。UITextView 输入「你好」再换行后选区为 {3, 0}。
 
+### 普通框编辑与会话恢复
+
+K70 通过首页导入 TextProbe。First 选中 `a😀b` 的 1…3，键盘展示候选期间正文保持不变，选择「好」后只有一次 RTI 提交，正文为 `a好b`，选区 2…2。删除前清除 RTI 的旧拼写标注，避免在删除后没有上文时用空值重建标注。Second 英文退格至空后，原会话可再次输入。
+
+在 Password 2 组合期间结束 RuntimeServices，服务由 PID 3、代次 1 重建为 PID 15、代次 11，TextProbe 保持 PID 14、代次 10。切换到 Second 后新会话仅提交一次数字，原框掩码数不变。单独切换到 UIKitProbe 再返回，原会话结束，新会话通过相同应用代次的场景校验。
+
+小米 15 验证 RuntimeServices 重建后由[场景宿主](../../runtime-scene-host/README.md#键盘场景与输入目标)通知 UIKit 重新建立会话。TextProbe 的进程和代次保持不变，First 从 1 继续输入到 12，密码框掩码从一个增至两个，结束编辑后重建未唤起键盘。切换应用再返回时，键盘与原内容一起恢复。独立冷启动再测，Second 从 3 继续输入到 34。
+
+### 已知限制
+
+- K70 上 WebContentExtension 和 GPUExtension 的 Info.plist 均可读取。LaunchServices 查询 `com.apple.WebKit.WebContent` 和 `com.apple.WebKit.GPU` 返回 `NSOSStatusErrorDomain Code=-10814`，本地页未产生 DOM 编辑事件。
+
 ## 固件依据与待验证项
 
 本地固件为 iPhone OS 27.2.1（24B156）。下表记录 dyld 共享缓存中的类和方法，实际调用顺序、参数类型和服务归属由无注入客户端验证。
@@ -81,6 +93,7 @@ Android 输入法 · 键盘、组合输入、候选词
 | Android 输入 | Guest 目标行为 |
 | --- | --- |
 | `EditorInfo` | 按原生输入属性配置单行、多行、数字、密码和返回键动作。密码框不向 IME 提供已有正文 |
+| `setComposingRegion` | 输入法标记已有文本时只更新本地范围，取消标记不改写正文，首次替换时再向 RTI 提交选区 |
 | `setComposingText` | 在同一预编辑范围更新中间文本，验证 RTI 的 intermediate text 与 UIKit marked text 对应关系 |
 | `commitText`、`finishComposingText` | 提交时替换选区或当前组合范围。结束组合只确认已有内容，避免候选词重复插入 |
 | `deleteSurroundingText` | 分别处理光标前后范围。空文本提交与删除使用不同操作 |
