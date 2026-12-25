@@ -2,6 +2,16 @@
 #import <Foundation/Foundation.h>
 #include "catalog.h"
 #include <errno.h>
+#include <sys/stat.h>
+
+void catalog_release_extension(Application *item) {
+    if (!item) return;
+    free(item->bundle);
+    free(item->app);
+    free(item->home);
+    free(item->version);
+    memset(item, 0, sizeof(*item));
+}
 
 void catalog_free(Application *entries, size_t count) {
     for (size_t i = 0; i < count; ++i) {
@@ -15,6 +25,72 @@ void catalog_free(Application *entries, size_t count) {
 
 static BOOL validString(id value) {
     return [value isKindOfClass:NSString.class] && [value length];
+}
+
+static BOOL singleComponent(id value) {
+    return validString(value) && ![value isEqualToString:@"."] && ![value isEqualToString:@".."] &&
+        [value rangeOfString:@"/"].location == NSNotFound;
+}
+
+static int catalogFileError(NSError *error) {
+    NSError *underlying = error.userInfo[NSUnderlyingErrorKey];
+    if ([error.domain isEqualToString:NSPOSIXErrorDomain]) return (int)error.code;
+    if ([underlying.domain isEqualToString:NSPOSIXErrorDomain]) return (int)underlying.code;
+    return EIO;
+}
+
+int catalog_resolve_extension(const Application *owner, const char *identifier, Application *out) {
+    if (!out || !owner || owner == out) return EINVAL;
+    memset(out, 0, sizeof(*out));
+    if (!owner->bundle || !owner->app || !owner->home || !identifier) return EINVAL;
+    @autoreleasepool {
+        NSString *bundle = [NSString stringWithUTF8String:owner->bundle];
+        NSString *binary = [NSString stringWithUTF8String:owner->app];
+        NSString *container = [NSString stringWithUTF8String:owner->home];
+        NSString *requested = [NSString stringWithUTF8String:identifier];
+        if (!singleComponent(bundle) || !singleComponent(requested) || !binary.isAbsolutePath ||
+                !container.isAbsolutePath || ![requested hasPrefix:[bundle stringByAppendingString:@"."]] ||
+                requested.length <= bundle.length + 1) return EINVAL;
+        NSString *plugins = [[binary stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"PlugIns"];
+        NSFileManager *files = NSFileManager.defaultManager;
+        NSError *error = nil;
+        NSArray *names = [files contentsOfDirectoryAtPath:plugins error:&error];
+        if (!names) {
+            if ([error.domain isEqualToString:NSCocoaErrorDomain] && error.code == NSFileReadNoSuchFileError)
+                return ENOENT;
+            return catalogFileError(error);
+        }
+        for (NSString *name in names) {
+            if (![name.pathExtension isEqualToString:@"appex"]) continue;
+            NSString *path = [plugins stringByAppendingPathComponent:name];
+            NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:[path stringByAppendingPathComponent:@"Info.plist"]];
+            if (![info[@"CFBundleIdentifier"] isEqual:requested]) continue;
+            NSDictionary *extension = info[@"NSExtension"];
+            NSString *executable = info[@"CFBundleExecutable"];
+            if (!singleComponent(executable) || ![extension isKindOfClass:NSDictionary.class] ||
+                    !validString(extension[@"NSExtensionPointIdentifier"])) return EINVAL;
+            NSString *program = [path stringByAppendingPathComponent:executable];
+            struct stat status;
+            if (stat(program.fileSystemRepresentation, &status)) return errno;
+            if (!S_ISREG(status.st_mode) || !status.st_size) return ENOEXEC;
+            if (access(program.fileSystemRepresentation, X_OK)) return errno;
+            NSString *home = [[container stringByAppendingPathComponent:@"Library/PlugIns"] stringByAppendingPathComponent:requested];
+            for (NSString *directory in @[@"Library/Preferences", @"tmp", @"Documents"]) {
+                if (![files createDirectoryAtPath:[home stringByAppendingPathComponent:directory]
+                        withIntermediateDirectories:YES attributes:nil error:&error]) return catalogFileError(error);
+            }
+            out->bundle = strdup(requested.UTF8String);
+            out->app = strdup(program.fileSystemRepresentation);
+            out->home = strdup(home.fileSystemRepresentation);
+            out->version = strdup(validString(info[@"CFBundleVersion"]) ? [info[@"CFBundleVersion"] UTF8String] : "");
+            if (!out->bundle || !out->app || !out->home || !out->version) {
+                catalog_release_extension(out);
+                return ENOMEM;
+            }
+            return 0;
+        }
+        return ENOENT;
+    }
 }
 
 int catalog_load(const char *path, Application **entries, size_t *count) {

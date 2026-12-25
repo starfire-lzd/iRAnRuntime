@@ -15,7 +15,7 @@ enum { RB_CAN_LAUNCH = 5221, RB_TERMINATE = 5222, RB_WATCH_APPS = 5223, RB_NEXT_
 enum { RB_DEVICE = 5229, RB_SHUTDOWN = 5230, RB_WATCH_DEVICE = 5231 };
 // RB_BY_PID is a query key for RuntimeServices. Results always carry the actual role.
 enum { RB_APP = 1, RB_HOST = 2, RB_DAEMON = 3, RB_BY_PID = 4 };
-enum { RB_NEXT_SERVICE = 5236, RB_ENDPOINT_QUERY = 5237, RB_SYNC_CATALOG = 5238 };
+enum { RB_NEXT_SERVICE = 5236, RB_ENDPOINT_QUERY = 5237, RB_SYNC_CATALOG = 5238, RB_LAUNCH_EXTENSION = 5239 };
 // Only RB_ACQUIRE owns the main foreground. Other visible scenes hold independent references.
 enum { RB_VISIBLE = 5225, RB_HIDDEN = 5226 };
 // Only RuntimeServices grants assertions: APP pid/generation target, positive

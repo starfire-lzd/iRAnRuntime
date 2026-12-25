@@ -433,7 +433,7 @@ static void reap_services(Service *services, size_t count) {
         if (!pid || pid == getpid() || wait_child(pid, &status, WNOHANG) != pid)
             continue;
         rb_exited(pid, status);
-        for (size_t j = i; j < count; ++j) {
+        for (size_t j = 0; j < count; ++j) {
             Service *service = &services[j];
             if (service->pid != pid)
                 continue;
@@ -444,6 +444,7 @@ static void reap_services(Service *services, size_t count) {
 }
 
 static int activate_service(Service *service, Service *services, size_t count, mach_port_t manager) {
+    if (!service->provider && service->pid) return 0;
     const FirmwareJob *job = service_job(service);
     if (job->requires_device && !connected) return BOOTSTRAP_UNKNOWN_SERVICE;
     if (service->pid) return 0;
@@ -635,6 +636,93 @@ int runtime_can_launch(const char *bundle) {
     return item && item->app && item->home ? 0 : ENOENT;
 }
 
+// PlugInKit children have their own process identity, not an application scene.
+typedef struct ExtensionChild {
+    Application item;
+    pid_t host;
+    char host_bundle[RB_LAUNCH_PAYLOAD_MAX];
+    Service services[3];
+    char names[2][RB_LAUNCH_PAYLOAD_MAX + 32];
+    char view_alias[64];
+    struct ExtensionChild *next;
+} ExtensionChild;
+static ExtensionChild *extensions;
+
+static int launch_extension(RBRecord *request) {
+    if (stopping || catalog_sync.pid) return EBUSY;
+    bool live = false;
+    for (size_t i = 0; i < application_count; ++i)
+        if (applications[i].pid == request->pid && request->pid > 0) live = true;
+    if (!live) return ESRCH;
+    for (ExtensionChild *child = extensions; child; child = child->next) {
+        if (child->host == request->pid && !strcmp(child->item.bundle, request->bundle)) {
+            request->pid = child->item.pid;
+            return 0;
+        }
+    }
+    ExtensionChild *child = calloc(1, sizeof *child);
+    if (!child) return ENOMEM;
+    int error = ENOENT;
+    Application *item = &child->item;
+    for (size_t i = 0; i < application_count && error == ENOENT; ++i) {
+        size_t prefix = strlen(applications[i].bundle);
+        if (strncmp(applications[i].bundle, request->bundle, prefix) || request->bundle[prefix] != '.') continue;
+        error = catalog_resolve_extension(&applications[i], request->bundle, item);
+    }
+    if (!error) {
+        char home[PATH_MAX], fixed[PATH_MAX], tmp[PATH_MAX];
+        char name[RB_LAUNCH_PAYLOAD_MAX + 32], identity[RB_LAUNCH_PAYLOAD_MAX + 32];
+        snprintf(name, sizeof name, "XPC_SERVICE_NAME=%s", item->bundle);
+        snprintf(identity, sizeof identity, "__CFBundleIdentifier=%s", item->bundle);
+        char *extra[] = {name, identity, "XPC_FLAGS=0x1"};
+        char **env = application_environment(item->home, home, fixed, tmp, extra, 3);
+        char *args[] = {item->app, NULL};
+        error = env ? spawn_managed(&item->pid, args, env, g_manager_port, app_persona) : ENOMEM;
+        free(env);
+    }
+    if (error) {
+        catalog_release_extension(item);
+        free(child);
+        return error;
+    }
+    snprintf(child->names[0], sizeof child->names[0], "%s.apple-extension-service", item->bundle);
+    snprintf(child->names[1], sizeof child->names[1], "%s.viewservice", item->bundle);
+    for (size_t i = 0; i < 3; ++i) {
+        bootstrap_register(&child->services[i], i ? child->names[i-1] : item->bundle, item->app, NULL, true);
+        child->services[i].pid = item->pid;
+    }
+    snprintf(child->view_alias, sizeof child->view_alias, "runtime.viewservice.%d", item->pid);
+    child->services[2].lookup_alias = child->view_alias;
+    child->host = request->pid;
+    for (size_t i = 0; i < application_count; ++i)
+        if (applications[i].pid == child->host)
+            strlcpy(child->host_bundle, applications[i].bundle, sizeof child->host_bundle);
+    child->next = extensions;
+    extensions = child;
+    request->pid = item->pid;
+    rb_started(RB_DAEMON, item->pid);
+    fprintf(stderr, "RuntimeManager extension=%s host=%d pid=%d\n", item->bundle, child->host, item->pid);
+    return 0;
+}
+
+static void reap_extensions(pid_t host) {
+    ExtensionChild **next = &extensions;
+    while (*next) {
+        ExtensionChild *child = *next;
+        int status = 0;
+        if (host < 0 || (host > 0 && host == child->host)) status = stop_child(child->item.pid);
+        else if (!wait_child(child->item.pid, &status, WNOHANG)) {
+            next = &child->next;
+            continue;
+        }
+        rb_exited(child->item.pid, status);
+        *next = child->next;
+        for (size_t i = 0; i < 3; ++i) bootstrap_reset(&child->services[i]);
+        catalog_release_extension(&child->item);
+        free(child);
+    }
+}
+
 int runtime_terminate(pid_t pid) {
     if (pid <= 0) return ESRCH;
     if (desktop.pid == pid) return rb_request_termination(pid);
@@ -717,7 +805,7 @@ static void handle_native(NativeMessage *message, mach_msg_size_t capacity,
     }
     if (audit) rb_identify_service(audit->msgh_audit);
     int id = message->header.msgh_id;
-    if (id == RB_SYNC_CATALOG) {
+    if (id == RB_SYNC_CATALOG || id == RB_LAUNCH_EXTENSION) {
         RBMessage *request = (RBMessage *)message;
         if (message->header.msgh_size != sizeof *request ||
                 (message->header.msgh_bits & MACH_MSGH_BITS_COMPLEX) ||
@@ -727,13 +815,20 @@ static void handle_native(NativeMessage *message, mach_msg_size_t capacity,
         }
         bool authorized = false;
         pid_t caller = audit ? (pid_t)audit->msgh_audit.val[5] : 0;
+        const char *authority = id == RB_LAUNCH_EXTENSION ? "com.apple.runningboard" : RB_SCENE_SERVICE;
         for (size_t i = 0; i < count; ++i)
-            if (caller > 0 && services[i].pid == caller && !strcmp(services[i].name, RB_SCENE_SERVICE))
+            if (caller > 0 && services[i].pid == caller && !strcmp(services[i].name, authority))
                 authorized = true;
         RBRecord key = request->record;
         mach_port_t reply = message->header.msgh_remote_port;
         message->header.msgh_remote_port = MACH_PORT_NULL;
         mach_msg_destroy(&message->header);
+        if (id == RB_LAUNCH_EXTENSION) {
+            int result = !authorized ? EPERM : !memchr(key.bundle, 0, sizeof key.bundle) ? EINVAL :
+                launch_extension(&key);
+            catalog_reply(reply, &key, result);
+            return;
+        }
         int error = !authorized || key.role != RB_HOST ? EPERM :
             !memchr(key.bundle, 0, sizeof key.bundle) ? EINVAL : start_catalog_sync(&key, reply);
         if (error) catalog_reply(reply, &key, error);
@@ -765,9 +860,35 @@ static void handle_native(NativeMessage *message, mach_msg_size_t capacity,
                     break;
                 }
             }
+            for (ExtensionChild *child = extensions; !endpoint_pid && child; child = child->next) {
+                for (size_t i = 0; i < 3; ++i) {
+                    Service *service = &child->services[i];
+                    if (service->checked_in && service->port == endpoint) endpoint_pid = service->pid;
+                }
+            }
         }
         rb_handle(&message->header, audit ? (pid_t)audit->msgh_audit.val[5] : 0, endpoint_pid);
         return;
+    }
+    for (ExtensionChild *child = extensions; audit && child; child = child->next) {
+        pid_t caller = (pid_t)audit->msgh_audit.val[5];
+        if (caller != child->host && caller != child->item.pid) {
+            Service lookup = {.name = child->view_alias, .pid = child->item.pid};
+            if (!bootstrap_extension_request(message, &lookup, caller, caller)) continue;
+            for (size_t i = 0; i < count; ++i) {
+                if (services[i].pid != caller || strcmp(services[i].name, "com.apple.runningboard")) continue;
+                bootstrap_dispatch(message, audit, &child->services[2], 1, manager, activate_service);
+                return;
+            }
+            continue;
+        }
+        if (bootstrap_extension_attributes(message, child->services, child->item.version,
+                                            child->host, child->host_bundle, caller)) return;
+        for (size_t i = 0; i < 3; ++i) {
+            if (!bootstrap_extension_request(message, &child->services[i], child->host, caller)) continue;
+            bootstrap_dispatch(message, audit, &child->services[i], 1, manager, activate_service);
+            return;
+        }
     }
     bootstrap_dispatch(message, audit, services, count, manager, activate_service);
 }
@@ -935,6 +1056,7 @@ static int run_manager(Service *services, size_t count, char **probe, const char
     for (;;) {
         if (probe && wait_child(probe_pid, &status, WNOHANG) == probe_pid) break;
         bool alive = false;
+        reap_extensions(0);
         for (size_t i = 0; i <= application_count; ++i) {
             Application *item = i == application_count ? &desktop : &applications[i];
             if (!item->pid) continue;
@@ -949,6 +1071,7 @@ static int run_manager(Service *services, size_t count, char **probe, const char
                 status = child_status;
                 stopping = true;
             }
+            reap_extensions(item->pid);
             rb_exited(item->pid, exited > 0 ? child_status : 1 << 8);
             for (size_t j = 0; j < count; ++j) {
                 const FirmwareJob *job = service_job(&services[j]);
@@ -1011,6 +1134,7 @@ static int run_manager(Service *services, size_t count, char **probe, const char
         }
         handle_native(message, capacity, services, count, manager);
     }
+    reap_extensions(-1);
     if (catalog_sync.pid) { stop_child(catalog_sync.pid); finish_catalog_sync(ECANCELED); }
     for (size_t i = 0; i <= application_count; ++i) {
         Application *item = i == application_count ? &desktop : &applications[i];
@@ -1125,9 +1249,11 @@ int main(int argc, char **argv) {
         if (!strcmp(job->label, "com.apple.mobile.usermanagerd")) user_manager = true;
         for (size_t j = 0; j < job->service_count; ++j) {
             FirmwareService *name = &job->services[j];
-            bootstrap_register(&registry[registry_count++], name->name, job->program, job, name->reset_at_close);
+            Service *service = &registry[registry_count++];
+            bootstrap_register(service, name->name, job->program, job, name->reset_at_close);
+            service->supervised = job->supervised;
             if (!strcmp(name->name, "com.apple.frontboard.systemappservices"))
-                registry[registry_count-1].lookup_alias = "com.apple.UIKit.KeyboardManagement.hosted";
+                service->lookup_alias = "com.apple.UIKit.KeyboardManagement.hosted";
         }
     }
     if (user_manager) status = initialize_user();

@@ -4,6 +4,22 @@
 
 业务消息及启动超时使用 XPC listener 的独立串行队列。宿主串行调用启停接口。停止时取消连接及待完成请求、清理业务状态；再次启动创建新 listener 并重新 check-in。同一进程的其他连接仍在使用时，单个连接断开只取消该连接的待完成请求。
 
+## 硬件权限与执行资格
+
+安装器从主应用 Info.plist 读取用途声明。Android 授权由同一工作区共享。[权限服务](../permissions/service.m) 按 XPC 对端 PID 读取调用方用途声明。RuntimeBoard 按目标 PID 检查声明，RuntimeManager 检查目标代次和 UIBackgroundModes。
+
+| BKS 原因 | 用途声明 | 后台模式 | 当前宿主条件 |
+| --- | --- | --- | --- |
+| 5 蓝牙 | NSBluetoothAlwaysUsageDescription 或 NSBluetoothPeripheralUsageDescription | bluetooth-central 或 bluetooth-peripheral | 已授权蓝牙连接且适配器已开启 |
+| 19 运动 | NSMotionUsageDescription | workout-processing | 身体活动授权 |
+| 23 录音 | NSMicrophoneUsageDescription | audio | 麦克风授权 |
+
+AndroidLocationBridge 通过 hl-location 的状态消息发布 `bluetoothAvailable`、`motionAuthorized` 和 `microphoneAuthorized`。权限、AppOps、蓝牙开关变化及硬件通道断开时，RuntimeBoard 在监听队列撤销失效的令牌，并向原持有者发送断言失效通知。重新授权后由客户端重新申请。其他原因独立计时。配件断开由 PID 1 根据 RB_DEVICE 撤销原因 3。
+
+原生 TCC 的麦克风和运动查询使用 `do_not_cache` 回复。授权变化时分别发布对应的 Darwin 通知，同一进程再次查询时读取最新硬件状态。麦克风调用同时返回原生授权值和布尔结果。audiomxd 代应用预检时，按随请求提供的审核令牌核对目标进程的用途说明。
+
+以上资格受执行期限约束。录音资格不启动音频采集，蓝牙开关也不代表已有外设连接。
+
 ## 进程信息查询
 
 `lookupProcessName:error:` 接受 PID 或原生 RBSProcessIdentifier，返回存活进程的可执行文件名。`infoPlistResultForInstance:forKeys:error:` 核对 RBSProcessInstance 后按键读取应用包中的 Info.plist，用 RBSProcessInfoPlistResult 返回请求的字段。音频会话服务由此取得 UIBackgroundModes。查询本身不产生运行断言。

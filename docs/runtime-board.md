@@ -57,13 +57,87 @@ BoardProbe 1.2 在两次标准 APK 覆盖安装后均由首页启动。日志显
 
 Android 设置授予过定位权限后，定位桥保留已授权过的记录。工作区重建时重新读取系统权限，撤权后返回拒绝状态。只保留大致位置时解除 GNSS 状态和测量回调，保留系统允许的位置更新。
 
-硬件通道重连时，LocationService 等待新授权快照后恢复订阅。RuntimeServices 整个进程重建时，旧 XPC 连接及其需求已失效，必须由原生客户端重新登记并提交需求。按[后台执行资格与定位订阅](testing.md#后台执行资格与定位订阅)分别核对两条路径。
+硬件通道重连时，LocationService 等待新授权快照后恢复订阅。RuntimeServices 重建时，PID 1 清理旧令牌并收回两个 locationd 端口的接收权。原生 libxpc 会直接向缓存的发送权发起重连，替换端口会使该请求返回 `MACH_SEND_INVALID_DEST`。新宿主领取原端口后，CoreLocation 重新登记并提交需求。按[后台执行资格与定位订阅](testing.md#后台执行资格与定位订阅)分别核对两条路径。
+
+K70 在 Android 设置撤权时，系统以 `PERMISSION CHANGE` 结束 Host 10142。Guest 15（代次 11）累计 209 批回调，未观察到令牌 5 的显式撤销。恢复精确和大致位置权限后从首页重新打开，Host 13093、Guest 14（代次 10）获得令牌 3，返回 Android 桌面 61.57 秒收到 80 次回调。停止定位后令牌撤销，硬件订阅及前台服务的 location 类型消失。这条路径验证新工作区恢复。
+
+K70 标准 Debug APK 上，BoardProbe 1.5 只调用一次 `startUpdatingLocation`。连续两次单独终止 RuntimeServices，应用 PID 15、代次 11、场景和 CLLocationManager 均保持不变。两轮新宿主都领取两个端口，收到原客户端的 `open`、`registered` 和后台定位需求。
+
+| 服务 PID | 定位令牌 | 启动通知时回调数 | 通知后首次回调数 | 释放原因 |
+| --- | --- | ---: | ---: | --- |
+| 3 | 3 | — | 1 | 服务退出 |
+| 16 | 1 | 18 | 19 | 服务退出 |
+| 17 | 1 | 38 | 39 | 用户停止定位 |
+
+新宿主可复用相同令牌编号，核对时要结合 `holder` 和 `start_ms`。第 56 次回调后停止定位，Android 的 4 条定位和 GNSS 请求全部释放，前台服务类型从 `0x40000008` 回到 `0x40000000`。
+
+### K70 硬件授权与断言回收
+
+标准 Debug APK 通过首页安装 BoardProbe 1.6。探针在同一进程（PID 14、代次 10）分三轮申请原生断言，每轮持有 20 秒。Android 已授予使用期间的麦克风、身体活动和蓝牙连接权限。无外接配件，原因 3 返回 ENOTCONN。
+
+| 操作 | 有效令牌数 | 原生客户端结果 |
+| --- | ---: | --- |
+| 首轮申请 | 9 | 原因 4、5、7、8、9、12、13、19、23 申请成功 |
+| 依次限制麦克风、身体活动、蓝牙连接的 UID AppOps | 8 → 7 → 6 | 原因 23、19、5 各收到一次失效通知 |
+| 恢复权限，等待主动释放 | 6 → 0 | 已失效的断言不自动恢复 |
+| 三项均受限时再次申请 | 6 | 5、19、23 均被拒绝，其他六项可申请并释放 |
+| 恢复权限后再次申请并释放 | 9 → 0 | 三项均可重新申请 |
+
+原生 TCC 对麦克风和运动的三轮查询均为允许、拒绝、允许。硬件受限时，短任务、后台界面、跨应用音频、远程视图、通话和扩展的执行期限保持独立。宿主回归另覆盖配件断开和硬件通道断开。
+
+### K70 运动、录音与本机语音
+
+标准 Debug APK 通过首页导入 BoardProbe，测试日志在本机 `build/rb-followup/step6/sessions/`。音频使用 K70 麦克风，保留计数，不保存音频。
+
+| 会话 | 实测结果 | 证据 |
+| --- | --- | --- |
+| 原生运动采集 | 加速度、陀螺仪、磁力计、设备运动分别收到 39、39、38、37 次回调，停止后均为零，管理器和原因 19 断言释放 | motion.log |
+| AVAudioSession Record | 48 kHz 单声道，278400 帧，263074 帧非零。原因 23 和 audiomxd 持有的音频断言均回收 | status8-end.log |
+| 录音期间返回桌面 | 获得 283200 帧，267937 帧非零。前台服务类型从 0x40000080 回到 0x40000000 | micbg-live.fgs、micbg-end.log、micbg-end.fgs |
+| 录音中限制 AppOps | Android 录制约 2.74 秒后停止，应用仍在运行，令牌 9 和麦克风前台类型回收。测试后恢复 foreground | beforeDeny、duringDeny、afterDeny 各阶段日志 |
+| 本机语音回环 | PlayAndRecord 默认模式下，两端各收发 59 个媒体包，发送错误 0，控制消息和结束消息均双向到达，令牌 5、6 回收 | call8-end.log |
+
+### K70 分享扩展和远程视图
+
+首页安装 BoardProbe 1.14，宿主 PID 16、代次 12。原生 pkd 经 RuntimeBoard 启动 BoardShare.appex，PID 18、代次 14。扩展首次握手和宿主连接共用同一视图端口。UIKit 的 `ViewService-ExtensionSession` 归入远程视图执行资格，计入宿主代次，保留扩展作为断言目标。
+
+两次请求中，扩展均读到一个输入项，宿主均展示 `SLRemoteComposeViewController`。第二次在远程视图上按 Home，再返回原任务。两次点击扩展内按钮后，宿主收到相同请求 ID 的完成回调，扩展记录 `expired=0`。13 个扩展令牌全部撤销，9 个远程视图令牌中 8 个撤销、1 个到期。结束宿主后，PID 1 回收扩展进程。
+
+同目录证据为 `view22.png`、`receipt22.log`、`home22.log`、`resume22.png`、`done22.log` 和 `close22.log`。
+
+### K70 单机复测
+
+13:29:22 安装的标准 Debug APK（1.0，版本号 1）与 BoardProbe 1.14 完成同轮复测。按原因、目标 PID、代次、持有者和令牌对照 `closed23.log`，31 次申请均有对应撤销。宿主和扩展退出后无残留令牌。
+
+| 项目 | 结果 | 证据 |
+| --- | --- | --- |
+| 分享 | PID 18 接收一项输入，PID 16 展示并收到匹配请求的完成回调 | view23.png、receipt23.log |
+| 运动 | 加速度、陀螺仪、磁力计、设备运动回调 37、37、37、35 次，停止后均为零 | motion23-end.log |
+| 录音 | 前台 278400 帧，后台 283200 帧，结束后麦克风服务类型移除 | mic23-end.log、bg23.fgs、bg23-end.log、bg23-end.fgs |
+| 语音 | 默认模式本机回环采集 283200 帧，两端各发收 59 包，发送错误 0 | call23-end.log |
+| 权限与执行资格 | 麦克风和运动 TCC 均允许，9 项申请成功并释放。未连接配件时原因 3 返回 ENOTCONN | grants23.log、released23.log |
+
+### 主空间 K70 集成复验
+
+主空间以同版 24B156 [固件输入](dependencies.md)构建 Debug 和 Release。K70 于 2026-12-25 13:46:54 覆盖安装 Debug 1.0（版本号 1），首页升级 BoardProbe 至 1.15。本机证据目录为 `build/board-step6-integration/`。使用该目录中的固件副本可复现构建。
+
+```sh
+./gradlew --offline -PruntimeFirmwareRoot="$PWD/build/board-step6-integration/firmware" :app:assembleDebug :app:assembleRelease
+```
+
+| 组合 | 验收结果 | 证据 |
+| --- | --- | --- |
+| 定位连续重连 | 服务 PID 3 → 17 → 18，应用 PID 16、代次 12 和同一 CLLocationManager 保持不变。只调用一次开始更新，通知后的回调计数从 50 增至 51、70 增至 71 | loc0.log、locA.log、locB.log |
+| 定位与麦克风 | 并行时前台类型为 0x40000088，停止定位后为 0x40000080，录音结束后为 0x40000000。录音收到 278400 帧，其中 265069 帧非零 | both.fgs、mic-only.fgs、mic-end.fgs、mic-end.log |
+| 远程分享 | PID 22 展示一个输入项，点击后宿主收到同请求完成通知，扩展端 expired=0。结束宿主后两进程退出 | view.png、receipt.log、closed.log |
+| 运动与本机语音 | 四路运动停止后无回调，管理器与断言释放。语音回环两端各发收 59 包，无发送错误 | motion-end.log、call-end.log |
+| 权限联动 | 依次限制麦克风、运动、蓝牙后，有效令牌 9 → 8 → 7 → 6。恢复权限并释放后归零，重新申请 9 项后再次全部释放 | tokens.txt、initial.ops、restored.ops、final.log |
+| DNS 和 Trust | 客户端 A、B 在服务 PID 18 和 24 两轮均报告零失败 | services-restart.log |
+| 输入焦点 | TextProbe PID 25、代次 21。服务从 24 重建至 26，原框继续输入得到 12。结束编辑后重建至 27，键盘保持收起 | first-1.png、input-restored.png、first-12.png、input-ended.png、ended.log |
 
 ### 已知限制
 
-重建 RuntimeServices 时，PID 1 回收定位令牌，Android 释放定位前台服务类型。K70 上新宿主 PID 16 已领取两个 locationd 端口。原应用 PID 14 的 RunningBoard 断言仍能收发，CoreLocation 未重新登记，停止再开始定位也未获得新令牌。重启该应用后 PID 17 能重新登记并取得令牌。需要继续跟踪原生 CoreLocation 连接中断与重新登记事件。
-
-CPU 上限支持 100 毫秒窗口和默认违规策略。最低 CPU 保障尚未实现。录音缺少麦克风授权链路，当前拒绝录音断言。配件、蓝牙、运动和通话的真实会话需要分别验收。预读成功仅表示内核接受建议，不能据此判断首帧加速。
+CPU 上限支持 100 毫秒窗口和默认违规策略。最低 CPU 保障尚未实现。[硬件权限与执行资格](../guest/runtime-services/board/README.md#硬件权限与执行资格)已接入麦克风授权与输入。当前数字输出不支持 VoiceChat 模式，默认模式的本机回环未覆盖蜂窝电话。分享回调的返回项为 nil，仅验证完成通知和执行资格回收。真实配件和蓝牙外设仍需验收。预读成功仅表示内核接受建议，不能据此判断首帧加速。
 
 ## 谁负责做决定
 

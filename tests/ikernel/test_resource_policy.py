@@ -8,6 +8,42 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class ResourcePolicyTest(unittest.TestCase):
+    def test_launchservices_system_store_scope(self):
+        source = (ROOT / 'app/src/main/cpp/kernel/proc.cpp').read_text()
+        begin = source.index('bool sandboxed(int32_t pid)')
+        end = source.index('void set_sandbox_bypass(', begin)
+        harness = r'''
+#include <cassert>
+#include <cstdint>
+#include <cstring>
+struct Proc { const char *path; bool sandboxed; int lock; };
+Proc reader{"/usr/libexec/lsd", true}, target{"/usr/libexec/pkd", true}, *g=&reader;
+namespace identity { bool mobile=true; bool phone() { return mobile; } }
+namespace shm { struct Hold { explicit Hold(int) {} }; }
+Proc& self() { return reader; }
+Proc* by_pid(int pid) { return pid == 1 ? &target : nullptr; }
+'''
+        checks = r'''
+int main() {
+  assert(!sandboxed(1));
+  identity::mobile=false;
+  assert(sandboxed(1));
+  identity::mobile=true;
+  target.path="/usr/libexec/locationd";
+  assert(!sandboxed(1));
+  target.path="/private/var/containers/Bundle/Application/App.app/pkd";
+  assert(sandboxed(1));
+  target.path=reader.path="/usr/libexec/pkd";
+  assert(sandboxed(1));
+}
+'''
+        with tempfile.TemporaryDirectory() as temp:
+            cpp = Path(temp) / 'store.cpp'
+            binary = Path(temp) / 'store'
+            cpp.write_text(harness + source[begin:end] + checks)
+            subprocess.run(['c++', '-std=c++17', str(cpp), '-o', str(binary)], check=True)
+            subprocess.run([str(binary)], check=True)
+
     def test_pressure_releases_expired_protection_and_keeps_system_services(self):
         source = (ROOT / 'app/src/main/cpp/kernel/proc.cpp').read_text()
         begin = source.index('int resource_shed_tier(')

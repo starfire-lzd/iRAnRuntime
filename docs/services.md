@@ -17,9 +17,9 @@
 | [RuntimeManager](../guest/runtime-manager/main.c) | Guest 自研，创建进程并管理服务 | 注册 Bootstrap 服务，处理按需启动和退出 |
 | [RuntimeServices](../guest/runtime-services/) | 自研服务宿主 | DNS、Trust、RuntimeBoard、MobileGestalt 各自接收 XPC 请求，配对提示和配件传输按设备状态启停 |
 | [TextInputService](../guest/runtime-services/text-input/README.md) | RuntimeServices 内的文本输入子服务 | 使用固件 RTIInputSystemService 监听 com.apple.remote-text-editing-legacy。通过 RuntimeBoard 与 RuntimeSceneHost 确认编辑目标，经 HostLink 交换编辑状态。按屏向 RuntimeSceneHost 登记编辑焦点，重建后通知场景恢复，换屏或面板断开时废弃旧编辑编号和待发操作，删除前清除旧拼写标注，通过 RTI 将组合与确认交给 UIKit |
-| [运动权限](../guest/runtime-services/permissions/service.m) | RuntimeServices 内的 com.apple.tccd 服务 | 处理 kTCCServiceMotion 的授权预检和请求，核对调用方用途声明与 Android 身体活动权限 |
+| [硬件权限](../guest/runtime-services/permissions/service.m) | RuntimeServices 内的 com.apple.tccd 服务 | 处理 kTCCServiceMotion 和 kTCCServiceMicrophone 的授权预检和请求，核对调用方用途声明与 Android 权限。RuntimeBoard 按硬件状态撤销受影响的执行资格 |
 | [MotionService](../guest/runtime-services/motion/README.md) | RuntimeServices 内的运动子服务 | 接收面板采样间隔，向 IOHID 提供运动和气压数据。ikernel 按 TYPE_PRESSURE 调整 24B156 的气压能力位，原生 CMAltimeter 计算相对高度。罗盘校准查询归 LocationService |
-| [LocationService](../guest/runtime-services/location/README.md) | RuntimeServices 内的定位、航向与[磁场校准](../guest/runtime-services/location/README.md#罗盘校准)子服务 | 缺少 CPAS 时回复错误 103，实时偏置另行查询。原生 CoreLocation 通过 registration 和 synchronous 两个端口访问同一份[定位记录](../guest/runtime-services/location/README.md#定位记录)，AndroidLocationBridge 由 RuntimeService 持有，硬件重连后按当前授权恢复订阅。使用独立 [LocationTrace](analysis/locationd/10-device.md) 对照回调、缓存和授权事件 |
+| [LocationService](../guest/runtime-services/location/README.md) | RuntimeServices 内的定位、航向与[磁场校准](../guest/runtime-services/location/README.md#罗盘校准)子服务 | 缺少 CPAS 时回复错误 103，实时偏置另行查询。原生 CoreLocation 通过 registration 和 synchronous 两个端口访问同一份[定位记录](../guest/runtime-services/location/README.md#定位记录)，受监督宿主重建时 Bootstrap 保留两个端口，AndroidLocationBridge 由 RuntimeService 持有，硬件重连后按当前授权恢复订阅。使用独立 [LocationTrace](analysis/locationd/10-device.md) 对照回调、缓存和授权事件 |
 | [Guest XPC](../guest/xpc/) | Guest 静态库 | RuntimeManager 链接 Bootstrap，RuntimeServices 链接 Listener；NSXPC 服务使用 Foundation 接口 |
 | AppManager、IpaArchive | Android 应用目录与 IPA 处理 | 首页通过 ContentResolver 复制 IPA，Host 进程内解析、解压并创建容器元数据，通过 RuntimeControl 同步原生注册 |
 | [RuntimeInstaller](../guest/runtime-manager/register-applications.m) | Guest 自研，导入应用记录 | 读取普通应用目录，通过原生 LaunchServices 登记、撤销并查询 |
@@ -29,7 +29,9 @@
 | [RuntimeSceneHost](../guest/runtime-scene-host/main.m) | Guest 自研，工作区与图层协调 | 按显示器管理场景和可见性，保留后台窗口，按 renderID 恢复正文图层并核对渲染结果，登记键盘工作区，输入服务重建后恢复前台编辑场景，向 FrontBoard 请求应用退出，按进程代次清理图层 |
 | backboardd | Guest 原生，显示和输入 | 通过 IOKit、HID 和图形桥接访问宿主设备 |
 | configd、wifid | Guest 原生，网络配置与无线状态 | [网络设备与路径](network.md) |
-| audiomxd、mediaremoted、mediaplaybackd | Guest 原生，按需启动，管理音频会话和播放，独立于车载连接 | audiomxd 加载同版固件的 [VirtualAudio.plugin](dependencies.md#原生虚拟音频设备) 和 [音频输出插件](../guest/runtime-audio/)，通过 /dev/idroid-audio 向 RuntimeService 持有的 [AudioLink](hostlink.md#音频输出) 交付 PCM。AudioLink 记录首个非静音帧播放时的 Android 路由和音轨释放，应用端口由原生 AVAudioSession 查询 |
+| com.apple.systemstatusd | Guest 原生，按需启动 | 接收 audiomxd 的麦克风使用归属和系统状态请求 |
+| com.apple.pluginkit.pkd | Guest 原生，按需以 mobile 身份启动 | RuntimeInstaller 登记应用内 PlugIns，pkd 依赖同版 PlugInKitDaemon 和扩展点声明。RuntimeBoard 核对启动者，PID 1 管理[扩展子进程](../guest/runtime-manager/README.md)和按宿主隔离的服务端口 |
+| audiomxd、mediaremoted、mediaplaybackd | Guest 原生，按需启动，管理音频会话和播放，独立于车载连接 | audiomxd 加载同版固件的 [VirtualAudio.plugin](dependencies.md#原生虚拟音频设备) 和 [音频输入输出插件](../guest/runtime-audio/)，通过 /dev/idroid-audio 向 RuntimeService 持有的 [AudioLink](hostlink.md#音频输出) 交付 PCM。AudioLink 记录首个非静音帧播放时的 Android 路由和音轨释放，应用端口由原生 AVAudioSession 查询。MicrophoneLink 按 HAL 读请求启停 AudioRecord |
 | [视频服务](video-service.md) | 隔离 Guest 的 `runtime-services --video` 独立接收编码、视频解码和图片解码首包 | [探针声明](../tests/video/provider.plist) 由 RuntimeManager 按需激活。正式远程会话待接入 |
 | H264H7.videoencoder | Guest 系统插件，向 VideoToolbox 注册 `ftvc` 显示编码器及通用 `avc1`、`hvc1` 编码器 | [视频编码](../guest/runtime-video/README.md)，通过 `/dev/idroid-video-encoder`、`avc.sock` 和 VideoEncoderLink 使用 Android MediaCodec |
 | carkitd、airplayd | Guest 原生，车载连接和投屏 | [车载专项说明](carplay-runtime.md)，依赖实际连接和媒体通道 |

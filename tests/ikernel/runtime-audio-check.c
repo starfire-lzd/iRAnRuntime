@@ -2,22 +2,47 @@
 #define open test_open
 #define close test_close
 #define write test_write
+#define read test_read
 #include "../../guest/runtime-audio/plugin.c"
 #undef open
 #undef close
 #undef write
+#undef read
 #include <assert.h>
 #include <math.h>
-static unsigned opens, closes, writes, headers;
+static unsigned opens, closes, writes, headers, requests, stops, input_closes;
 static Boolean needs_header;
+ssize_t test_read(int fd, void *data, size_t bytes) {
+    assert(fd == 101 && bytes >= 4);
+    if (requests > 1) { errno = EAGAIN; return -1; }
+    int16_t *values = data;
+    values[0] = -32768; values[1] = 8192;
+    return 4;
+}
 int test_open(const char *path, int flags, ...) {
+    if (!strcmp(path, "/dev/idroid-mic-pcm")) {
+        assert(flags == (O_RDONLY | O_NONBLOCK | O_CLOEXEC)); return 101;
+    }
+    if (!strcmp(path, "/dev/idroid-mic-demand")) {
+        assert(flags == (O_RDWR | O_NONBLOCK | O_CLOEXEC)); return 102;
+    }
     assert(!strcmp(path, "/dev/idroid-audio"));
     assert(opens == closes);
     needs_header = true;
     ++opens; return 99;
 }
-int test_close(int fd) { assert(fd == 99); ++closes; return 0; }
+int test_close(int fd) {
+    if (fd == 101 || fd == 102) ++input_closes;
+    else { assert(fd == 99); ++closes; }
+    return 0;
+}
 ssize_t test_write(int fd, const void *data, size_t bytes) {
+    if (fd == 102) {
+        assert(bytes == 1);
+        if (*(char *)data == '1') ++requests;
+        else { assert(*(char *)data == '0'); ++stops; }
+        return 1;
+    }
     assert(fd == 99);
     if (needs_header) {
         HL_AudioHeader header;
@@ -44,10 +69,10 @@ int main(void) {
     assert(initialize(driver, NULL) == 0);
     AudioObjectPropertyAddress address = {kAudioPlugInPropertyDeviceList, kAudioObjectPropertyScopeGlobal, 0};
     AudioObjectID object = 0; UInt32 bytes = 0;
-    AudioObjectID ids[2];
+    AudioObjectID ids[3];
     assert(size(driver, 1, 0, &address, 0, NULL, &bytes) == 0 && bytes == sizeof ids);
     assert(get(driver, 1, 0, &address, 0, NULL, sizeof ids, &bytes, ids) == 0);
-    assert(ids[0] == NullDevice && ids[1] == Device);
+    assert(ids[0] == NullDevice && ids[1] == Device && ids[2] == Microphone);
     address.mSelector = kAudioDevicePropertyTransportType;
     UInt32 transport;
     assert(get(driver, NullDevice, 0, &address, 0, NULL, sizeof transport, &bytes, &transport) == 0 && transport == 'null');
@@ -125,6 +150,30 @@ int main(void) {
     assert(io(driver, Device, Stream, 4, kAudioServerPlugInIOOperationWriteMix, 512, NULL, samples, NULL) == 0 && writes == 4);
     assert(stop(driver, Device, 4) == 0 && closes == 2);
     check_running(Device, 0);
+    assert(!requests && !stops);
+    address.mSelector = kAudioDevicePropertyStreams;
+    assert(!size(driver, Microphone, 0, &address, 0, NULL, &bytes) && !bytes);
+    address.mScope = kAudioObjectPropertyScopeInput;
+    assert(!get(driver, Microphone, 0, &address, 0, NULL, sizeof object, &bytes, &object) && object == InputStream);
+    address.mSelector = kAudioObjectPropertyControlList;
+    assert(!get(driver, Microphone, 0, &address, 0, NULL, sizeof object, &bytes, &object) && object == InputSource);
+    address.mSelector = kAudioControlPropertyScope;
+    assert(!get(driver, InputSource, 0, &address, 0, NULL, sizeof object, &bytes, &object) &&
+        object == kAudioObjectPropertyScopeInput);
+    address.mSelector = kAudioSelectorControlPropertyCurrentItem;
+    assert(!get(driver, InputSource, 0, &address, 0, NULL, sizeof object, &bytes, &object) && object == 'imic');
+    address.mSelector = kAudioDevicePropertyDeviceUID;
+    assert(!get(driver, Microphone, 0, &address, 0, NULL, sizeof uid, &bytes, &uid));
+    assert(CFEqual(uid, CFSTR("DigitalMic")));
+    CFRelease(uid);
+    assert(!will(driver, Microphone, 1, kAudioServerPlugInIOOperationReadInput, &supported, &in_place) && supported);
+    assert(!start(driver, Microphone, 1) && !start(driver, Microphone, 2) && !requests);
+    assert(!io(driver, Microphone, InputStream, 1, kAudioServerPlugInIOOperationReadInput, 2, NULL, samples, NULL));
+    assert(samples[0] == -1 && samples[1] == -1 && samples[3] == -1 && samples[4] == .25f && samples[7] == .25f);
+    assert(!io(driver, Microphone, InputStream, 2, kAudioServerPlugInIOOperationReadInput, 2, NULL, samples, NULL));
+    assert(!samples[0] && !samples[3] && requests == 2);
+    assert(!stop(driver, Microphone, 1) && !stops);
+    assert(!stop(driver, Microphone, 2) && stops == 1 && input_closes == 2);
     puts("RuntimeAudio HAL properties, clock and PCM IO passed");
     return 0;
 }

@@ -42,6 +42,8 @@ int runtime_location_source_start(dispatch_queue_t queue, void (^event)(NSDictio
     (void)queue; (void)event; return 0;
 }
 void runtime_location_source_stop(void) {}
+static NSDictionary *hardwareState;
+void runtime_permissions_update(NSDictionary *state) { hardwareState = state; }
 void runtime_location_source_update(bool location, bool heading, bool background) {
     collecting = location; backgroundDemand = background; (void)heading;
 }
@@ -79,7 +81,9 @@ int main(void) {
         updateDemand(enabled);
         assert(activeLocation > firstToken);
         revokeError = EIO;
-        updateDemand(@{@"connected": @NO});
+        NSDictionary *offline = @{@"kind": @1, @"connected": @NO};
+        sourceEvent(offline);
+        assert(hardwareState == offline);
         assert(!collecting && assertions.count);
         revokeError = 0;
         updateDemand(@{@"connected": @NO});

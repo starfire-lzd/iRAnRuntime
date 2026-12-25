@@ -405,6 +405,11 @@ public final class RuntimeHomeActivity extends Activity {
             permissions.add(Manifest.permission.ACTIVITY_RECOGNITION);
             labels.add("身体活动");
         }
+        if (info.optBoolean("microphone") &&
+                checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            permissions.add(Manifest.permission.RECORD_AUDIO);
+            labels.add("麦克风");
+        }
         if (info.optBoolean("bluetooth") &&
                 checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
             permissions.add(Manifest.permission.BLUETOOTH_CONNECT);

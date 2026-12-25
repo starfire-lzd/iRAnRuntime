@@ -13,7 +13,7 @@ static int hostState = RB_RUNNING;
 static NSMutableArray *timeouts;
 static dispatch_queue_t timeoutQueue;
 static int testRBCall(int op, RBRecord *record, mach_port_t events) {
-    if (op == RB_GRANT || op == RB_REVOKE || op == RB_AUDIO_GRANT) {
+    if (op == RB_GRANT || op == RB_EXTENSION || op == RB_VIEW_SERVICE || op == RB_REVOKE || op == RB_AUDIO_GRANT) {
         operation = op;
         lease = *record;
         record->state = RB_RUNNING;
@@ -484,6 +484,27 @@ int main(void) {
         xpc_dictionary_set_string(message, "rbs_selector", "async_invalidateAssertionWithIdentifier:");
         handleRequest(NULL, message);
         CHECK(operation == RB_REVOKE && executionGrants.count == 0);
+        extensionHosts = [@{@72: @(livePid)} mutableCopy];
+        for (NSNumber *reason in @[@9, @13]) {
+            legacy.reason = reason.intValue;
+            CHECK(!storeGrant(@(livePid), reason, descriptor, 72));
+            CHECK(operation == (legacy.reason == 9 ? RB_VIEW_SERVICE : RB_EXTENSION));
+            CHECK(lease.pid == livePid && lease.state == livePid && lease.generation == 7);
+            CHECK(!revokeExecution(reason) && operation == RB_REVOKE);
+            [grants[@(livePid)] removeObjectForKey:reason];
+        }
+        legacy.reason = 12;
+        CHECK(storeGrant(@(livePid), @"call", descriptor, 72) == EPERM);
+        TestDomain *view = [TestDomain new];
+        view.domain = @"com.apple.uikit";
+        view.name = @"ViewService-ExtensionSession";
+        descriptor.attributes = @[view];
+        CHECK(!storeGrant(@(livePid), @"view", descriptor, 72));
+        CHECK(operation == RB_VIEW_SERVICE && lease.pid == livePid);
+        CHECK(!revokeExecution(@"view") && operation == RB_REVOKE);
+        [grants[@(livePid)] removeObjectForKey:@"view"];
+        [extensionHosts removeAllObjects];
+        legacy.reason = 4;
         TestDomain *playback = [TestDomain new];
         playback.domain = @"com.apple.mediaexperience";
         playback.name = @"MediaPlayback";

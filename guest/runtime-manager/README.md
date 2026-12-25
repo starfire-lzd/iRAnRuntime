@@ -27,4 +27,6 @@ RuntimeSceneHost 在控制连接建立及安装、更新、卸载后发送 `RB_S
 
 PID 1 保留未变应用的 PID，RuntimeBoard 中的代次、场景可见性和运行断言保持有效；仍存活的应用不能替换或删除。同步期间变更应用不能启动。原生注册由独立 `runtime-installer` 完成，PID 1 继续处理 Bootstrap 和生命周期消息，收割安装器后再发布目录并回复。客户端等待上限为 12 秒，安装器执行上限为 10 秒；注册失败不发布目录。安装器查询 LaunchServices 中对应标识的路径、版本及注销结果并记录日志。待注销列表由 Host 在收到成功回复后清除，Guest 保留文件供失败重试。
 
+全量同步时，安装器向原生 LaunchServices 登记系统框架声明的扩展点。应用和所属 `PlugIns/*.appex` 在同一次安装操作中登记。扩展不占用首页的应用条目。原生 pkd 发现扩展后向 RuntimeBoard 请求启动，RuntimeServices 经 `RB_LAUNCH_EXTENSION`（5239）传递宿主 PID 和扩展标识，PID 1 核对请求来源和存活的宿主，按已登记应用目录解析扩展程序。扩展使用独立的 `Library/PlugIns/<标识>` 数据目录，随宿主退出回收。
+
 正式启动由 Host 首次连接发送全量同步请求；独立 Bundle 探针保留自行启动安装器的入口。

@@ -166,9 +166,13 @@ public final class AndroidLocationBridge implements HostDevice {
     @Override public void start() {
         android.app.AppOpsManager operations = context.getSystemService(android.app.AppOpsManager.class);
         for (String op : new String[]{android.app.AppOpsManager.OPSTR_FINE_LOCATION,
-                android.app.AppOpsManager.OPSTR_COARSE_LOCATION})
+                AppOpsManager.OPSTR_COARSE_LOCATION, AppOpsManager.OPSTR_RECORD_AUDIO,
+                AppOpsManager.permissionToOp(Manifest.permission.ACTIVITY_RECOGNITION),
+                AppOpsManager.permissionToOp(Manifest.permission.BLUETOOTH_CONNECT)})
             operations.startWatchingMode(op, context.getPackageName(), permissionsChanged);
-        context.registerReceiver(providerChanged, new android.content.IntentFilter(LocationManager.MODE_CHANGED_ACTION));
+        android.content.IntentFilter changes = new android.content.IntentFilter(LocationManager.MODE_CHANGED_ACTION);
+        changes.addAction(android.bluetooth.BluetoothAdapter.ACTION_STATE_CHANGED);
+        context.registerReceiver(providerChanged, changes);
         new Thread(this::listen, "Guest location listener").start();
     }
     public static boolean hasBarometer(android.content.Context context) {
@@ -193,6 +197,16 @@ public final class AndroidLocationBridge implements HostDevice {
         return context.getSharedPreferences("location", 0).getBoolean("requested", false)
                 && !permissionPending ? 2 : 0;
     }
+    private boolean bluetoothAvailable() {
+        if (!granted(Manifest.permission.BLUETOOTH_CONNECT)) return false;
+        android.bluetooth.BluetoothManager manager = context.getSystemService(android.bluetooth.BluetoothManager.class);
+        android.bluetooth.BluetoothAdapter adapter = manager == null ? null : manager.getAdapter();
+        try {
+            return adapter != null && adapter.isEnabled();
+        } catch (SecurityException denied) {
+            return false;
+        }
+    }
     private JSONObject state() throws Exception {
         return new JSONObject().put("kind", 1).put("authorization", authorization())
                 .put("enabled", locations.isLocationEnabled())
@@ -201,6 +215,8 @@ public final class AndroidLocationBridge implements HostDevice {
                 .put("compass", rotation != null && field != null)
                 .put("motion", accelerometer != null || gyroscope != null || rotation != null)
                 .put("motionAuthorized", granted(Manifest.permission.ACTIVITY_RECOGNITION))
+                .put("microphoneAuthorized", granted(Manifest.permission.RECORD_AUDIO))
+                .put("bluetoothAvailable", bluetoothAvailable())
                 .put("altimeter", pressure != null)
                 .put("light", light != null);
     }

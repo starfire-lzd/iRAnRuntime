@@ -7,6 +7,7 @@
 @protocol RuntimeApplicationWorkspace <NSObject>
 + (id)defaultWorkspace;
 - (NSArray *)allInstalledApplications;
+- (void)rebuildDatabaseContentForFrameworkAtURL:(NSURL *)url completionHandler:(void (^)(BOOL, NSError *))handler;
 - (BOOL)unregisterApplication:(NSURL *)url;
 - (id)registerContainerizedApplicationWithInfoDictionaries:(NSArray *)records
     operationUUID:(NSUUID *)operation requestContext:(id)context saveObserver:(id)observer
@@ -57,6 +58,27 @@ static NSDictionary *ApplicationRecord(NSDictionary *item) {
         @"EnvironmentVariables": @{@"HOME": container, @"CFFIXED_USER_HOME": container,
             @"TMPDIR": [container stringByAppendingPathComponent:@"tmp"]}
     }];
+    NSString *plugins = [path stringByAppendingPathComponent:@"PlugIns"];
+    NSMutableDictionary *extensions = [NSMutableDictionary dictionary];
+    for (NSString *name in [NSFileManager.defaultManager contentsOfDirectoryAtPath:plugins error:nil]) {
+        if (![name.pathExtension isEqualToString:@"appex"]) continue;
+        NSString *bundle = [plugins stringByAppendingPathComponent:name];
+        NSMutableDictionary *extension = [[NSDictionary dictionaryWithContentsOfFile:
+            [bundle stringByAppendingPathComponent:@"Info.plist"]] mutableCopy];
+        NSString *identifier = extension[@"CFBundleIdentifier"];
+        if (![identifier isKindOfClass:NSString.class] ||
+            ![identifier hasPrefix:[item[@"id"] stringByAppendingString:@"."]] ||
+            ![extension[@"NSExtension"] isKindOfClass:NSDictionary.class]) continue;
+        [extension removeObjectForKey:@"Entitlements"];
+        extension[@"Path"] = bundle;
+        extension[@"_LSBundlePath"] = bundle;
+        extension[@"CFBundleSupportedPlatforms"] = record[@"CFBundleSupportedPlatforms"] ?: @[@"iPhoneOS"];
+        extension[@"DTPlatformName"] = record[@"DTPlatformName"] ?: @"iphoneos";
+        extension[@"ApplicationType"] = @"PluginKitPlugin";
+        extension[@"PluginOwnerBundleID"] = item[@"id"];
+        extensions[identifier] = extension;
+    }
+    if (extensions.count) record[@"_LSBundlePlugins"] = extensions;
     return record;
 }
 
@@ -94,11 +116,26 @@ static BOOL SynchronizeApplications(id<RuntimeApplicationWorkspace> workspace, N
     BOOL success = RemoveApplications(workspace, removals);
     NSArray *before = [workspace allInstalledApplications];
     for (NSDictionary *record in catalog) {
-        if (RegisteredApplication(before, record)) continue;
+        if (RegisteredApplication(before, record)) {
+            NSDictionary *plugins = record[@"_LSBundlePlugins"];
+            if (!plugins.count) continue;
+            id owner = ApplicationProxy(before, record[@"CFBundleIdentifier"]);
+            NSArray *current = [owner valueForKey:@"plugInKitPlugins"];
+            if (![[current valueForKey:@"protocol"] containsObject:NSNull.null] &&
+                [[NSSet setWithArray:[current valueForKey:@"bundleIdentifier"]] isEqualToSet:
+                 [NSSet setWithArray:plugins.allKeys]]) continue;
+        }
         id context = [NSClassFromString(@"LSOperationRequestContext") new];
         [context setValue:@(getuid()) forKey:@"targetUserID"];
         NSError *error = nil;
-        id result = [workspace registerContainerizedApplicationWithInfoDictionaries:@[record]
+        NSMutableArray *records = [NSMutableArray arrayWithObject:record];
+        NSDictionary *plugins = record[@"_LSBundlePlugins"];
+        if (plugins.count) {
+            [records addObjectsFromArray:plugins.allValues];
+            fprintf(stderr, "RuntimeInstaller extensions=%lu owner=%s\n", (unsigned long)plugins.count,
+                    [record[@"CFBundleIdentifier"] UTF8String]);
+        }
+        id result = [workspace registerContainerizedApplicationWithInfoDictionaries:records
                   operationUUID:NSUUID.UUID requestContext:context saveObserver:nil registrationError:&error];
         if (!result || error) success = NO;
         fprintf(stderr, "RuntimeInstaller catalog=%s result=%s error=%s\n", [record[@"CFBundleIdentifier"] UTF8String],
@@ -157,6 +194,25 @@ int main(int argc, char **argv) {
         NSDictionary *record = ApplicationRecord(item);
         if (record) [catalog addObject:record];
         else success = NO;
+    }
+    if (!target) {
+        NSString *frameworks = @"/System/Library/Frameworks";
+        for (NSString *name in [NSFileManager.defaultManager contentsOfDirectoryAtPath:frameworks error:nil]) {
+            if (![name.pathExtension isEqual:@"framework"]) continue;
+            NSString *bundle = [frameworks stringByAppendingPathComponent:name];
+            NSDictionary *metadata = [NSDictionary dictionaryWithContentsOfFile:
+                [bundle stringByAppendingPathComponent:@"Info.plist"]];
+            if (![metadata[@"NSExtensionSDK"] isKindOfClass:NSDictionary.class]) continue;
+            dispatch_semaphore_t ready = dispatch_semaphore_create(0);
+            [workspace rebuildDatabaseContentForFrameworkAtURL:[NSURL fileURLWithPath:bundle isDirectory:YES]
+                completionHandler:^(BOOL registered, NSError *error) {
+                    fprintf(stderr, "RuntimeInstaller framework=%s points=%lu registered=%d error=%s\n", name.UTF8String,
+                        (unsigned long)[metadata[@"NSExtensionSDK"] count], registered, error.description.UTF8String);
+                    dispatch_semaphore_signal(ready);
+                }];
+            if (dispatch_semaphore_wait(ready, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)))
+                fprintf(stderr, "RuntimeInstaller framework=%s registration timed out\n", name.UTF8String);
+        }
     }
     if (!SynchronizeApplications(workspace, catalog, removals)) success = NO;
     if (!success) return 1;

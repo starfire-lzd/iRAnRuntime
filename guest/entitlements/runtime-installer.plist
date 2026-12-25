@@ -4,5 +4,7 @@
 <dict>
     <key>com.apple.private.coreservices.can-register-install-results</key>
     <true/>
+    <key>com.apple.lsapplicationworkspace.rebuildappdatabases</key>
+    <true/>
 </dict>
 </plist>

@@ -177,11 +177,15 @@ codesign -f -s - build/runtime-board/daemon-monitor
 
 执行 `bash tests/ikernel/build-uikit-ipa.sh board build/board-work/BoardProbe.ipa`。通过首页文件选择器安装普通 IPA。点击开始后台定位和申请短任务，切换至其他 IPA 后在 RuntimeManager 日志按 PID 和代次核对 `reason=location` 和 `reason=task`。短任务到期后应仍有定位资格，返回停止定位，再切走验证挂起。测试界面只显示回调次数，不记录位置。若 Android 未授权位置，预期没有定位资格。测试结束后停止定位、结束短任务并退出应用。
 
-重建 RuntimeServices 前让 BoardProbe 留在前台并取得定位回调。仅重建服务宿主，先不操作探针。对照新宿主的两个 Bootstrap check-in、`LocationService startup notification status=0` 和原场景的 `event=service-started`。按原 PID 查新宿主的 `LocationService open`、`registered`、`demand` 和新定位令牌，并核对同一 manager 的 `event=first-update`、通知序次和递增的回调数。通知送达只证明探针观察到启动事件。若没有自动恢复，再分别测试手动停止后开始、新进程首次启动。
+重建 RuntimeServices 前让 BoardProbe 留在前台并取得定位回调。仅重建服务宿主，先不操作探针。对照新宿主的两个 Bootstrap check-in、`LocationService startup notification status=0` 和原场景的 `event=service-started`。按原 PID 查新宿主的 `LocationService open`、`registered`、`demand` 和新定位令牌，并核对同一 manager 的 `event=first-update`、通知序次和递增的回调数。连续重建两次，确认接收权能再次交还。令牌编号可能复用，按 `holder` 和 `start_ms` 区分两次申请。通知送达只证明探针观察到启动事件。若没有自动恢复，先点“同进程新定位管理器”，核对同 PID 下不同 manager 的 `control first-update` 和自动停止。再分别测试原 manager 手动停止后开始、新进程首次启动。对照组回调不能计入原 manager 的恢复结果。
 
 在 Android 设置中撤销定位权限，记录 Host PID 是否改变。若进程被回收，从正式入口重新打开工作区，检查定位拒绝、无定位令牌及无 location 前台服务类型。若进程存活，另查短任务未被撤销。在设置中重新授权后返回面板，对照当前进程的授权、订阅、令牌与回调。AppOps 限制单独记录。
 
 BoardProbe 的“原生断言与到期回调”逐项申请旧式断言，随后申请 6 秒任务，提前 2 秒预警。核对客户端日志 `BoardProbe duration result` 中预警和失效各一次。仅见服务端 `task deadline` 不能判定通过。“CPU 上限对比”在相同双线程负载下记录基线、20% 限制、撤销后三段 CPU 时间与墙钟时间之比。定位撤权期间同时观察应用授权回调、定位令牌、前台服务类型和独立任务。测试后恢复原权限状态。
+
+设置 `BOARD_HARDWARE=1` 构建 board IPA 可增加“硬件权限与撤销（20 秒）”。该版本声明音频、配件、蓝牙、通话和运动后台模式。首页安装时按需要申请 Android 权限，该按钮只检查授权和断言。对照 `BoardProbe hardware TCC`、各原因的 `acquired` 和 RuntimeManager 的 `cpu=acquire`。在 20 秒内限制一种已授权的 AppOp，核对对应令牌撤销和原生失效通知，其他原因应保持到探针主动释放。恢复原权限，重新申请验证。无配件时原因 3 应拒绝。真实外设数据、音频输入和通话需另用相应会话验证。
+
+同一 IPA 的“运动采集”通过 CMMotionManager 同时订阅加速度、陀螺仪、磁力计和设备运动。检查 `BoardMotion result=PASS`、停止后回调为零及令牌释放。“麦克风输入”和“本机语音回环”分别使用 Record 和 PlayAndRecord，短时使用真实麦克风。只保留帧数和信号统计，通话媒体只发往本机 UDP 端点。核对 `BoardCall` 的非零输入、媒体收发、前台服务类型以及停止后的断言和设备释放。“分享扩展”通过 NSExtension 请求同包 BoardShare.appex，检查独立 PID 和输入项数量。展示后按 Home，返回原任务，点击远程界面的“回执并结束”。按请求 ID 比对 presented、completion 和扩展端 remote-ended，核对原因 9、13 及系统会话令牌的撤销或到期。结束宿主后核对两个 PID 对应代次的退出事件。
 
 “切换屏幕常亮”通过 UIApplication 的 idleTimerDisabled 申请或取消常亮。核对当前 Android 窗口的 KEEP_SCREEN_ON 标志。场景请求来自客户端设置，系统防休眠请求另查 idle-sleep 令牌。比较启动时记录同一设备上的 `BoardProbe main-to-window`、进程代次与 `RuntimeBoard prefetch`。计时从 main 到 makeKeyAndVisible 返回，CPU 时间按进程汇总，峰值常驻内存单位为字节。面板呈现首帧需要独立测量。
 

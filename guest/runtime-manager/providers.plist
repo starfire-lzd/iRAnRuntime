@@ -10,6 +10,7 @@
 		<string>com.apple.containermanagerd</string>
 		<string>com.apple.mobile.usermanagerd</string>
 		<string>com.apple.lsd</string>
+		<string>com.apple.pluginkit.pkd</string>
 		<string>com.apple.mobile.installd</string>
 		<string>com.apple.iconservices.iconservicesagent</string>
 		<string>com.apple.notifyd</string>
@@ -21,6 +22,7 @@
 		<string>com.apple.powerd</string>
 		<string>com.apple.airplayd</string>
 		<string>com.apple.audiomxd</string>
+		<string>com.apple.systemstatusd</string>
 		<string>com.apple.nehelper</string>
 		<string>com.apple.rapportd</string>
 		<string>com.apple.securityd</string>
@@ -40,6 +42,15 @@
 			<true/>
 			<key>RuntimeRequiresDevice</key>
 			<true/>
+		</dict>
+		<key>com.apple.pluginkit.pkd</key>
+		<dict>
+			<key>RuntimePersona</key>
+			<array>
+				<integer>1000</integer>
+				<integer>501</integer>
+				<integer>501</integer>
+			</array>
 		</dict>
 		<key>com.apple.containermanagerd</key>
 		<dict>
@@ -166,19 +177,13 @@
 					<true/>
 				</dict>
 				<key>com.apple.locationd.synchronous</key>
-				<dict>
-					<key>ResetAtClose</key>
-					<true/>
-				</dict>
+				<true/>
 				<key>com.apple.remote-text-editing-legacy</key>
 				<dict><key>ResetAtClose</key><true/></dict>
 				<key>com.apple.tccd</key>
 				<dict><key>ResetAtClose</key><true/></dict>
 				<key>com.apple.locationd.registration</key>
-				<dict>
-					<key>ResetAtClose</key>
-					<true/>
-				</dict>
+				<true/>
 			</dict>
 			<key>RuntimeAutostart</key>
 			<true/>
@@ -238,8 +243,6 @@
 				<key>__CFBundleIdentifier</key>
 				<string>com.apple.extensionkitservice</string>
 			</dict>
-			<key>RuntimeRequiresDevice</key>
-			<true/>
 		</dict>
 		<dict>
 			<key>Label</key>

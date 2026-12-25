@@ -33,6 +33,7 @@ iPhone14,7 的 24B156 固件在 BuildManifest.plist 中将 `141-10327-223.dmg.ae
 root=local/firmware/root
 for path in System/Library/Extensions/IOHIDFamily.kext/PlugIns/IOHIDLib.plugin \
     Library/Audio/Plug-Ins/HAL/VirtualAudio.plugin \
+    Library/Audio/Tunings/AID8008/AU Library/Audio/Tunings/Generic/AU \
     Library/Audio/Tunings/AID8008/VAD Library/Audio/Tunings/AID8008/HAL \
     Library/Audio/Tunings/Generic/VAD Library/Audio/Tunings/Generic/HAL
 do
@@ -40,7 +41,9 @@ do
 done
 ```
 
-`packageRuntimeAssets` 将上述目录按原路径打包。物理设备驱动 RuntimeAudio.driver 独立放在 `/System/Library/Audio/Plug-Ins/HAL`，注册启动用的 `Null_Device` 和数字输出设备 `RuntimeAudio`。两组插件使用各自的工厂接口，VirtualAudio 无需新增启动声明。
+`packageRuntimeAssets` 将上述目录按原路径打包。物理设备驱动 RuntimeAudio.driver 独立放在 `/System/Library/Audio/Plug-Ins/HAL`，注册启动用的 `Null_Device`、数字输出设备 `RuntimeAudio` 和内置麦克风 `DigitalMic`。两组插件使用各自的工厂接口，VirtualAudio 无需新增启动声明。
+
+录音输入使用固件 AU 目录中的 FIR 和波束成形预设。麦克风状态发布依赖同版 OS 卷 `System/Library/PrivateFrameworks/` 下的 `SystemStatus.framework` 和 `SystemStatusServer.framework`，后者包含 `Support/systemstatusd`。分享扩展使用同版 OS 卷的 `usr/libexec/pkd`、`System/Library/PrivateFrameworks/PlugInKitDaemon.framework`、`System/Library/Frameworks/Social.framework/Info.plist` 和 `System/Library/ExtensionKit/ExtensionPoints`。通过上述 fwprep 命令按原路径提取。另从同版 Cryptex OS 卷提取 `System/Library/PrivateFrameworks/PlugInKitDaemon.framework/PlugInKitDaemon` 到固件根目录下的 `System/Cryptexes/OS/System/Library/PrivateFrameworks/PlugInKitDaemon.framework/PlugInKitDaemon`。该可执行文件独立于共享缓存，苹果许可及本地保存要求与 OS 卷相同。
 
 ## Android 返回手势
 

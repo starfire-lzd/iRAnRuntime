@@ -63,9 +63,16 @@ static id assertionFor(NSString *name, NSArray *attributes) {
         target:[NSClassFromString(@"RBSTarget") currentProcess] attributes:attributes];
 }
 
+#ifdef BOARD_HARDWARE
+#include "board-motion.m"
+#include "board-extension.m"
+#include "board-call.m"
+#endif
+
 @interface ProbeSceneDelegate : UIResponder <UIWindowSceneDelegate, CLLocationManagerDelegate>
 @property(nonatomic, strong) UIWindow *window;
 @property(nonatomic, strong) CLLocationManager *manager;
+@property(nonatomic, strong) CLLocationManager *controlManager;
 @property(nonatomic, strong) UILabel *status;
 @property(nonatomic) UIBackgroundTaskIdentifier task;
 @property(nonatomic) NSUInteger updates;
@@ -112,7 +119,13 @@ static id assertionFor(NSString *name, NSArray *attributes) {
     UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[self.status]];
     stack.axis = UILayoutConstraintAxisVertical;
     stack.spacing = 24;
-    NSArray *titles = @[@"开始后台定位", @"停止定位", @"申请短任务", @"结束短任务", @"原生断言与到期回调", @"CPU 上限对比", @"切换屏幕常亮"];
+    NSArray *titles = @[@"开始后台定位", @"停止定位", @"申请短任务", @"结束短任务", @"原生断言与到期回调", @"CPU 上限对比", @"切换屏幕常亮", @"同进程新定位管理器"];
+    if ([NSBundle.mainBundle objectForInfoDictionaryKey:@"NSMicrophoneUsageDescription"])
+        titles = [titles arrayByAddingObject:@"硬件权限与撤销（20 秒）"];
+#ifdef BOARD_HARDWARE
+    stack.spacing = 5;
+    titles = [titles arrayByAddingObjectsFromArray:@[@"运动采集", @"分享扩展", @"麦克风输入", @"本机语音回环"]];
+#endif
     for (NSString *title in titles) {
         UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
         [button setTitle:title forState:UIControlStateNormal];
@@ -156,6 +169,7 @@ static id assertionFor(NSString *name, NSArray *attributes) {
             [self.manager startUpdatingLocation];
             break;
         case 1:
+            [self stopControl];
             [self.manager stopUpdatingLocation];
             self.locationSubscribed = NO;
             [self logLocation:@"stop"];
@@ -170,6 +184,25 @@ static id assertionFor(NSString *name, NSArray *attributes) {
         case 3: [self endTask]; break;
         case 4: [self runNativeAssertions]; break;
         case 5: [self runCPU]; break;
+        case 7:
+            if (!self.controlManager) {
+                self.controlManager = [CLLocationManager new];
+                self.controlManager.delegate = self;
+                self.controlManager.allowsBackgroundLocationUpdates = YES;
+                NSLog(@"BoardProbe control start pid=%d original=%p manager=%p", getpid(),
+                    (__bridge void *)self.manager, (__bridge void *)self.controlManager);
+                [self.controlManager startUpdatingLocation];
+            }
+            break;
+#ifdef BOARD_HARDWARE
+        case 9: runBoardMotion(); break;
+        case 10: runBoardExtension(self.window.rootViewController); break;
+        case 11: runBoardCall(NO); break;
+        case 12: runBoardCall(YES); break;
+#endif
+        case 8:
+            [self runHardwareAssertions:button];
+            break;
         case 6: {
             UIApplication *app = UIApplication.sharedApplication;
             app.idleTimerDisabled = !app.idleTimerDisabled;
@@ -179,6 +212,41 @@ static id assertionFor(NSString *name, NSArray *attributes) {
     }
     NSLog(@"BoardProbe pid=%d action=%ld task=%lu", getpid(), (long)button.tag, (unsigned long)self.task);
     self.status.text = button.currentTitle;
+}
+- (void)runHardwareAssertions:(UIButton *)button {
+    button.enabled = NO;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        void (*request)(CFStringRef, CFDictionaryRef, void (^)(bool)) = dlsym(RTLD_DEFAULT, "TCCAccessRequest");
+        for (NSString *name in @[@"kTCCServiceMicrophone", @"kTCCServiceMotion"]) {
+            CFStringRef *key = dlsym(RTLD_DEFAULT, name.UTF8String);
+            if (request && key) request(*key, NULL, ^(bool allowed) {
+                NSLog(@"BoardProbe hardware TCC=%@ allowed=%d", name, allowed);
+            });
+            else NSLog(@"BoardProbe hardware missing=%@", name);
+        }
+        NSMutableDictionary *held = [NSMutableDictionary dictionary];
+        for (NSNumber *reason in @[@3, @4, @5, @7, @8, @9, @12, @13, @19, @23]) {
+            id attribute = [NSClassFromString(@"RBSLegacyAttribute") attributeWithReason:reason.unsignedIntValue flags:1];
+            id assertion = assertionFor([NSString stringWithFormat:@"BoardProbe hardware %@", reason], @[attribute]);
+            [assertion setInvalidationHandler:^(id invalidated, NSError *error) {
+                (void)invalidated;
+                NSLog(@"BoardProbe hardware reason=%@ invalidated=%@", reason, error);
+            }];
+            NSError *error = nil;
+            BOOL acquired = [assertion acquireWithError:&error];
+            if (acquired) held[reason] = assertion;
+            NSLog(@"BoardProbe hardware reason=%@ acquired=%d error=%@", reason, acquired, error);
+        }
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC),
+                dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            for (NSNumber *reason in held) {
+                NSError *error = nil;
+                BOOL released = [held[reason] invalidateSyncWithError:&error];
+                NSLog(@"BoardProbe hardware reason=%@ release=%d error=%@", reason, released, error);
+            }
+            dispatch_async(dispatch_get_main_queue(), ^{ button.enabled = YES; });
+        });
+    });
 }
 - (void)runNativeAssertions {
     if (self.nativeRunning) return;
@@ -258,8 +326,19 @@ static id assertionFor(NSString *name, NSArray *attributes) {
         });
     });
 }
+- (void)stopControl {
+    self.controlManager.delegate = nil;
+    [self.controlManager stopUpdatingLocation];
+    self.controlManager = nil;
+}
 - (void)locationManager:(CLLocationManager *)manager didUpdateLocations:(NSArray<CLLocation *> *)locations {
-    (void)manager;
+    if (manager != self.manager) {
+        if (manager == self.controlManager) {
+            NSLog(@"BoardProbe control first-update pid=%d manager=%p", getpid(), (__bridge void *)manager);
+            [self stopControl];
+        }
+        return;
+    }
     ++self.locationCallbackCount;
     self.updates += locations.count;
     if (self.locationCallbackCount == 1 || self.awaitingLocationAfterStart) {
@@ -269,16 +348,21 @@ static id assertionFor(NSString *name, NSArray *attributes) {
     self.status.text = [NSString stringWithFormat:@"位置回调 %lu", (unsigned long)self.updates];
 }
 - (void)locationManager:(CLLocationManager *)manager didFailWithError:(NSError *)error {
-    (void)manager;
+    if (manager != self.manager) {
+        NSLog(@"BoardProbe control failed pid=%d manager=%p code=%ld", getpid(),
+            (__bridge void *)manager, (long)error.code);
+        return;
+    }
     [self logLocation:@"failed"];
     NSLog(@"BoardProbe location failure pid=%d scene=%@ manager=%p domain=%@ code=%ld",
         getpid(), self.locationScene, (__bridge void *)self.manager, error.domain, (long)error.code);
 }
 - (void)locationManagerDidChangeAuthorization:(CLLocationManager *)manager {
-    NSLog(@"BoardProbe authorization=%d", manager.authorizationStatus);
+    NSLog(@"BoardProbe authorization=%d manager=%p", manager.authorizationStatus, (__bridge void *)manager);
 }
 - (void)sceneDidDisconnect:(UIScene *)scene {
     (void)scene;
+    [self stopControl];
     [self.manager stopUpdatingLocation];
     self.locationSubscribed = NO;
     [self logLocation:@"disconnect"];

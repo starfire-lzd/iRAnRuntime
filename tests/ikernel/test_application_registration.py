@@ -124,6 +124,24 @@ int main(int argc, const char **argv) {
             @"bundleURL": [NSURL fileURLWithPath:@"/Other.app"], @"shortVersionString": @"9"};
         workspace.applications = [workspace.applications arrayByAddingObject:unrelated];
         NSCAssert(SynchronizeApplications((id)workspace, @[updated], @[]), @"unrelated native apps do not affect verification");
+        NSString *share = [path stringByAppendingPathComponent:@"PlugIns/Share.appex"];
+        [[NSFileManager defaultManager] createDirectoryAtPath:share withIntermediateDirectories:YES attributes:nil error:nil];
+        NSString *info = [share stringByAppendingPathComponent:@"Info.plist"];
+        NSMutableDictionary *metadata = [@{@"CFBundleIdentifier": @"dev.example.plain.share",
+            @"CFBundleExecutable": @"Share", @"Entitlements": @{@"untrusted": @YES},
+            @"NSExtension": @{@"NSExtensionPointIdentifier": @"com.apple.share-services"}} mutableCopy];
+        [metadata writeToFile:info atomically:YES];
+        NSDictionary *owner = ApplicationRecord(item);
+        NSDictionary *plugin = owner[@"_LSBundlePlugins"][@"dev.example.plain.share"];
+        NSCAssert([plugin[@"Path"] isEqual:share] && [plugin[@"PluginOwnerBundleID"] isEqual:item[@"id"]], @"extension ownership");
+        NSCAssert(!plugin[@"Entitlements"] && [plugin[@"NSExtension"] isEqual:metadata[@"NSExtension"]], @"use extension declaration only");
+        workspace.applications = @[];
+        [workspace.registered removeAllObjects];
+        NSCAssert(SynchronizeApplications((id)workspace, @[owner], @[]), @"register containing app");
+        NSCAssert(workspace.registered.count == 2 && [workspace.registered.lastObject isEqual:plugin], @"send extension in same LS operation");
+        metadata[@"CFBundleIdentifier"] = @"dev.example.plainother.share";
+        [metadata writeToFile:info atomically:YES];
+        NSCAssert(!ApplicationRecord(item)[@"_LSBundlePlugins"], @"reject extension outside owner namespace");
     }
     return 0;
 }

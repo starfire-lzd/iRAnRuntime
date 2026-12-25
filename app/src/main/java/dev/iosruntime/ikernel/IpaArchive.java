@@ -56,6 +56,7 @@ final class IpaArchive {
                         .put("executable", executable).put("bundle", parts[1]);
                 capability(result, plist, "location", "NSLocationWhenInUseUsageDescription", "NSLocationAlwaysAndWhenInUseUsageDescription", "NSLocationAlwaysUsageDescription", "NSLocationUsageDescription");
                 capability(result, plist, "motion", "NSMotionUsageDescription");
+                capability(result, plist, "microphone", "NSMicrophoneUsageDescription");
                 capability(result, plist, "bluetooth", "NSBluetoothAlwaysUsageDescription", "NSBluetoothPeripheralUsageDescription");
                 ZipEntry binary = archive.getEntry("Payload/" + parts[1] + "/" + executable);
                 if (binary == null) throw new IOException("missing application executable");

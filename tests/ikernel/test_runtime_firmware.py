@@ -157,13 +157,18 @@ int main(int argc, char **argv) {
         self.assertNotIn('dev.iosruntime.motion', jobs)
         for label in ('com.apple.audiomxd', 'com.apple.mediaremoted', 'com.apple.mediaplaybackd'):
             self.assertEqual(jobs[label][9], '0', label)
+        self.assertEqual(raw['com.apple.pluginkit.pkd']['RuntimePersona'], [1000, 501, 501])
+        self.assertFalse(raw['com.apple.extensionkitservice'].get('RuntimeRequiresDevice', False))
         self.assertEqual(jobs['com.apple.configd'][9], '1')
         self.assertEqual(jobs['dev.iosruntime.services'][9], '0')
         for name in ('com.apple.runningboard', 'com.apple.mobilegestalt.xpc',
-                     'com.apple.locationd.registration', 'com.apple.locationd.synchronous', 'com.apple.tccd',
+                     'com.apple.tccd',
                      'com.apple.remote-text-editing-legacy'):
             self.assertNotIn(name, jobs)
             self.assertEqual(names[name], ('dev.iosruntime.services', '1'))
+        for name in ('com.apple.locationd.registration', 'com.apple.locationd.synchronous'):
+            self.assertNotIn(name, jobs)
+            self.assertEqual(names[name], ('dev.iosruntime.services', '0'))
         for label in ('com.apple.nehelper', 'com.apple.rapportd', 'com.apple.securityd',
                       'com.apple.powerd', 'com.apple.carkitd', 'com.apple.accessoryd',
                       'com.apple.extensionkitservice', 'com.apple.coreaccessories.ACCCarPlayService'):

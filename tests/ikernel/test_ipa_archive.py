@@ -46,7 +46,7 @@ public class Check {
             IpaArchive.extract(new File(args[1]), info, new File(args[2]));
             return;
         }
-        for (String key : new String[] {"id", "name", "version", "executable", "bundle", "location", "motion", "bluetooth", "entitlements"}) {
+        for (String key : new String[] {"id", "name", "version", "executable", "bundle", "location", "motion", "microphone", "bluetooth", "entitlements"}) {
             System.out.println(key + "=" + info.opt(key));
         }
     }
@@ -76,7 +76,7 @@ public class Check {
     def ipa(self, path, mach=None, extra=(), binary=False, info=None):
         fields = {'CFBundleIdentifier': 'dev.fixture.app', 'CFBundleExecutable': 'Fixture',
                   'CFBundleName': '测试应用', 'CFBundleVersion': '42',
-                  'NSLocationWhenInUseUsageDescription': '定位', 'NSMotionUsageDescription': '  '}
+                  'NSLocationWhenInUseUsageDescription': '定位', 'NSMotionUsageDescription': '  ', 'NSMicrophoneUsageDescription': '录音'}
         fields.update(info or {})
         with ZipFile(path, 'w') as archive:
             archive.writestr('Payload/Fixture.app/Info.plist', plistlib.dumps(
@@ -98,6 +98,7 @@ public class Check {
                 self.assertEqual(values['id'], 'dev.fixture.app')
                 self.assertEqual(values['location'], 'true')
                 self.assertEqual(values['motion'], 'null')
+                self.assertEqual(values['microphone'], 'true')
                 self.assertEqual(values['entitlements'], 'null')
 
     def test_fat_selects_ordinary_arm64_and_rejects_encryption(self):

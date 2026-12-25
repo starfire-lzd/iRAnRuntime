@@ -41,6 +41,12 @@ with TemporaryDirectory() as stage:
     info["CFBundleIdentifier"] = os.environ.get("UIKIT_PROBE_BUNDLE_IDENTIFIER", info["CFBundleIdentifier"])
     if mode == "board":
         info["UIBackgroundModes"] = ["location"]
+        if os.environ.get("BOARD_HARDWARE") == "1":
+            info.update(CFBundleSupportedPlatforms=["iPhoneOS"], DTPlatformName="iphoneos", MinimumOSVersion="16.0")
+            info["UIBackgroundModes"] += ["audio", "bluetooth-central", "external-accessory", "voip", "workout-processing"]
+            info["NSMicrophoneUsageDescription"] = "短时采集麦克风用于录音输入与本机通话回环，不写入文件"
+            info["NSBluetoothAlwaysUsageDescription"] = "验证蓝牙后台执行资格"
+            info["NSMotionUsageDescription"] = "验证运动授权与后台资格"
         info["NSLocationWhenInUseUsageDescription"] = "验证后台定位断言，不记录坐标"
     if mode != "legacy":
         info["UIApplicationSceneManifest"] = {
@@ -58,6 +64,10 @@ with TemporaryDirectory() as stage:
     if mode in ("navigation", "text-input"): sources = [f"{here}/uikit-{mode}.m"]
     if mode == "text-input": sources += ["-framework", "WebKit"]
     if mode == "board": sources = [f"{here}/uikit-board.m", "-framework", "CoreLocation"]
+    if mode == "board" and os.environ.get("BOARD_HARDWARE") == "1":
+        sources += ["-DBOARD_HARDWARE", "-framework", "CoreMotion", "-framework", "AVFoundation", "-Wl,-needed_framework,Social"]
+        subprocess.run(["bash", f"{here}/build-board-extension.sh", app / "PlugIns/BoardShare.appex",
+                        info["CFBundleIdentifier"] + ".share"], check=True)
     if multi: sources += ["-Wno-deprecated-declarations"]
     if mode == "catalog": sources = ["-DCATALOG_PROBE", f"{here}/uikit-navigation.m"]
     if mode == "multi-services":

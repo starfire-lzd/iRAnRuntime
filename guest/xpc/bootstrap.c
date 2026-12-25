@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "bootstrap.h"
 #include <limits.h>
+#include <mach/notify.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -31,6 +32,7 @@ static mach_port_t new_port(void) {
 enum {
     BOOTSTRAP_CHECK_IN = 0x400000ce,
     BOOTSTRAP_LOOK_UP = 0x400000cf,
+    XPC_SERVICE_ATTRIBUTES = 0x400002c8,
     XPC_SERVICE_INFO = 0x400002ce,
     XPC_EVENT_SNAPSHOT = 0x40000193,
     XPC_EVENT_WATCH = 0x10000196,
@@ -192,7 +194,8 @@ static unsigned char *put_string(unsigned char *out, const char *key, const char
 // libxpc asks launchd for its own embedded service configuration before check-in.
 static bool send_service_info(mach_port_t destination, const char *executable) {
     const char *slash = strrchr(executable, '/');
-    if (!slash || slash - executable < 4 || strncmp(slash - 4, ".xpc", 4))
+    bool extension = slash && slash - executable >= 6 && !strncmp(slash - 6, ".appex", 6);
+    if (!extension && (!slash || slash - executable < 4 || strncmp(slash - 4, ".xpc", 4)))
         return false;
     char path[PATH_MAX];
     if (snprintf(path, sizeof path, "%.*s/Info.plist", (int)(slash - executable), executable) >= (int)sizeof path)
@@ -207,6 +210,7 @@ static bool send_service_info(mach_port_t destination, const char *executable) {
     const char *identifier = xpc_dictionary_get_string(plist, "CFBundleIdentifier");
     xpc_object_t config = xpc_dictionary_get_value(plist, "XPCService");
     const char *type = config ? xpc_dictionary_get_string(config, "ServiceType") : NULL;
+    if (!type && extension && xpc_dictionary_get_value(plist, "NSExtension")) type = "Application";
     bool supported = identifier && type && strlen(identifier) + strlen(type) < 8000;
     if (supported) {
         NativeMessage reply = {0};
@@ -217,7 +221,20 @@ static bool send_service_info(mach_port_t destination, const char *executable) {
         unsigned char *out = put_string(data + 20, "identifier", identifier);
         unsigned char *nested = xpc_field(out, "xpcservice-dict", XPC_DICTIONARY);
         out = put_string(nested + 8, "ServiceType", type);
-        uint32_t header[] = {(uint32_t)(out - nested - 4), 1};
+        if (extension) {
+            out = put_string(out, "RunLoopType", "_UIApplicationMain");
+            unsigned char *services = xpc_field(out, "_AdditionalSubServices", XPC_DICTIONARY);
+            out = services + 8;
+            const char *names[] = {"apple-extension-service", "viewservice"};
+            for (size_t i = 0; i < 2; ++i) {
+                out = xpc_field(out, names[i], XPC_BOOL);
+                memcpy(out, &(uint32_t){1}, 4);
+                out += 4;
+            }
+            uint32_t body[] = {(uint32_t)(out - services - 4), 2};
+            memcpy(services, body, sizeof body);
+        }
+        uint32_t header[] = {(uint32_t)(out - nested - 4), extension ? 3 : 1};
         memcpy(nested, header, sizeof header);
         send_native_reply(&reply, data, out, 2);
     }
@@ -245,6 +262,49 @@ typedef struct PendingLookup {
     mach_msg_audit_trailer_t audit;
     struct PendingLookup *next;
 } PendingLookup;
+
+// libxpc looks up the launch attributes by PID before accepting an
+// NSExtensionContext connection. The path refers to the bundle directory.
+bool bootstrap_extension_attributes(NativeMessage *message, const Service *service, const char *version,
+                                    pid_t host, const char *host_bundle, pid_t caller) {
+    if (message->header.msgh_id != XPC_SERVICE_ATTRIBUTES || (caller != host && caller != service->pid) ||
+        !matches_field(message, "pid", XPC_INT64, &(int64_t){service->pid})) return false;
+    const char *slash = strrchr(service->program, '/');
+    char path[PATH_MAX];
+    if (!slash || slash - service->program >= (int)sizeof path ||
+        strlen(service->program) + strlen(host_bundle) + strlen(service->name) + strlen(version) > 7600)
+        return false;
+    snprintf(path, sizeof path, "%.*s", (int)(slash - service->program), service->program);
+    NativeMessage reply = {0};
+    reply.header.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0);
+    reply.header.msgh_remote_port = message->header.msgh_remote_port;
+    reply.header.msgh_id = XPC_REPLY;
+    unsigned char *data = (unsigned char *)&reply + sizeof reply.header;
+    unsigned char *attrs = xpc_field(data + 20, "attrs", XPC_DICTIONARY);
+    unsigned char *out = xpc_field(attrs + 8, "extension", XPC_BOOL);
+    memcpy(out, &(uint32_t){1}, 4);
+    out = put_string(out + 4, "path", path);
+    out = put_string(out, "bundle-id", service->name);
+    out = put_string(out, "version", version);
+    out = put_string(out, "XPCExtensionHostBundleIdentifier", host_bundle);
+    out = xpc_number(out, "XPCExtensionHostPID", XPC_INT64, host);
+    out = xpc_number(out, "XPCExtensionPID", XPC_INT64, service->pid);
+    uint32_t header[] = {(uint32_t)(out - attrs - 4), 7};
+    memcpy(attrs, header, sizeof header);
+    send_native_reply(&reply, data, out, 1);
+    return true;
+}
+
+bool bootstrap_extension_request(const NativeMessage *message, const Service *service,
+                                 pid_t host, pid_t caller) {
+    int id = message->header.msgh_id;
+    if (caller <= 0 || (caller != service->pid && caller != host)) return false;
+    if (id == XPC_SERVICE_INFO) return caller == service->pid;
+    if (id == BOOTSTRAP_CHECK_IN || id == XPC_SERVICE_CHECK_IN) {
+        if (caller != service->pid) return false;
+    } else if (id != BOOTSTRAP_LOOK_UP && id != XPC_SERVICE_LOOK_UP) return false;
+    return matches_string(message, "name", service->name);
+}
 
 static Service *find_service(Service *services, size_t count, const NativeMessage *message, bool check_in) {
     for (size_t i = 0; i < count; ++i)
@@ -318,21 +378,54 @@ void bootstrap_register(Service *service, const char *name, const char *program,
     *service = (Service){.name = name, .program = program, .provider = provider, .reset_at_close = reset_at_close};
 }
 
-void bootstrap_provider_exited(Service *service) {
-    // A lookup queued after the receive right died belongs to the replacement provider.
-    release(service->notify_watch);
-    service->notify_watch = MACH_PORT_NULL;
+// A reconnecting libxpc client sends to its cached service right without another lookup.
+static int backup_receive_right(Service *service) {
+    if (!service->backup) service->backup = new_port();
+    if (!service->backup) return KERN_RESOURCE_SHORTAGE;
+    mach_port_t previous = MACH_PORT_NULL;
+    kern_return_t error = mach_port_request_notification(mach_task_self(), service->port,
+        MACH_NOTIFY_PORT_DESTROYED, 0, service->backup, MACH_MSG_TYPE_MAKE_SEND_ONCE, &previous);
+    release(previous);
+    return error;
+}
+
+static void discard_port(Service *service) {
+    if (service->backup) {
+        mach_port_mod_refs(mach_task_self(), service->backup, MACH_PORT_RIGHT_RECEIVE, -1);
+        service->backup = MACH_PORT_NULL;
+    }
     if (service->port && !service->checked_in)
         mach_port_mod_refs(mach_task_self(), service->port, MACH_PORT_RIGHT_RECEIVE, -1);
     release(service->port);
     service->port = MACH_PORT_NULL;
-    service->checked_in = false;
+}
+
+void bootstrap_provider_exited(Service *service) {
+    release(service->notify_watch);
+    service->notify_watch = MACH_PORT_NULL;
     service->pid = 0;
+    if (service->backup && service->checked_in) {
+        NativeMessage returned = {0};
+        if (mach_msg(&returned.header, MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0, sizeof returned,
+                     service->backup, 0, MACH_PORT_NULL) == KERN_SUCCESS) {
+            if (returned.header.msgh_id == MACH_NOTIFY_PORT_DESTROYED && returned.port.name == service->port) {
+                service->checked_in = false;
+                return;
+            }
+            mach_msg_destroy(&returned.header);
+        }
+    }
+    discard_port(service);
+    service->checked_in = false;
 }
 
 void bootstrap_reset(Service *service) {
     complete_lookups(service, BOOTSTRAP_UNKNOWN_SERVICE);
-    bootstrap_provider_exited(service);
+    discard_port(service);
+    release(service->notify_watch);
+    service->notify_watch = MACH_PORT_NULL;
+    service->checked_in = false;
+    service->pid = 0;
 }
 
 void bootstrap_dispatch(NativeMessage *message, const mach_msg_audit_trailer_t *audit,
@@ -383,6 +476,8 @@ void bootstrap_dispatch(NativeMessage *message, const mach_msg_audit_trailer_t *
     }
     if (service && owns_service && (service->port || !prepare_service(service))) {
         error = check_in && service->checked_in ? BOOTSTRAP_NAME_IN_USE : 0;
+        if (!error && check_in && service->supervised && !service->reset_at_close)
+            error = backup_receive_right(service);
         bool dead = !check_in && provider_port_died(service);
         if (!check_in && !dead)
             error = activate_service(service, services, count, manager);

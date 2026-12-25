@@ -26,6 +26,17 @@ class GrantReportTest(unittest.TestCase):
 
 @unittest.skipUnless(platform.system() == 'Darwin', '需要 macOS Mach 头文件')
 class RunningBoardRegistryTest(unittest.TestCase):
+    def test_hardware_revocation_preserves_unrelated_grants(self):
+        with tempfile.TemporaryDirectory() as temp:
+            binary = Path(temp) / 'hardware'
+            subprocess.run(['xcrun', 'clang', '-I', ROOT, '-fobjc-arc', '-DRUNTIME_BUILTIN_SERVICE',
+                            '-Dnotify_post=test_permission_post', '-fblocks', '-O1', '-Wl,-dead_strip',
+                            '-framework', 'Foundation',
+                            ROOT / 'tests/ikernel/board-hardware.m',
+                            ROOT / 'guest/runtime-services/permissions/service.m',
+                            '-o', binary], check=True)
+            subprocess.run([binary], check=True, timeout=10)
+
     def test_dynamic_records_generations_observers_and_bundle_queries(self):
         source = r'''
 #include <mach/mach.h>

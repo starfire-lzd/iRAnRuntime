@@ -54,21 +54,31 @@ public final class RuntimeService extends Service {
     }
 
     private Notification runtimeNotification;
-    private boolean locationForeground;
+    private boolean locationForeground, microphoneForeground;
 
-    private boolean setLocationForeground(boolean enabled) {
-        if (runtimeNotification == null) return false;
-        if (locationForeground == enabled) return enabled;
+    private synchronized boolean setLocationForeground(boolean enabled) {
+        return updateForeground(enabled, microphoneForeground) && enabled;
+    }
+
+    synchronized boolean setMicrophoneForeground(boolean enabled) {
+        return updateForeground(locationForeground, enabled) && enabled;
+    }
+
+    private boolean updateForeground(boolean location, boolean microphone) {
+        if (runtimeNotification == null || stopping) return false;
+        if (locationForeground == location && microphoneForeground == microphone) return true;
         int types = android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE;
-        if (enabled) types |= android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION;
+        if (location) types |= android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION;
+        if (microphone) types |= android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
         try {
             startForeground(1, runtimeNotification, types);
-            locationForeground = enabled;
+            locationForeground = location;
+            microphoneForeground = microphone;
+            return true;
         } catch (SecurityException | IllegalStateException error) {
-            android.util.Log.w("AndroidRuntime", "Location foreground unavailable", error);
-            locationForeground = false;
+            android.util.Log.w("AndroidRuntime", "Hardware foreground unavailable", error);
+            return false;
         }
-        return locationForeground;
     }
 
     private boolean initialLaunch = true;
@@ -183,6 +193,7 @@ public final class RuntimeService extends Service {
             progress("等待运行环境就绪");
             int result;
             try (HostDevices devices = new HostDevices()) {
+                devices.start(new MicrophoneLink(this, base));
                 devices.start(new AudioLink(endpoints.path("audio")));
                 result = guest.waitFor();
             }

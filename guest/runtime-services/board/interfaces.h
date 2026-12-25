@@ -54,6 +54,7 @@
         executablePath:(NSString *)path cache:(BOOL)cache;
 + (id)handleForKey:(uint64_t)key fetchIfNeeded:(BOOL)fetch;
 - (void)fullEncode:(id)coder forKey:(NSString *)key;
+- (void)setManagedEndpointByLaunchIdentifier:(NSDictionary *)endpoints;
 - (void)setHandle:(id)handle;
 - (void)setAssertionIdentifiersByOldIdentifier:(NSDictionary *)ids;
 - (id)assertionDescriptors;
@@ -62,6 +63,8 @@
 + (id)coderWithMessage:(xpc_object_t)message;
 - (void)_finishCoding;
 - (void)encodeObject:(id)value forKey:(NSString *)key;
+- (void)encodeDictionary:(id)value forKey:(NSString *)key;
+- (id)_initWithName:(NSString *)name nonLaunching:(BOOL)nonLaunching port:(id)port;
 - (void)encodeCollection:(id)value forKey:(NSString *)key;
 - (id)decodeObjectOfClass:(Class)cls forKey:(NSString *)key;
 + (id)untrackedRunningStateforProcess:(id)process;
@@ -86,6 +89,10 @@
 - (void)setEndowmentNamespaces:(NSSet *)names;
 - (id)process;
 - (id)context;
+- (pid_t)hostPid;
+- (id)extensionIdentity;
+- (NSString *)xpcServiceIdentifier;
+- (NSSet *)managedEndpointLaunchIdentifiers;
 - (id)explanation;
 + (id)targetWithProcessIdentity:(id)identity;
 + (id)descriptorWithIdentifier:(id)identifier target:(id)target explanation:(id)explanation attributes:(NSArray *)attributes;

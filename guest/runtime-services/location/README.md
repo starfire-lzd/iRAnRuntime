@@ -8,7 +8,7 @@
 - [source.m](source.m) 汇总需求，通过一条 `/private/var/tmp/hl-location` 连接订阅 AndroidLocationBridge。新连接先接收 Android 的开关与授权快照，再提交允许的订阅。撤权时停止采集，丢弃后续样本。授权请求随硬件连接保留到面板可见，断连后清除。位置与罗盘分别处理，超过两分钟的位置丢弃。航向精度未知时保留 -1。
 - [service.m](service.m) 汇总每个应用的有效订阅，经 [RuntimeBoard](../board/execution.c) 申请后台定位断言，撤销沿用原申请的代次和令牌。RuntimeManager 校验提供方、应用代次和 UIBackgroundModes 的 location 声明。最后一个有效后台订阅结束、授权撤销或提供方退出时释放。断言只影响 Guest 调度，Android 采集需要系统授权，以及可见面板或有效的后台定位前台服务。
 
-服务的两个端口都就绪后发布 `com.apple.locationd.started`。服务重建时 PID 1 清理旧定位令牌，LocationService 按重新登记的客户端和 Android 授权状态汇总需求。
+服务的两个端口都就绪后发布 `com.apple.locationd.started`。服务重建时 PID 1 清理旧定位令牌，通过 [Bootstrap](../../xpc/README.md) 收回 registration 和 synchronous 的接收权。原生 CoreLocation 通过保留的发送权重新建立连接，重新登记并提交需求。新 LocationService 只按本次登记和当前 Android 授权申请令牌。
 
 ## 定位记录
 

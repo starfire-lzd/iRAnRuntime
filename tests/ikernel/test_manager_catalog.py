@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 import json
+import errno
+import plistlib
 import subprocess
 import sys
 import tempfile
@@ -11,6 +13,83 @@ MANAGER = Path(__file__).resolve().parents[2] / "guest/runtime-manager"
 
 @unittest.skipUnless(sys.platform == "darwin", "需要 macOS Foundation")
 class ManagerCatalogTest(unittest.TestCase):
+    def test_native_extension_resolution_and_isolated_container(self):
+        scratch = MANAGER.parents[1] / "build/rb-followup/step6/sessions/catalog"
+        scratch.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=scratch) as folder:
+            base = Path(folder)
+            owner_app = base / "Owner.app"
+            plugin = owner_app / "PlugIns/Worker.appex"
+            plugin.mkdir(parents=True)
+            (owner_app / "Owner").write_bytes(b"owner")
+            executable = plugin / "Worker"
+            executable.write_bytes(b"extension")
+            executable.chmod(0o755)
+            home = base / "owner-data"
+            metadata = dict(CFBundleIdentifier="dev.owner.worker", CFBundleExecutable="Worker",
+                            CFBundleVersion="7", NSExtension=dict(NSExtensionPointIdentifier="com.apple.services"))
+
+            def save():
+                (plugin / "Info.plist").write_bytes(plistlib.dumps(metadata))
+
+            source = base / "extension.c"
+            source.write_text(r'''#include "catalog.h"
+#include <assert.h>
+#include <stdio.h>
+int main(int argc, char **argv) {
+    Application owner = {.bundle="dev.owner", .app=argv[1], .home=argv[2], .version="1", .pid=42};
+    Application item;
+    int error = catalog_resolve_extension(&owner, argv[3], &item);
+    printf("%d\n", error);
+    if (!error) printf("%s\n%s\n%s\n%s\n%d\n", item.bundle, item.app, item.home, item.version, item.pid);
+    else assert(!item.bundle && !item.app && !item.home && !item.version && !item.pid);
+    catalog_release_extension(&item);
+    assert(!item.bundle && !item.app && !item.home && !item.version && !item.pid);
+    catalog_release_extension(&item);
+    assert(owner.pid == 42);
+    return 0;
+}
+''')
+            program = base / "extension"
+            subprocess.run(["xcrun", "clang", "-I", MANAGER, MANAGER / "catalog.m",
+                            source, "-framework", "Foundation", "-o", program], check=True)
+
+            def resolve(identifier="dev.owner.worker"):
+                return subprocess.check_output([program, owner_app / "Owner", home, identifier], text=True).splitlines()
+
+            save()
+            extension_home = home / "Library/PlugIns/dev.owner.worker"
+            self.assertEqual(resolve(), ["0", "dev.owner.worker", str(executable), str(extension_home), "7", "0"])
+            for directory in ("Library/Preferences", "tmp", "Documents"):
+                self.assertTrue((extension_home / directory).is_dir())
+            (extension_home / "Documents/kept").write_text("data")
+            self.assertEqual(resolve()[0], "0")
+            self.assertEqual((extension_home / "Documents/kept").read_text(), "data")
+            self.assertEqual(resolve("dev.other.worker"), [str(errno.EINVAL)])
+            self.assertEqual(resolve("dev.owner"), [str(errno.EINVAL)])
+            self.assertEqual(resolve("dev.owner."), [str(errno.EINVAL)])
+            self.assertEqual(resolve("dev.owner.worker/escape"), [str(errno.EINVAL)])
+            self.assertEqual(resolve("dev.owner.missing"), [str(errno.ENOENT)])
+            for invalid in ("../Owner", "/Owner", ".", "..", ""):
+                metadata["CFBundleExecutable"] = invalid
+                save()
+                self.assertEqual(resolve(), [str(errno.EINVAL)])
+            metadata["CFBundleExecutable"] = "Worker"
+            metadata["NSExtension"] = {}
+            save()
+            self.assertEqual(resolve(), [str(errno.EINVAL)])
+            metadata["NSExtension"] = dict(NSExtensionPointIdentifier="com.apple.services")
+            save()
+            executable.chmod(0o644)
+            self.assertEqual(resolve(), [str(errno.EACCES)])
+            executable.unlink()
+            self.assertEqual(resolve(), [str(errno.ENOENT)])
+            executable.mkdir()
+            self.assertEqual(resolve(), [str(errno.ENOEXEC)])
+            executable.rmdir()
+            executable.touch(mode=0o755)
+            self.assertEqual(resolve(), [str(errno.ENOEXEC)])
+
     def test_empty_installed_and_replaced_records(self):
         with tempfile.TemporaryDirectory() as folder:
             base = Path(folder)

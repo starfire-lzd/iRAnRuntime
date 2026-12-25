@@ -3,7 +3,9 @@
 #import "interfaces.h"
 #import "execution.h"
 #ifdef RUNTIME_BUILTIN_SERVICE
-#import "../motion/source.h"
+#import "../permissions/service.h"
+#import "../location/source.h"
+static id hardwareObserver;
 #endif
 #import "../../xpc/listener.h"
 #import <dlfcn.h>
@@ -14,6 +16,11 @@ static dispatch_group_t initializing;
 static char queueKey;
 static NSMutableDictionary<NSString *, dispatch_block_t> *launchTimeouts;
 static NSMutableDictionary<NSNumber *, NSNumber *> *peerReferences;
+
+static NSMutableDictionary<NSNumber *, NSString *> *viewServices;
+static NSMutableDictionary<NSNumber *, id> *extensionIdentities;
+static NSMutableDictionary<NSNumber *, NSNumber *> *extensionHosts;
+static void finishLaunch(NSString *bundle, id handle, int error);
 
 static NSString *processPath(pid_t pid) {
     int (*pathForPID)(int, void *, uint32_t) = dlsym(RTLD_DEFAULT, "proc_pidpath");
@@ -44,6 +51,8 @@ static id processHandle(id token) {
                 identityForEmbeddedApplicationIdentifier:bundle auid:[token realToken].val[0]];
         NSLog(@"RuntimeBoard app identity %@ path %@", identity, executable);
     }
+    if ([directory.pathExtension isEqual:@"appex"] && extensionIdentities[@(pid)])
+        identity = extensionIdentities[@(pid)];
     id key = [NSClassFromString(@"RBSProcessIdentifier") identifierWithPid:pid];
     id instance = [NSClassFromString(@"RBSProcessInstance") instanceWithIdentifier:key identity:identity];
     return [[NSClassFromString(@"RBSProcessHandle") alloc]
@@ -186,6 +195,7 @@ static int attributeOperation(NSObject *attribute) {
         ([name isEqual:@"FinishTaskUninterruptable"] || [name isEqual:@"FinishTaskInterruptable"] ||
          [name isEqual:@"FinishTaskCanSleep"])) return RB_GRANT;
     if ([domain isEqual:@"com.apple.common"] && [name isEqual:@"BasicAngelIPC"]) return 0;
+    if ([domain isEqual:@"com.apple.uikit"] && [name isEqual:@"ViewService-ExtensionSession"]) return RB_VIEW_SERVICE;
     if ([domain isEqual:@"com.apple.UIKit.KeyboardManagement.xpc"] && [name isEqual:@"Arbiter"]) return 0;
     if ([domain isEqual:@"com.apple.pagein-prefetching"] && [name isEqual:@"LaunchPrefetch"]) return RB_PREFETCH;
     if ([domain isEqual:@"com.apple.frontboard"] && [name isEqual:@"SystemShell-PreventIdleSleep"]) return RB_IDLE_GRANT;
@@ -239,11 +249,26 @@ static int storeGrant(NSNumber *owner, id key, NSObject *descriptor, pid_t targe
         if (attributes.count != 1 || owner.intValue == target ||
             ![processPath(owner.intValue) isEqual:@"/usr/libexec/audiomxd"]) return EPERM;
     }
-    // An audio background declaration alone cannot authorize microphone capture.
-    if (operation == RB_RECORDING) return EPERM;
 #ifdef RUNTIME_BUILTIN_SERVICE
-    if (operation == RB_WORKOUT && !runtime_motion_authorized()) return EPERM;
+    if (operation == RB_RECORDING || operation == RB_WORKOUT || operation == RB_BLUETOOTH) {
+        if (!runtime_hardware_allowed(operation, runtime_location_source_state())) return EPERM;
+        if (operation == RB_RECORDING && !runtime_declares_usage(target, @"NSMicrophoneUsageDescription")) return EPERM;
+        if (operation == RB_WORKOUT && !runtime_declares_usage(target, @"NSMotionUsageDescription")) return EPERM;
+        if (operation == RB_BLUETOOTH && !runtime_declares_usage(target, @"NSBluetoothAlwaysUsageDescription") &&
+            !runtime_declares_usage(target, @"NSBluetoothPeripheralUsageDescription")) return EPERM;
+    }
+#else
+    if (operation == RB_RECORDING || operation == RB_WORKOUT || operation == RB_BLUETOOTH) return EPERM;
 #endif
+    // Extensions have no application scene. Charge their launch and view
+    // assertions to the host while retaining the child as the RBS target.
+    NSNumber *extensionHost = extensionHosts[@(target)];
+    if (extensionHost && operation) {
+        if (operation != RB_EXTENSION && operation != RB_VIEW_SERVICE && operation != RB_GRANT)
+            return EPERM;
+        target = extensionHost.intValue;
+        if (operation == RB_GRANT) operation = RB_EXTENSION;
+    }
     if (operation == RB_PREFETCH) {
         if (target != owner.intValue) return EPERM;
         RBRecord app = {.role = RB_APP, .pid = target};
@@ -457,6 +482,18 @@ static void notifyAssertion(NSNumber *owner, id key, BOOL expired, int error) {
     }
 }
 
+#ifdef RUNTIME_BUILTIN_SERVICE
+static void hardwareChanged(NSDictionary *state) {
+    for (id key in executionGrants.allKeys) {
+        ExecutionGrant grant;
+        [executionGrants[key] getValue:&grant size:sizeof grant];
+        if (runtime_hardware_allowed(grant.operation, state) || revokeExecution(key)) continue;
+        [grants[@(grant.owner)] removeObjectForKey:key];
+        notifyAssertion(@(grant.owner), key, YES, EPERM);
+    }
+}
+#endif
+
 static void taskDeadline(RBRecord event) {
     for (id key in executionGrants.allKeys) {
         ExecutionGrant grant;
@@ -523,6 +560,9 @@ static void publishChange(RBRecord record) {
         revokeTargetGrants(handle);
         if (!handles[pid] || handles[pid] == handle) forgetProcess(pid);
         [observedHandles removeObjectForKey:pid];
+        [viewServices removeObjectForKey:pid];
+        [extensionIdentities removeObjectForKey:pid];
+        [extensionHosts removeObjectForKey:pid];
         [generations removeObjectForKey:pid];
     }
     dprintf(2, "RuntimeBoard event pid=%d generation=%u state=%d monitors=%u deaths=%u\n",
@@ -547,6 +587,7 @@ static void observeService(RBRecord record, BOOL notify) {
     if (!handle) return;
     handles[pid] = handle;
     rememberProcess(handle, notify);
+    if (extensionIdentities[pid]) finishLaunch([@"extension:" stringByAppendingString:pid.stringValue], handle, 0);
 }
 
 static int watchProcesses(void) {
@@ -579,6 +620,30 @@ static int watchProcesses(void) {
     return 0;
 }
 
+extern kern_return_t bootstrap_look_up(mach_port_t, const char *, mach_port_t *);
+
+// PlugInKit maps the workspace and view service launch identifiers to
+// the same listener. Publish both when the child handshakes, before UIKit
+// registers its domains. The host receives only the identifiers it requested.
+static NSDictionary *viewEndpoints(NSNumber *pid, NSSet *requested) {
+    NSString *service = viewServices[pid];
+    if (!service) return nil;
+    NSMutableSet *identifiers = [NSMutableSet setWithObjects:service, @"com.apple.frontboard.workspace-service", nil];
+    if (requested) [identifiers intersectSet:requested];
+    if (!identifiers.count) return nil;
+    NSString *alias = [NSString stringWithFormat:@"runtime.viewservice.%d", pid.intValue];
+    mach_port_t port = MACH_PORT_NULL;
+    xpc_object_t (*createSend)(mach_port_t) = dlsym(RTLD_DEFAULT, "xpc_mach_send_create");
+    if (!createSend || bootstrap_look_up(bootstrap_port, alias.UTF8String, &port)) return nil;
+    xpc_object_t send = createSend(port);
+    mach_port_deallocate(mach_task_self(), port);
+    id endpoint = [[NSClassFromString(@"RBSMachEndpoint") alloc] _initWithName:service nonLaunching:NO port:send];
+    if (!endpoint) return nil;
+    NSMutableDictionary *endpoints = [NSMutableDictionary dictionary];
+    for (NSString *identifier in identifiers) endpoints[identifier] = endpoint;
+    return endpoints;
+}
+
 static void sendResponse(xpc_connection_t peer, xpc_object_t reply, id value, int error, id launchContext) {
     if (!reply) return;
     @autoreleasepool {
@@ -592,6 +657,11 @@ static void sendResponse(xpc_connection_t peer, xpc_object_t reply, id value, in
             [encoder encodeCollection:value forKey:@"return-value"];
         else if (value)
             [encoder encodeObject:value forKey:@"return-value"];
+        if (!error && value && launchContext && extensionHosts[@([value pid])]) {
+            NSSet *requested = [launchContext managedEndpointLaunchIdentifiers];
+            NSDictionary *endpoints = requested.count ? viewEndpoints(@([value pid]), requested) : nil;
+            if (endpoints) [encoder encodeDictionary:endpoints forKey:@"managed-endpoint-by-launch-identifier"];
+        }
         if (!error && value && [[launchContext attributes] count]) {
             id token = [NSClassFromString(@"BSAuditToken") tokenFromXPCConnection:peer];
             NSNumber *owner = @([token pid]);
@@ -621,8 +691,6 @@ static void finishLaunch(NSString *bundle, id handle, int error) {
 }
 
 static void requestLaunch(xpc_connection_t peer, xpc_object_t reply, id launchContext, NSString *identifier) {
-    const char *bundle = identifier.UTF8String;
-    size_t length = strlen(bundle) + 1;
     NSMutableArray *pending = launchReplies[identifier];
     if (!pending) {
         pending = [NSMutableArray array];
@@ -634,16 +702,20 @@ static void requestLaunch(xpc_connection_t peer, xpc_object_t reply, id launchCo
     } copy]}];
     if (pending.count > 1) return;
 
-    struct { mach_msg_header_t header; char bundle[RB_LAUNCH_PAYLOAD_MAX]; } msg = {0};
-    msg.header.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, 0);
-    msg.header.msgh_remote_port = bootstrap_port;
-    msg.header.msgh_size = sizeof(msg.header) + length;
-    msg.header.msgh_id = RB_LAUNCH_APP;
-    memcpy(msg.bundle, bundle, length);
-    if (mach_msg(&msg.header, MACH_SEND_MSG | MACH_SEND_TIMEOUT, msg.header.msgh_size,
-                 0, MACH_PORT_NULL, 1000, MACH_PORT_NULL) != KERN_SUCCESS) {
-        finishLaunch(identifier, nil, EIO);
-        return;
+    if (![identifier hasPrefix:@"extension:"]) {
+        const char *bundle = identifier.UTF8String;
+        size_t length = strlen(bundle) + 1;
+        struct { mach_msg_header_t header; char bundle[RB_LAUNCH_PAYLOAD_MAX]; } msg = {0};
+        msg.header.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, 0);
+        msg.header.msgh_remote_port = bootstrap_port;
+        msg.header.msgh_size = sizeof(msg.header) + length;
+        msg.header.msgh_id = RB_LAUNCH_APP;
+        memcpy(msg.bundle, bundle, length);
+        if (mach_msg(&msg.header, MACH_SEND_MSG | MACH_SEND_TIMEOUT, msg.header.msgh_size,
+                     0, MACH_PORT_NULL, 1000, MACH_PORT_NULL) != KERN_SUCCESS) {
+            finishLaunch(identifier, nil, EIO);
+            return;
+        }
     }
     __weak NSMutableArray *expected = pending;
     dispatch_block_t timeout = dispatch_block_create(0, ^{
@@ -685,6 +757,12 @@ static int acquireDescriptor(NSNumber *pid, NSObject *descriptor, BOOL restoring
         error = EPERM;
         for (NSObject *handle in handles.allValues) {
             if (![target matchesProcess:handle]) continue;
+            NSNumber *parent = extensionHosts[@([handle pid])];
+            if (parent && ([parent isEqual:pid] || sceneHost)) {
+                targetPID = [handle pid];
+                error = 0;
+                break;
+            }
             RBRecord app = {.role = RB_APP, .pid = [handle pid]};
             NSString *bundle = applicationIdentifier([handle identity]);
             if ((playback || sceneHost || (workspace && bundle.length && !registeredApplication(bundle))) &&
@@ -750,6 +828,7 @@ static void handleRequest(xpc_connection_t peer, xpc_object_t message) {
                 finishLaunch(bundle, handle, 0);
             value = [NSClassFromString(@"RBSHandshakeResponse") new];
             [value setHandle:handle];
+            if (viewServices[pid]) [value setManagedEndpointByLaunchIdentifier:viewEndpoints(pid, nil)];
             id decoder = [NSClassFromString(@"RBSXPCCoder") coderWithMessage:message];
             NSObject *request = [decoder decodeObjectOfClass:NSClassFromString(@"RBSHandshakeRequest")
                                                      forKey:@"rbs_argument_0"];
@@ -830,8 +909,8 @@ static void handleRequest(xpc_connection_t peer, xpc_object_t message) {
             (applicationIdentifier([handle identity]) && !liveApplication(handle))) {
             error = ESRCH;
         } else if ([op isEqual:@"hostProcessForInstance:error:"]) {
-            // Independent applications and system daemons have no containing application.
-            value = nil;
+            NSNumber *host = extensionHosts[@(target)];
+            value = host ? handles[host] : nil;
         } else if (nameOnly) {
             value = path.lastPathComponent;
         } else {
@@ -840,7 +919,7 @@ static void handleRequest(xpc_connection_t peer, xpc_object_t message) {
             else {
                 NSString *directory = path.stringByDeletingLastPathComponent;
                 NSDictionary *info = nil;
-                if ([directory.pathExtension isEqual:@"app"]) {
+                if ([directory.pathExtension isEqual:@"app"] || [directory.pathExtension isEqual:@"appex"]) {
                     NSURL *url = [NSURL fileURLWithPath:[directory stringByAppendingPathComponent:@"Info.plist"]];
                     info = [NSDictionary dictionaryWithContentsOfURL:url error:nil];
                 }
@@ -916,7 +995,39 @@ static void handleRequest(xpc_connection_t peer, xpc_object_t message) {
         id target = [(NSObject *)launchContext identity];
         NSString *bundle = applicationIdentifier(target);
         BOOL sceneHost = !rb_call(RB_QUERY, &host, 0) && host.pid == pid.intValue;
-        if (!sceneHost && (rb_call(RB_QUERY, &app, 0) || app.state != RB_FOREGROUND ||
+        for (NSNumber *child in extensionIdentities) {
+            if (![extensionHosts[child] isEqual:pid] && !sceneHost) continue;
+            if ([extensionIdentities[child] isEqual:target]) {
+                value = handles[child];
+                break;
+            }
+        }
+        if (value) {
+            sendResponse(peer, reply, value, 0, launchContext);
+            return;
+        }
+        if ([processPath(pid.intValue) isEqual:@"/usr/libexec/pkd"] && target) {
+            id extension = [target respondsToSelector:@selector(extensionIdentity)] ? [target extensionIdentity] : nil;
+            NSString *identifier = [launchContext bundleIdentifier];
+            if (!identifier && [extension respondsToSelector:@selector(bundleIdentifier)]) identifier = [extension bundleIdentifier];
+            if (!identifier && [target respondsToSelector:@selector(xpcServiceIdentifier)])
+                identifier = [target xpcServiceIdentifier];
+            pid_t hostPID = [launchContext hostPid];
+            RBRecord child = {.pid = hostPID};
+            if (![identifier isKindOfClass:NSString.class] || !identifier.length ||
+                ![identifier getCString:child.bundle maxLength:sizeof child.bundle encoding:NSUTF8StringEncoding]) error = EINVAL;
+            else if (!(error = rb_call(RB_LAUNCH_EXTENSION, &child, 0))) {
+                NSNumber *key = @(child.pid);
+                viewServices[key] = [identifier stringByAppendingString:@".viewservice"];
+                extensionIdentities[key] = target;
+                extensionHosts[key] = @(hostPID);
+                value = handles[key];
+                if (!value && reply) {
+                    requestLaunch(peer, reply, launchContext, [@"extension:" stringByAppendingString:key.stringValue]);
+                    return;
+                }
+            }
+        } else if (!sceneHost && (rb_call(RB_QUERY, &app, 0) || app.state != RB_FOREGROUND ||
                            app.pid != pid.intValue)) {
             error = EPERM;
         } else if ((error = registeredApplication(bundle)) == 0) {
@@ -1003,6 +1114,9 @@ int runtime_board_start(void) {
     expirationWarnings = [NSMutableSet set];
     savedEndowments = [NSMutableDictionary dictionary];
     launchReplies = [NSMutableDictionary dictionary];
+    viewServices = [NSMutableDictionary dictionary];
+    extensionIdentities = [NSMutableDictionary dictionary];
+    extensionHosts = [NSMutableDictionary dictionary];
     launchTimeouts = [NSMutableDictionary dictionary];
     subscriptions = [NSMutableArray array];
     observedHandles = [NSMutableDictionary dictionary];
@@ -1017,6 +1131,15 @@ int runtime_board_start(void) {
     if (listener) {
         boardQueue = runtime_xpc_listener_queue(listener);
         dispatch_queue_set_specific(boardQueue, &queueKey, &queueKey, NULL);
+#ifdef RUNTIME_BUILTIN_SERVICE
+        dispatch_queue_t queue = boardQueue;
+        hardwareObserver = [[NSNotificationCenter defaultCenter] addObserverForName:RUNTIME_HARDWARE_STATE_CHANGED
+            object:nil queue:nil usingBlock:^(NSNotification *change) {
+                dispatch_async(queue, ^{
+                    if (queue == boardQueue) hardwareChanged(change.object);
+                });
+            }];
+#endif
     }
     dispatch_group_leave(initializing);
     if (!listener) runtime_board_stop();
@@ -1024,6 +1147,10 @@ int runtime_board_start(void) {
 }
 
 void runtime_board_stop(void) {
+#ifdef RUNTIME_BUILTIN_SERVICE
+    if (hardwareObserver) [[NSNotificationCenter defaultCenter] removeObserver:hardwareObserver];
+    hardwareObserver = nil;
+#endif
     RuntimeXpcListener *active = listener;
     listener = NULL;
     if (active) runtime_xpc_listener_stop(active);
@@ -1037,6 +1164,9 @@ void runtime_board_stop(void) {
         generations = nil;
         peerReferences = nil;
         launchReplies = nil;
+        viewServices = nil;
+        extensionIdentities = nil;
+        extensionHosts = nil;
         savedEndowments = nil;
         for (id key in executionGrants.allKeys) revokeExecution(key);
         executionGrants = nil;

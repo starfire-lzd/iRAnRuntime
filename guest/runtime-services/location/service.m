@@ -7,6 +7,7 @@
 #import "source.h"
 #import "synchronous.h"
 #import "../board/execution.h"
+#import "../permissions/service.h"
 extern pid_t runtime_peer_pid(xpc_connection_t) __asm__("_xpc_connection_get_pid");
 
 // 24B156 CoreLocation serializes the packed clientLocation value, not an archived CLLocation.
@@ -116,6 +117,7 @@ static CLLocation *locationFromFix(NSArray<NSNumber *> *v) {
 static void sourceEvent(NSDictionary *event) {
     int kind = [event[@"kind"] intValue];
     if (kind == 1) {
+        runtime_permissions_update(event);
         for (LocationPeer *peer in clients) authorization(peer, event);
         updateDemand(event);
         return;
@@ -273,6 +275,7 @@ void runtime_location_stop(void) {
     runtime_location_sync_stop();
     runtime_location_source_stop();
     runtime_xpc_listener_stop(registration);
+    runtime_permissions_update(nil);
     registration = NULL;
     calibration = nil;
     clients = nil;

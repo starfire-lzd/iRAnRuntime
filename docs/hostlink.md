@@ -19,9 +19,11 @@ Debug 和 Release 首页都从应用私有目录 `files/runtime/root/private/var
 
 普通应用使用原生 AVAudioSession 和播放器。RuntimeManager 按 Mach 服务请求启动 audiomxd，无需车载连接。RuntimeBoard 按进程实例提供 Info.plist 字段，后台执行资格由 RuntimeManager 管理。
 
-audiomxd 加载固件的 [VirtualAudio.plugin](dependencies.md#原生虚拟音频设备) 管理虚拟设备与路由，同时加载 [RuntimeAudio](../guest/runtime-audio/) 提供两台逻辑设备。VirtualAudio 初始化期间只允许有限的设备 UID，通过 `Null_Device` 和 `null` 传输类型建立初始路由。序列化上下文就绪后才枚举普通设备。空设备有独立时钟和客户端计数，不打开 HostLink。
+audiomxd 加载固件的 [VirtualAudio.plugin](dependencies.md#原生虚拟音频设备) 管理虚拟设备与路由，同时加载 [RuntimeAudio](../guest/runtime-audio/) 提供三台逻辑设备。VirtualAudio 初始化期间只允许有限的设备 UID，通过 `Null_Device` 和 `null` 传输类型建立初始路由。序列化上下文就绪后才枚举普通设备。空设备有独立时钟和客户端计数，不打开 HostLink。
 
 `RuntimeAudio` 通过 HAL 的 HDMI 数字输出类型交付立体声，Guest 可见端口为 `phdm`。Android 负责实际扬声器选择和硬件保护，无需外接显示器。数字输出的首个客户端 StartIO 打开 `/dev/idroid-audio`，使用生成的 HostLink 编码器写入格式头。WriteMix 交付 48 kHz 双声道 Float32 PCM，最后一个客户端 StopIO 关闭设备。RuntimeService 在 Guest 运行期间持有唯一的 AudioLink，按格式创建 AudioTrack 并处理部分写入。面板重建和车载连接变化不影响音频设备。独立探针由面板持有 AudioLink。蓝牙扬声器由 Android 选择，Guest 不加载依赖 bluetoothd 的 BTAudioHALPlugin。音频传输不判断进程是否可以挂起。
+
+内置输入设备 `DigitalMic` 由 VirtualAudio 发布为 `pmbi`。仅手机的 audiomxd 可打开 `/dev/idroid-mic-demand` 和 `/dev/idroid-mic-pcm`。两个私有 FIFO 分别传递 HAL 的读请求和 48 kHz 单声道 Int16 PCM，均位于 Guest 根目录外。MicrophoneLink 收到读请求后核对权限和 AppOps，给 RuntimeService 增加 microphone 类型并打开 AudioRecord。HAL 将同一单声道样本复制到原生输入图所需的四个 Float32 通道，欠载部分填零。最后一个客户端停止、授权失效或读请求中断超过 300 ms 后释放采集和麦克风前台类型，保留同时使用的定位类型。
 
 ### 内建扬声器与数字端口
 
