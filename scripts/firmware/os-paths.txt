@@ -9,6 +9,7 @@ System/Library/Extensions/IOHIDFamily.kext/PlugIns/IOHIDLib.plugin
 System/Library/FeatureFlags
 System/Library/Fonts
 System/Library/Frameworks/CarPlay.framework
+System/Library/Frameworks/CFNetwork.framework
 System/Library/Frameworks/CoreFoundation.framework
 System/Library/Frameworks/CoreText.framework
 System/Library/Frameworks/ExtensionFoundation.framework

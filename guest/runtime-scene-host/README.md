@@ -1,6 +1,8 @@
 # RuntimeSceneHost 场景宿主
 
-主屏单窗口路径使用 BackBoard 的原生 Core Animation 服务。应用需要已激活的 UIKit 场景和已提交的窗口 CAContext。宿主通过自己远程 CAContext 中的 CALayerHost 关联窗口上下文，由 QuartzCore 和 BackBoard 完成授权检查。
+主屏窗口托管使用 BackBoard 的原生 Core Animation 服务。应用需要已激活的 UIKit 场景和已提交的窗口 CAContext。宿主通过自己远程 CAContext 中的 CALayerHost 关联窗口上下文，由 QuartzCore 和 BackBoard 完成授权检查。
+
+每个场景使用图层容器合成所有非键盘窗口，每个窗口上下文对应一个 CALayerHost。窗口按原生 FBSceneLayer 的 level 排序，同层级保留原生顺序。新增窗口不替换底层窗口，移除窗口后恢复下方内容；键盘及键盘代理层由输入服务管理。
 
 [Gradle 构建](../../docs/build.md)包含 `:app:buildSceneHost`。多场景及外接屏设计见[显示与工作区](../../docs/display.md)。
 

@@ -29,7 +29,7 @@
 | lsd、installd、containermanagerd | Guest 原生，应用查询、安装与容器管理 | 使用固件服务声明、安装记录和容器元数据 |
 | iconservicesagent | Guest 原生，生成和缓存图标 | 依赖应用目录、图标资源和服务用户目录 |
 | [RuntimeBoard](../guest/runtime-services/board/service.m) | Guest 自研，进程句柄、宿主查询、[执行与资源断言](runtime-board.md)、应用及系统守护进程的状态订阅和退出通知 | 接受 RunningBoardServices 的 XPC 请求及 [audiomxd 后台播放断言](../guest/runtime-services/board/README.md#后台播放断言)，通过[执行请求接口](../guest/runtime-services/board/execution.h)统一管理短任务、播放和定位的执行资格，RuntimeManager 结合各屏可见性协调挂起与恢复 |
-| [RuntimeSceneHost](../guest/runtime-scene-host/main.m) | Guest 自研，工作区与图层协调 | 按显示器管理场景和可见性，保留后台窗口，按 renderID 恢复正文图层并核对渲染结果，登记键盘工作区，输入服务重建后恢复前台编辑场景，向 FrontBoard 请求应用退出，按进程代次清理图层 |
+| [RuntimeSceneHost](../guest/runtime-scene-host/main.m) | Guest 自研，工作区与图层协调 | 按显示器管理场景和可见性，按层级合成场景内窗口，保留后台窗口并按 renderID 恢复上下文，登记键盘工作区，输入服务重建后恢复前台编辑场景，向 FrontBoard 请求应用退出，按进程代次清理图层 |
 | backboardd | Guest 原生，显示和输入 | 通过 IOKit、HID 和图形桥接访问宿主设备 |
 | configd、wifid | Guest 原生，网络配置与无线状态 | [网络设备与路径](network.md) |
 | com.apple.systemstatusd | Guest 原生，按需启动 | 接收 audiomxd 的麦克风使用归属和系统状态请求 |
@@ -83,4 +83,4 @@ RuntimeServices 是 RuntimeManager 监督的单一服务宿主。DNS、信任服
 
 NativePanelActivity 持有硬件桥，RuntimeService 持有 GPU 和 Guest。返回首页保留面板实例和会话，停止或启动失败结束面板并清理资源；系统销毁面板后的无线恢复仍需设备验收。
 
-原生网页组件的扩展点资源、LaunchServices 注册及验证入口见 [原生网页组件](../guest/runtime-webkit/README.md)。
+原生网页组件的扩展点资源、LaunchServices 注册、CFNetwork 公共后缀数据及验证入口见 [原生网页组件](../guest/runtime-webkit/README.md)。
