@@ -8,6 +8,8 @@ def guestAssets = layout.buildDirectory.dir('generated/guest/assets')
 def diagnosticAssets = layout.buildDirectory.dir('generated/diagnostic/assets')
 def debugRuntimeAssets = layout.buildDirectory.dir('generated/apk-assets/debug-runtime')
 def standaloneGuest = layout.buildDirectory.dir('standalone/guest')
+def includeAppleResources = providers.gradleProperty('runtimeIncludeAppleResources')
+        .map { it.toBoolean() }.getOrElse(false)
 def firmwareRoot = rootProject.file(providers.gradleProperty('runtimeFirmwareRoot')
         .getOrElse('local/firmware/root'))
 
@@ -209,6 +211,41 @@ tasks.named('preBuild') { dependsOn buildRuntimeGpu, sceneHost, gpuBundle }
 def runtimeAssets = layout.buildDirectory.dir('generated/runtime/assets')
 android.sourceSets.main.assets.setSrcDirs([runtimeAssets])
 android.androidResources.noCompress += ['rtd']
+def firmwareTools = layout.buildDirectory.dir('generated/fwprep/jni')
+android.sourceSets.main.jniLibs.srcDir(firmwareTools)
+def buildAndroidFwprep = tasks.register('buildAndroidFwprep', Exec) {
+    workingDir rootProject.projectDir
+    inputs.dir rootProject.file('tools/fwprep')
+    inputs.file rootProject.file('scripts/build-fwprep.sh')
+    inputs.property 'ndk', android.ndkVersion
+    outputs.file firmwareTools.map { it.file('arm64-v8a/libfwprep.so') }
+    environment 'ANDROID_HOME', android.sdkDirectory.absolutePath
+    environment 'ANDROID_NDK', new File(android.sdkDirectory, "ndk/${android.ndkVersion}").absolutePath
+    def tools = rootProject.file('build/toolchain')
+    if (new File(tools, 'go/bin/go').isFile()) {
+        environment 'GOROOT', "$tools/go"
+        environment 'GOCACHE', "$tools/cache"
+        environment 'GOMODCACHE', "$tools/mod"
+        environment 'PATH', "$tools/go/bin:" + System.getenv('PATH')
+    }
+    commandLine 'bash', 'scripts/build-fwprep.sh', 'android'
+    doLast {
+        project.sync {
+            from rootProject.file('build/android/fwprep')
+            rename { 'libfwprep.so' }
+            into firmwareTools.get().dir('arm64-v8a')
+        }
+    }
+}
+def setupAssets = layout.buildDirectory.dir('generated/setup/assets')
+def stageRuntimeSetup = tasks.register('stageRuntimeSetup', Sync) {
+    from rootProject.file('scripts/firmware/os-paths.txt')
+    from rootProject.file('scripts/firmware/cryptex-paths.txt')
+    from rootProject.file('guest/runtime-webkit/prepare-data.sh')
+    into setupAssets.map { it.dir('runtime-setup') }
+}
+android.sourceSets.main.assets.srcDir(setupAssets)
+tasks.named('preBuild') { dependsOn buildAndroidFwprep, stageRuntimeSetup }
 def prepareFirmwareTool = tasks.register('buildHostFwprep', Exec) {
     workingDir rootProject.projectDir
     inputs.dir rootProject.file('tools/fwprep')
@@ -225,10 +262,15 @@ def prepareFirmwareTool = tasks.register('buildHostFwprep', Exec) {
 }
 
 def packageRuntimeAssets = tasks.register('packageRuntimeAssets', Exec) {
-    dependsOn tasks.named('buildGuestMain'), gpuBundle, prepareFirmwareTool
-    inputs.dir firmwareRoot
+    dependsOn tasks.named('buildGuestMain'), gpuBundle
+    inputs.property 'runtimeIncludeAppleResources', includeAppleResources
+    if (includeAppleResources) {
+        dependsOn prepareFirmwareTool
+        inputs.dir firmwareRoot
+        inputs.dir rootProject.file('local/carplay')
+        inputs.file rootProject.file('build/host/fwprep')
+    }
     inputs.dir guestAssets
-    inputs.dir rootProject.file('local/carplay')
     inputs.files rootProject.files('scripts/package-runtime-assets.py',
             'guest/runtime-webkit/prepare-data.sh', 'guest/runtime-manager/providers.plist',
             'guest/runtime-render/EventProcessorConfiguration.plist',
@@ -237,13 +279,13 @@ def packageRuntimeAssets = tasks.register('packageRuntimeAssets', Exec) {
             'guest/runtime-render/com.apple.assistant.support.plist',
             'guest/runtime-render/com.apple.assistant.backedup.plist',
             'guest/runtime-ea-consumer/Info.plist')
-    inputs.file rootProject.file('build/host/fwprep')
     outputs.dir runtimeAssets
     // The packager compares file metadata and only recompresses changed inputs.
     outputs.upToDateWhen { false }
-    commandLine 'python3', rootProject.file('scripts/package-runtime-assets.py'),
-            firmwareRoot, guestAssets.get().asFile,
-            runtimeAssets.get().asFile, layout.buildDirectory.dir('runtime-staging').get().asFile
+    def arguments = ['python3', rootProject.file('scripts/package-runtime-assets.py')]
+    if (!includeAppleResources) arguments += '--no-apple-resources'
+    commandLine arguments + [firmwareRoot, guestAssets.get().asFile,
+            runtimeAssets.get().asFile, layout.buildDirectory.dir('runtime-staging').get().asFile]
 }
 tasks.named('preBuild') { dependsOn packageRuntimeAssets }
 

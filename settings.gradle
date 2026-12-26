@@ -15,5 +15,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = 'AndroidRuntime'
+rootProject.name = 'iRAnRuntime'
 include ':app'

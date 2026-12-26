@@ -13,6 +13,20 @@
 
 依赖已缓存时可加 `--offline`。项目只有 [`:app`](../app/build.gradle) 一个模块。查看编译任务用 `./gradlew :app:tasks --all`。
 
+## GitHub 自动出包
+
+[APK 流水线](../.github/workflows/build-apk.yml) 在推送 `main` 或从 Actions 页面手动运行时，执行 `:app:assembleDebug`。成功后从本次运行的 Artifacts 下载 `iRAnRuntime-debug-运行编号`，解压得到 `app-debug.apk`。产物保留 7 天，包含自研组件和 Debug 诊断能力，使用 Android Debug 签名。APK 不包含 Apple 固件、系统框架和共享缓存。
+
+### 执行环境
+
+使用 GitHub 托管的 `xcode-27` macOS runner 和 Xcode 27.2，无需注册自己的 Mac 或上传固件。流水线安装 JDK 17、Android SDK 35、NDK `30.0.16248370`、CMake 3.22.1 和 `tools/fwprep/go.mod` 指定的 Go 版本，按 GPU 锁定清单获取源码并准备 Rust Android target。Turnip 驱动与加载组件由锁定源码构建，随 APK 提供；PanVK 不在此流水线中构建。
+
+在 Actions 中选择 `iRAnRuntime APK` → Run workflow 可手动构建。完成构建并上传 APK 才表示自动出包通过；安装、首次下载、启动与设备功能按[测试说明](testing.md)单独验收。
+
+### 已知限制
+
+Release 签名与 GitHub Releases 发布尚未接入。GitHub 托管环境的 Debug 签名可能随构建机更换而变化，签名不一致时不能直接覆盖安装旧包。
+
 ## 当前任务和产物
 
 | Gradle 任务 | 输入与工具 | 产物或使用方 |
@@ -25,19 +39,21 @@
 | `buildRuntimeDns`、`buildRuntimeTrust` | 自研 DNS 和信任服务源码 | `app/build/standalone/guest/` 下的独立诊断程序，正式包使用 RuntimeServices |
 | `stageGpuBundle` | `buildRuntimeGpu` 从同套源码构建的 reims 图形资源 | `app/build/generated/guest/assets/reims-graphics.bundle/` |
 | `buildHostFwprep` | Go、cgo、`scripts/build-fwprep.sh host` | 构建机使用的 `build/host/fwprep` |
+| `buildAndroidFwprep` | Go、cgo、NDK、`scripts/build-fwprep.sh android` | APK 的 `libfwprep.so`，首次运行提取和准备固件 |
+| `stageRuntimeSetup` | 固件路径清单、项目 Data 初始化脚本 | APK 的 `runtime-setup/`，供设备准备工具读取 |
 | `buildH264H7Videoencoder` | Guest 视频编码器、Xcode iPhoneOS SDK | `H264H7.videoencoder`，部署到 Guest 的 `/System/Library/VideoEncoders/` |
 | `buildRuntimeAudio` | Xcode 的 macOS SDK 提供 AudioServerPlugIn 声明，iPhoneOS SDK 编译插件，依赖 generateHostLinkProtocol | `RuntimeAudio.driver`，进入 Guest 的 `System/Library/Audio/Plug-Ins/HAL` |
-| `packageRuntimeAssets` | 固件、Guest 资产、Python 3、fwprep | `app/build/generated/runtime/assets/`，随 APK 打包 |
+| `packageRuntimeAssets` | Guest 资产、Python 3 | `app/build/generated/runtime/assets/`，仅打包项目组件和配置 |
 
-`main` 源集统一接入原生库、Guest 服务和运行资源，Debug、Release 使用同一组构建任务及资源目录。`preBuild` 汇集组件任务，`packageRuntimeAssets` 显式依赖服务和宿主 fwprep 的构建产物，并声明固件、无线资源及生成工具输入。资源工具每次扫描文件元数据，仅重压缩变化的文件。两个变体均重新执行最终 APK 打包，以适配超过 2 GiB 的资源归档。
+`main` 源集统一接入原生库、Guest 服务和运行资源，Debug、Release 使用同一组构建任务及资源目录。`preBuild` 汇集组件、设备 fwprep 和初始化脚本，`packageRuntimeAssets` 显式依赖服务与图形 bundle。资源工具每次扫描文件元数据，仅重压缩变化的文件。两个变体均重新执行最终 APK 打包。
 
-固件根目录默认是 `local/firmware/root/`，可通过 `-PruntimeFirmwareRoot=/path/to/root` 覆盖；系统资源采用该路径，图形 bundle 由 `buildRuntimeGpu` 构建。GPU 源码配置见[依赖说明](dependencies.md)，驱动从 `local/gpu/driver/` 打包。
+标准构建不读取 `local/firmware/root/` 或 `local/carplay/`。仅供本地研究的完整资源构建可显式传入 `-PruntimeIncludeAppleResources=true`，并按本文末尾准备输入，`-PruntimeFirmwareRoot=/path/to/root` 可指定固件根目录。图形 bundle 由 `buildRuntimeGpu` 构建。GPU 源码配置见[依赖说明](dependencies.md)，驱动从 `local/gpu/driver/` 打包。
 
-APK 构建不读取用户 IPA，不生成预装应用。安装后的首页通过系统文件选择器导入应用，由 Android Host 进程内解析和解包；本地测试样本独立于 APK 资源和构建依赖。APK 不打包 Go 运行时工具。
+APK 构建不读取用户 IPA，不生成预装应用。安装后的首页通过系统文件选择器导入应用，由 Android Host 进程内解析和解包；本地测试样本独立于 APK 资源和构建依赖。fwprep 仅用于首次固件准备，不参与 IPA 安装。
 
-[资源打包工具](../scripts/package-runtime-assets.py) 保留同版固件的 `System/Library/xpc/launchd.plist`，将[补充服务声明](../guest/runtime-manager/providers.plist) 放入 `/usr/local/share/runtime/`。服务发现、进程环境与启动顺序由 [RuntimeManager](runtime-manager.md) 管理。
+[资源打包工具](../scripts/package-runtime-assets.py) 将[补充服务声明](../guest/runtime-manager/providers.plist) 放入 `/usr/local/share/runtime/`。设备首次准备从固件提取同版 `System/Library/xpc/launchd.plist`。服务发现、进程环境与启动顺序由 [RuntimeManager](runtime-manager.md) 管理。
 
-设备固件探针还可通过 `scripts/build-fwprep.sh android` 交叉编译 `build/android/fwprep`。常规 APK 构建由 Gradle 调用宿主工具。
+设备固件探针还可通过 `scripts/build-fwprep.sh android` 交叉编译 `build/android/fwprep`。常规 APK 构建由 Gradle 调用同一入口并打包到原生库目录，设备从该可执行目录启动工具。
 
 [Guest CMake 构建设计](guest-cmake.md)列出目标依赖、特殊签名和迁移验收。正式目标用 `./gradlew :app:buildGuestMain`，五项 Debug 诊断用 `./gradlew :app:buildGuestDiagnostic`。一次请求可并列多个单目标，同一构建树只运行一次 Ninja。
 

@@ -139,11 +139,66 @@ def add_browser_engine_metadata(sources, staging):
     sources[metadata] = target
 
 
+def add_tree(sources, root, prefix='', exclude=()):
+    for base, directories, files in os.walk(root):
+        relative = Path(base).relative_to(root)
+        def included(name):
+            candidate = (relative / name).as_posix()
+            return not any(candidate == path or candidate.startswith(path + '/') for path in exclude)
+        directories[:] = [name for name in directories if included(name)]
+        for name in directories + files:
+            if not included(name): continue
+            path = Path(base) / name
+            sources[(Path(prefix) / path.relative_to(root)).as_posix()] = path
+
+
+def add_project_sources(sources, repo, services):
+    sources['usr/local/share/runtime/providers.plist'] = repo / 'guest/runtime-manager/providers.plist'
+    render = repo / 'guest/runtime-render'
+    sources['System/Library/BackBoard/EventProcessorConfiguration.plist'] = render / 'EventProcessorConfiguration.plist'
+    sources['private/var/Managed Preferences/mobile/com.apple.springboard.plist'] = render / 'com.apple.springboard.plist'
+    for name in ('com.apple.purplebuddy.plist', 'com.apple.assistant.support.plist', 'com.apple.assistant.backedup.plist'):
+        sources['private/var/mobile/Library/Preferences/' + name] = render / name
+    sources['usr/local/libexec/runtime-ea-consumer.app/Info.plist'] = repo / 'guest/runtime-ea-consumer/Info.plist'
+    for source, destination in {
+        'runtime-installer': 'usr/local/bin/runtime-installer',
+        'runtime-ea-consumer': 'usr/local/libexec/runtime-ea-consumer.app/runtime-ea-consumer',
+        'H264H7.videoencoder': 'System/Library/VideoEncoders/H264H7.videoencoder',
+        'RuntimeManager': 'usr/local/bin/runtime-manager',
+        'RuntimeServices': 'usr/local/bin/runtime-services',
+        'runtime-scene-host': 'usr/local/bin/runtime-scene-host',
+        'libRuntimeTouch.dylib': 'usr/local/lib/libRuntimeTouch.dylib',
+        'libRuntimeCarPlayPairing.dylib': 'usr/local/lib/libRuntimeCarPlayPairing.dylib',
+        'libRuntimeCarPlaySession.dylib': 'usr/local/lib/libRuntimeCarPlaySession.dylib',
+        'libRuntimeCarPlayService.dylib': 'usr/local/lib/libRuntimeCarPlayService.dylib',
+        'libRuntimeCarPlayApp.dylib': 'usr/local/lib/libRuntimeCarPlayApp.dylib',
+    }.items(): sources[destination] = services / source
+    driver = 'System/Library/Audio/Plug-Ins/HAL/RuntimeAudio.driver'
+    sources[driver] = services / 'RuntimeAudio.driver'
+    add_tree(sources, sources[driver], driver)
+    add_tree(sources, services / 'reims-graphics.bundle', 'System/Library/Extensions/reims-graphics.bundle')
+
+
 def main():
     repo = Path(__file__).resolve().parents[1]
-    firmware, services, output, staging = map(Path, sys.argv[1:5])
-    if len(sys.argv) != 5:
-        raise SystemExit('Usage: package-runtime-assets.py FIRMWARE SERVICES OUTPUT STAGING')
+    arguments = sys.argv[1:]
+    include_apple = True
+    if arguments and arguments[0] == '--no-apple-resources':
+        include_apple = False
+        arguments = arguments[1:]
+    if len(arguments) != 4:
+        raise SystemExit('Usage: package-runtime-assets.py [--no-apple-resources] FIRMWARE SERVICES OUTPUT STAGING')
+    firmware, services, output, staging = map(Path, arguments)
+    if include_apple:
+        package_full(repo, firmware, services, output, staging)
+    else:
+        sources = {}
+        add_project_sources(sources, repo, services)
+        output.mkdir(parents=True, exist_ok=True)
+        package_files(sources, output)
+
+
+def package_full(repo, firmware, services, output, staging):
     staging = staging / 'system'
     state = {'tools': {
         name: (repo / name).stat().st_mtime_ns for name in (
@@ -188,23 +243,12 @@ def main():
     if not audio.exists():
         audio.write_bytes(plistlib.dumps({'Audio/Video': 'SystemSoundsAndHaptics~Default'}))
     sources = {}
-    def add_tree(root, prefix='', exclude=()):
-        for base, directories, files in os.walk(root):
-            relative = Path(base).relative_to(root)
-            def included(name):
-                candidate = (relative / name).as_posix()
-                return not any(candidate == path or candidate.startswith(path + '/') for path in exclude)
-            directories[:] = [name for name in directories if included(name)]
-            for name in directories + files:
-                if not included(name): continue
-                path = Path(base) / name
-                sources[(Path(prefix) / path.relative_to(root)).as_posix()] = path
     # Project-owned components come only from the declared build outputs.
     # Android routes Bluetooth output. The iOS HAL plug-in retries bluetoothd continuously.
-    add_tree(firmware, exclude=('usr/local', 'usr/libexec/MobileGestaltHelper',
+    add_tree(sources, firmware, exclude=('usr/local', 'usr/libexec/MobileGestaltHelper',
                                 'System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver'))
     expand_system_extensions(sources, firmware)
-    add_tree(desktop / 'resources')
+    add_tree(sources, desktop / 'resources')
     normalize_cryptex_layout(sources, staging)
     add_browser_engine_metadata(sources, staging)
     # The trimmed firmware has no contact autofill database. AutoFillUI requires
@@ -231,40 +275,21 @@ def main():
         if path.startswith(icons) and not path.startswith(icons + 'com.apple.'):
             del sources[path]
     sources['Applications/CarPlay.app'] = desktop / 'CarPlay.app'
-    add_tree(desktop / 'CarPlay.app', 'Applications/CarPlay.app')
-    add_tree(desktop / 'SystemConfiguration', 'System/Library/SystemConfiguration')
-    add_tree(desktop / 'powerd.bundle', 'System/Library/CoreServices/powerd.bundle')
+    add_tree(sources, desktop / 'CarPlay.app', 'Applications/CarPlay.app')
+    add_tree(sources, desktop / 'SystemConfiguration', 'System/Library/SystemConfiguration')
+    add_tree(sources, desktop / 'powerd.bundle', 'System/Library/CoreServices/powerd.bundle')
     sources['usr/libexec/configd'] = desktop / 'configd'
-    sources['usr/local/share/runtime/providers.plist'] = repo / 'guest/runtime-manager/providers.plist'
     sources['Library/Preferences/SystemConfiguration'] = sc
-    render = repo / 'guest/runtime-render'
-    sources['System/Library/BackBoard/EventProcessorConfiguration.plist'] = render / 'EventProcessorConfiguration.plist'
     # An empty inventory lets AssistantServices cache the absence of offline dictation models.
     dictation = staging / 'private/var/Managed Preferences/mobile/com.apple.assistant.support.plist'
     dictation.write_bytes(plistlib.dumps({'Offline Dictation Status': {}}))
-    sources['private/var/Managed Preferences/mobile/com.apple.springboard.plist'] = render / 'com.apple.springboard.plist'
-    for name in ('com.apple.purplebuddy.plist', 'com.apple.assistant.support.plist', 'com.apple.assistant.backedup.plist'):
-        sources['private/var/mobile/Library/Preferences/' + name] = render / name
-    sources['usr/local/libexec/runtime-ea-consumer.app/Info.plist'] = repo / 'guest/runtime-ea-consumer/Info.plist'
     sources['System/Library/PrivateFrameworks/HDRProcessing.framework'] = hdr
     sources['System/Library/PrivateFrameworks/WebCore.framework'] = webcore
     sources['System/Library/PrivateFrameworks/WebCore.framework/Info.plist'] = webcore / 'Info.plist'
     for name in ('etc', 'var', 'tmp'): sources[name] = staging / name
     for directory in ('private', 'usr'):
-        if (staging / directory).exists(): add_tree(staging / directory, directory)
-    for source, destination in {
-        'runtime-installer': 'usr/local/bin/runtime-installer',
-        'runtime-ea-consumer': 'usr/local/libexec/runtime-ea-consumer.app/runtime-ea-consumer',
-        'H264H7.videoencoder': 'System/Library/VideoEncoders/H264H7.videoencoder',
-        'RuntimeManager': 'usr/local/bin/runtime-manager',
-        'RuntimeServices': 'usr/local/bin/runtime-services',
-        'runtime-scene-host': 'usr/local/bin/runtime-scene-host',
-        'libRuntimeTouch.dylib': 'usr/local/lib/libRuntimeTouch.dylib',
-        'libRuntimeCarPlayPairing.dylib': 'usr/local/lib/libRuntimeCarPlayPairing.dylib',
-        'libRuntimeCarPlaySession.dylib': 'usr/local/lib/libRuntimeCarPlaySession.dylib',
-        'libRuntimeCarPlayService.dylib': 'usr/local/lib/libRuntimeCarPlayService.dylib',
-        'libRuntimeCarPlayApp.dylib': 'usr/local/lib/libRuntimeCarPlayApp.dylib',
-    }.items(): sources[destination] = services / source
+        if (staging / directory).exists(): add_tree(sources, staging / directory, directory)
+    add_project_sources(sources, repo, services)
     for relative in tuple(sources):
         if not relative.startswith(('usr/local/', 'System/Library/VideoEncoders/')): continue
         for parent in Path(relative).parents:
@@ -275,10 +300,6 @@ def main():
             prepared.mkdir(parents=True, exist_ok=True)
             prepared.chmod(0o755)
             sources[directory] = prepared
-    driver = 'System/Library/Audio/Plug-Ins/HAL/RuntimeAudio.driver'
-    sources[driver] = services / 'RuntimeAudio.driver'
-    add_tree(sources[driver], driver)
-    add_tree(services / 'reims-graphics.bundle', 'System/Library/Extensions/reims-graphics.bundle')
     for folder in ('mobile/Library/Preferences', 'preferences'):
         sources[f'private/var/{folder}/com.apple.audiomxd.plist'] = audio
     for name in ('System/Library/xpc/launchd.plist', 'Applications/CarPlay.app/CarPlay',

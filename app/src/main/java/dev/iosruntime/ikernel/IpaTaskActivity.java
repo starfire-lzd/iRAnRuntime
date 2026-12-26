@@ -131,7 +131,7 @@ public final class IpaTaskActivity extends Activity {
             setContentView(loading);
             String id = app.getString("id");
             if (RuntimeService.stopping) fail("运行环境正在停止");
-            else showPanel(id);
+            else RuntimeFirmwareConsent.ensure(this, () -> showPanel(id));
         } catch (Exception error) {
             fail(error.toString());
         }

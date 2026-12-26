@@ -147,8 +147,11 @@ public final class RuntimeService extends Service {
             File root = new File(base, "root");
             long start = android.os.SystemClock.elapsedRealtime();
             java.util.function.Consumer<String> report = message -> { if (!stopping) progress(message); };
+            if (!RuntimeFirmware.isReady(this) && !RuntimeStorage.settings(this).getBoolean(RuntimeFirmware.CONSENT, false))
+                throw new java.io.IOException("请先确认 Apple 固件下载与使用提示");
             if (repair) RuntimeAssets.repair(this, base, report);
             else RuntimeAssets.install(this, base, report);
+            if (RuntimeFirmware.ensure(this, base, report)) RuntimeAssets.repair(this, base, report);
             android.util.Log.i("AndroidRuntime", "Runtime assets ready in "
                     + (android.os.SystemClock.elapsedRealtime() - start) + " ms");
             if (stopping) return;
@@ -416,6 +419,7 @@ public final class RuntimeService extends Service {
             status = "正在停止";
             stateChanged();
             if (worker != null) worker.interrupt();
+            RuntimeFirmware.stop();
             closeProcesses();
         }
         closeLocationBridge();

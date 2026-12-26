@@ -14,6 +14,55 @@ spec.loader.exec_module(packager)
 
 
 class RuntimeAssetPackaging(unittest.TestCase):
+    def test_project_only_mode_does_not_read_apple_resources(self):
+        import sys
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory)
+            services, output, staging = [repo / name for name in ('services', 'output', 'staging')]
+            # Build the fixture from the common mapping, using no firmware or desktop tree.
+            sources = {}
+            packager.add_project_sources(sources, repo, services)
+            for relative, source in sources.items():
+                if relative.endswith('RuntimeAudio.driver'):
+                    source.mkdir(parents=True)
+                    (source / 'RuntimeAudio').write_bytes(b'project audio')
+                else:
+                    source.parent.mkdir(parents=True, exist_ok=True)
+                    source.write_bytes(relative.encode())
+            graphics = services / 'reims-graphics.bundle/Contents/Info.plist'
+            graphics.parent.mkdir(parents=True)
+            graphics.write_bytes(b'project graphics')
+            # Stale full-mode staging and assets must not enter the reduced APK.
+            stale = staging / 'system/usr/lib/apple.dylib'
+            stale.parent.mkdir(parents=True)
+            stale.write_bytes(b'apple library')
+            output.mkdir()
+            retired = 'usr/lib/apple.dylib'
+            packager.package_files({retired: stale}, output)
+            original_walk = os.walk
+            def walk(root, *args, **kwargs):
+                self.assertTrue(Path(root).is_relative_to(services), root)
+                return original_walk(root, *args, **kwargs)
+            with mock.patch.object(packager, '__file__', str(repo / 'scripts/package-runtime-assets.py')), \
+                    mock.patch.object(sys, 'argv', ['package-runtime-assets.py', '--no-apple-resources',
+                        str(repo / 'local/firmware/root'), str(services), str(output), str(staging)]), \
+                    mock.patch.object(packager.os, 'walk', side_effect=walk), \
+                    mock.patch.object(packager.subprocess, 'run', side_effect=AssertionError('unexpected tool')):
+                packager.main()
+            entries = json.loads((output / 'runtime-manifest.json').read_text())
+            self.assertIn('usr/local/bin/runtime-manager', entries)
+            self.assertIn('usr/local/share/runtime/providers.plist', entries)
+            self.assertIn('System/Library/Extensions/reims-graphics.bundle/Contents/Info.plist', entries)
+            self.assertIn('System/Library/Audio/Plug-Ins/HAL/RuntimeAudio.driver/RuntimeAudio', entries)
+            self.assertNotIn(retired, entries)
+            self.assertFalse((output / 'runtime-files' / packager.asset_path(retired)).exists())
+            self.assertFalse(any(path.startswith(('Applications/', 'System/Cryptexes/')) for path in entries))
+            self.assertFalse((repo / 'local').exists())
+            self.assertFalse((repo / 'build/host/fwprep').exists())
+            self.assertFalse((staging / 'system/package-input.json').exists())
+
     def test_old_cryptex_tree_is_packaged_on_preboot_without_changing_firmware(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
@@ -459,6 +508,15 @@ public class Os {
 }''',
             'android/util/Log.java': '''package android.util;
 public class Log { public static int i(String tag,String message) { return 0; } }''',
+            'RuntimeFirmware.java': '''package dev.iosruntime.ikernel;
+import java.io.File;
+class RuntimeFirmware {
+    static boolean complete(File root) {
+        return new File(root, "System/Library/xpc/launchd.plist").isFile()
+            && new File(root, "System/Library/Caches/idroid/registry.bin").length() > 0
+            && new File(root, "private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e").length() > 0;
+    }
+}''',
             'Check.java': '''package dev.iosruntime.ikernel;
 import android.content.Context;
 import java.io.File;
@@ -518,6 +576,32 @@ public class Check {
             return tuple(map(int, result.stdout.strip().split(':')))
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('fixture asset failure', result.stderr)
+
+    def test_full_resource_upgrade_hands_firmware_to_device_management(self):
+        with tempfile.TemporaryDirectory() as folder:
+            directory = Path(folder)
+            assets, base = directory / 'assets', directory / 'runtime'
+            self.assets(assets)
+            manifest = assets / 'runtime-manifest.json'
+            entries = json.loads(manifest.read_text())
+            firmware = ('System/Library/xpc/launchd.plist',
+                        'System/Library/Caches/idroid/registry.bin',
+                        'private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e')
+            for path in firmware:
+                content = b'firmware'
+                entries[path] = dict(kind='file', mode=0o644, mtime=1700000000000000000, size=len(content))
+                payload = assets / 'runtime-files' / packager.asset_path(path)
+                payload.parent.mkdir(parents=True, exist_ok=True)
+                payload.write_bytes(gzip.compress(content))
+            manifest.write_text(json.dumps(entries))
+            self.install(base, assets)
+            self.assets(assets, version=2)
+            self.install(base, assets, stamp=101, version=2)
+            for path in firmware:
+                self.assertEqual((base / 'root' / path).read_bytes(), b'firmware')
+            installed = json.loads((base / 'runtime-manifest.json').read_text())
+            self.assertTrue(all(path not in installed for path in firmware))
+            self.assertEqual((base / 'root/usr/lib/fixture').read_bytes(), b'version2')
 
     def test_upgrade_moves_cryptex_directory_to_link_without_deleting_new_target(self):
         with tempfile.TemporaryDirectory() as folder:

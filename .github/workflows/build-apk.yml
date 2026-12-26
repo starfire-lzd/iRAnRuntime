@@ -1,0 +1,86 @@
+name: iRAnRuntime APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: iranruntime-apk-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  apk:
+    name: 构建 Debug APK
+    runs-on: xcode-27
+    timeout-minutes: 180
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+    steps:
+      - name: 检出源码
+        uses: actions/checkout@v4
+
+      - name: 配置 Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: 配置 Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: 配置 Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: tools/fwprep/go.mod
+          cache-dependency-path: tools/fwprep/go.sum
+
+      - name: 准备编译工具和 GPU 源码
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdkmanager 'platforms;android-35' 'build-tools;35.0.0' 'ndk;30.0.16248370' 'cmake;3.22.1'
+          bash tools/gpu/scripts/gpu-sources.sh reims-vgpu metal2vulkan libadrenotools mesa
+          cd tools/gpu/work/src/reims-vgpu
+          rustup target add aarch64-linux-android
+
+      - name: 构建 Android GPU 驱动
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew install meson ninja pkgconf flex bison glslang
+          python3 -m venv build/ci-python
+          source build/ci-python/bin/activate
+          python3 -m pip install mako packaging pyyaml
+          export PATH="$(brew --prefix flex)/bin:$(brew --prefix bison)/bin:$PATH"
+          export ANDROID_NDK="$ANDROID_HOME/ndk/30.0.16248370"
+          PANVK=none bash tools/gpu/scripts/build-gpu.sh driver
+          mkdir -p local/gpu/driver
+          cp tools/gpu/build/gpu/driver/*.so local/gpu/driver/
+          cp tools/gpu/build/gpu/driver/LICENSES.txt local/gpu/driver/
+
+      - name: 验证资源打包
+        run: |
+          python3 -m unittest discover -s tests/ikernel -p test_runtime_assets.py
+          python3 -m unittest discover -s tests/ikernel -p test_runtime_firmware_consent.py
+          python3 -m unittest discover -s tests/firmware
+
+      - name: 验证固件准备
+        working-directory: tools/fwprep
+        run: ./with-apfs.sh test -run '^TestRuntime' -count=1 .
+
+      - name: 构建 APK
+        shell: bash
+        run: ./gradlew --no-daemon --console=plain -PruntimeIncludeAppleResources=false :app:assembleDebug
+
+      - name: 上传 APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: iRAnRuntime-debug-${{ github.run_number }}
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7

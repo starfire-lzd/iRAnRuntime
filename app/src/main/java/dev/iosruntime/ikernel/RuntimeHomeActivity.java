@@ -48,7 +48,7 @@ public final class RuntimeHomeActivity extends Activity {
         page.setPadding(margin, margin, margin, margin);
         page.setBackgroundColor(Color.rgb(245, 247, 250));
         TextView title = new TextView(this);
-        title.setText("AndroidRuntime");
+        title.setText("iRAnRuntime");
         title.setTextSize(30);
         title.setTextColor(Color.rgb(17, 36, 62));
         page.addView(title);
@@ -56,7 +56,7 @@ public final class RuntimeHomeActivity extends Activity {
         status.setTextSize(16);
         status.setPadding(0, margin, 0, margin);
         page.addView(status);
-        runtime = button(page, "启动运行环境", this::openRuntime);
+        runtime = button(page, "启动运行环境", () -> RuntimeFirmwareConsent.ensure(this, this::openRuntime));
         runtime.setOnLongClickListener(view -> {
             if (busy || RuntimeService.running || RuntimeService.stopping) return false;
             new AlertDialog.Builder(this).setTitle("修复运行资源")
@@ -64,12 +64,12 @@ public final class RuntimeHomeActivity extends Activity {
                     .setNegativeButton("取消", null)
                     .setPositiveButton("修复并启动", (dialog, which) -> {
                         if (!busy && !RuntimeService.running && !RuntimeService.stopping)
-                            startActivity(new Intent(this, NativePanelActivity.class)
-                                    .putExtra("panel_control", true).putExtra("repair_assets", true));
+                            RuntimeFirmwareConsent.ensure(this, () -> startActivity(new Intent(this, NativePanelActivity.class)
+                                    .putExtra("panel_control", true).putExtra("repair_assets", true)));
                     }).show();
             return true;
         });
-        wireless = button(page, "无线 CarPlay", this::openWireless);
+        wireless = button(page, "无线 CarPlay", () -> RuntimeFirmwareConsent.ensure(this, this::openWireless));
         stop = button(page, "停止运行", () -> {
             RuntimeService.stopWorkspace(this);
             refresh();
@@ -153,7 +153,7 @@ public final class RuntimeHomeActivity extends Activity {
         if (!android.provider.Settings.canDrawOverlays(this)) {
             new android.app.AlertDialog.Builder(this)
                     .setTitle("允许显示车载连接卡片")
-                    .setMessage("无线连接需要在桌面上显示配对和连接确认。请在系统设置中允许 AndroidRuntime 显示在其他应用上层，然后返回并启动无线连接。")
+                    .setMessage("无线连接需要在桌面上显示配对和连接确认。请在系统设置中允许 iRAnRuntime 显示在其他应用上层，然后返回并启动无线连接。")
                     .setNegativeButton("取消", null)
                     .setPositiveButton("前往设置", (dialog, which) -> startActivity(new Intent(
                             android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
@@ -241,8 +241,8 @@ public final class RuntimeHomeActivity extends Activity {
         } else if (!progress.isEmpty()) {
             status.setText(progress);
         } else {
-            boolean installed = new java.io.File(RuntimeStorage.base(this), "runtime-manifest.json").isFile();
-            status.setText((installed ? "运行环境已安装" : "首次启动工作区时将解压资源")
+            boolean installed = RuntimeFirmware.isReady(this);
+            status.setText((installed ? "运行环境已安装" : "首次启动需同意 Apple 协议并下载准备固件（约 11 GB，至少 25 GiB 可用空间）")
                     + "\n使用无线 CarPlay 时，请开启蓝牙并与接收端连接同一 Wi-Fi。");
         }
     }
@@ -427,7 +427,7 @@ public final class RuntimeHomeActivity extends Activity {
             labels.add("附近设备（蓝牙连接）");
         }
         String permissionNotice = labels.isEmpty() ? "" : "\n\n安装后将申请" + String.join("、", labels)
-                + "。授权由 AndroidRuntime 内的应用共享。";
+                + "。授权由 iRAnRuntime 内的应用共享。";
         operationStatus = "等待安装确认";
         refresh();
         new AlertDialog.Builder(this).setTitle("安装 " + info.optString("name"))

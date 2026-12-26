@@ -13,6 +13,7 @@
 | RemoteAlert | SceneHost 内的原生系统界面服务 | 复用 SBRemoteAlertHandleServer 的 BoardServices 协议与鉴权；按 providers 声明选择实际提示提供方，Android 卡片显示与原生 presenter 就绪后才回报激活 |
 | AndroidTrustService | 证书验证 | Android 绑定服务监听 runtime-trust.sock，接收 RuntimeServices 中 Trust 模块的验证请求 |
 | RuntimeAssets、RuntimeService、RuntimeUpdateReceiver | Android 主源集，释放随包资源、管理工作区进程 | [Android 实现](../app/src/main/java/dev/iosruntime/ikernel/) 读取资源清单，启动 GPU、视频解码与 ikernel，停止时回收进程组；更新接收器处理 APK 更新后的运行状态 |
+| RuntimeFirmwareConsent、RuntimeFirmware、FirmwareArchive、fwprep | Android 主源集与随包原生工具，首次固件下载和环境准备 | 正式启动入口先确认 Apple 软件许可；运行服务下载官方 IPSW 所需成员，调用 `fwprep runtime` 按随包资源清单准备系统目录，再由 RuntimeAssets 部署项目组件；停止时中断下载与准备进程 |
 | [IpaTaskActivity](android-navigation.md) | IPA 独立任务和固定快捷方式 | 文档根页和面板按数据容器 UUID 恢复安装身份，RuntimeService 收到任务移除时经 RuntimeControl 关闭对应手机场景 |
 | RuntimeHomeActivity、NativePanelActivity | Android 主源集，首页、显示、输入与硬件桥 | 首页选择或恢复工作区；面板连接显示、音频、定位、Wi-Fi 和蓝牙桥，确认无线连接 |
 | HostActivity、LiveSurfaceActivity | Android Debug，内核与图形诊断 | 独立探针入口，不参与正常桌面启动 |

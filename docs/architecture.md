@@ -41,7 +41,7 @@ Guest 内的 [RuntimeManager](runtime-manager.md) 与 RuntimeServices 分别链�
 
 [APK 首页](android-app.md)从[应用目录](application.md)取得应用标识，向[运行服务](runtime.md)请求启动。进程由 RuntimeManager 创建，[RuntimeBoard](runtime-board.md) 协调生命周期，RuntimeManager 汇总各屏可见性和资源需求，ikernel 执行进程调度和资源限制。[显示与场景](display.md)按工作区组织窗口，图层经宿主 GPU 与显示桥输出。网络请求经[网络设备和路径](network.md)接入宿主网络。
 
-系统资源由 Gradle 构建并随包提供。设备运行时产生的用户数据独立保存。实施顺序与验收边界见[路线图](runtime-roadmap.md)。
+自研组件由 Gradle 构建并随包提供；苹果系统资源由设备在用户确认适用的软件许可后从官方服务器下载，调用随包 fwprep 准备。设备运行时产生的用户数据独立保存。实施顺序与验收边界见[路线图](runtime-roadmap.md)。
 
 ## 进程内依赖库与代码页共享
 

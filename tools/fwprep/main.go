@@ -37,6 +37,8 @@ func main() {
 	}
 	var err error
 	switch os.Args[1] {
+	case "runtime":
+		err = runtimeCmd(os.Args[2:])
 	case "install":
 		err = install(os.Args[2:])
 	case "ls":
@@ -77,6 +79,7 @@ func main() {
 
 func usage() {
 	fmt.Fprintln(os.Stderr, `usage: fwprep install -firmware DIR -root DIR -ikernel PATH [-device MODEL]
+       fwprep runtime -firmware DIR -root DIR -resources DIR
        fwprep ls IMAGE [PATH]
        fwprep extract IMAGE DEST [PATH]
        fwprep extract -paths FILE IMAGE DEST

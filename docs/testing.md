@@ -18,6 +18,19 @@
 
 `python3 tests/ikernel/test_acc_stream_lifecycle.py` 和 `python3 guest/runtime-services/acc-transport/test_lifecycle.py` 使用实际读线程、socketpair 与模拟原生客户端，验证连接元数据分片、真实远端地址、首包、断开重连和旧回调隔离。`test_bluetooth_peer.py` 验证 Android 转发只将首部写入 HostLink，不写入 RFCOMM。独立 `tools/ikernel/iap2-probe.py` 同样使用连接首部，调用时必须通过 `--peer-address` 指定该配件实际代表的蓝牙地址；正式功能不依赖此探针。
 
+## 首次固件下载与许可确认
+
+| 命令 | 检测的故障 |
+| --- | --- |
+| `python3 -m unittest discover -s tests/ikernel -p test_runtime_firmware_consent.py` | 取消或打开官方协议链接误授权、同意前执行启动动作、浏览器返回后重复弹窗 |
+| `python3 -m unittest discover -s tests/firmware` | HTTP Range 和 ZIP64 解析、截断下载续传、未同意时访问网络、安装合并覆盖应用数据 |
+| `python3 -m unittest discover -s tests/ikernel -p test_runtime_assets.py` | 标准打包读取苹果输入、旧版固件在覆盖安装时被删除、项目资源更新或退休异常 |
+| 在 `tools/fwprep/` 执行 `./with-apfs.sh test -run '^TestRuntime' -count=1 .` | Cryptex 链接、扩展元数据、系统默认配置或旧 HAL 清理错误，错误覆盖非空根目录 |
+
+以上宿主测试分别使用本地 HTTP 服务、Android 替身和临时目录，不触碰手机，不下载真实固件。需要 Python 3、JDK 和项目指定的 Go 工具链；fwprep 测试通过 `with-apfs.sh` 使用项目 APFS 补丁。
+
+真机验收使用标准 APK 的首页启动入口：未确认时不开始下载，打开 Apple 协议链接不自动同意；确认后显示进度，停止再启动可以续传。下载和准备完成后检查首次启动、覆盖安装后保留环境、已安装应用和数据，再分别验收渲染、触控及外接设备。完整下载会从 Apple 服务器传输约 11 GB 并写入应用私有目录，需要至少 25 GiB 可用空间。共享设备上先停止当前工作区，不能用清除应用数据代替升级验收。
+
 ## 内核线程与连接回归
 
 `python3 -m unittest discover -s tests/ikernel -p test_kernel_thread_defaults.py -v` 检查 pthread 注册结构的紧凑布局、信号入口的 errno 保存、sigwait 消费与等待重试、sigpending 对宿主及线程和进程待处理信号的合并、线程 CPU/核簇分配，以及 CPU/TSD 跳板的指令编码和分支。用例同时编译 `pthread_defaults`、`sigwait` 和 `cpunumber` 三个 iPhoneOS 探针，产物在 `build/kernel-thread-tests/`。`tests/abi/check.sh xnu` 对照 macOS 的默认 mutex 策略和线程栈位置；Guest 探针实际运行需单独记录设备结果。

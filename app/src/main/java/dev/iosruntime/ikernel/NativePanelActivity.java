@@ -273,10 +273,11 @@ public final class NativePanelActivity extends Activity {
         }
         if (bundled) {
             carplayViewer = RuntimeService.wireless || connectRequested;
-            if (!existingRuntime) startForegroundService(new Intent(this, RuntimeService.class)
+            final boolean requestedViewer = carplayViewer;
+            if (!existingRuntime) RuntimeFirmwareConsent.ensure(this, () -> startForegroundService(new Intent(this, RuntimeService.class)
                     .putExtra("runtime_bundle_id", getIntent().getStringExtra("runtime_bundle_id"))
                     .putExtra("repair_assets", state == null && getIntent().getBooleanExtra("repair_assets", false))
-                    .putExtra("carplay_viewer", carplayViewer));
+                    .putExtra("carplay_viewer", requestedViewer)));
         }
         if (getIntent().getBooleanExtra("carplay_bridges_only", false)) {
             bridgeStop = new android.content.BroadcastReceiver() {

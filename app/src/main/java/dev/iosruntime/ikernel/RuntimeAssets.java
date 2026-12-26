@@ -61,12 +61,15 @@ final class RuntimeAssets {
         JSONObject current = new JSONObject(bundled);
         JSONObject previous = installedFile.isFile()
                 ? new JSONObject(new String(Files.readAllBytes(installedFile.toPath()), StandardCharsets.UTF_8)) : new JSONObject();
+        boolean handOverFirmware = previous.has("System/Library/xpc/launchd.plist")
+                && !current.has("System/Library/xpc/launchd.plist")
+                && !new File(base, "apple-firmware-pending").exists() && RuntimeFirmware.complete(root);
         ArrayList<String> retired = new ArrayList<>();
         Iterator<String> previousPaths = previous.keys();
         while (previousPaths.hasNext()) {
             String path = previousPaths.next();
             JSONObject old = previous.getJSONObject(path);
-            if (!old.optBoolean("seed", false) && (!current.has(path)
+            if (!handOverFirmware && !old.optBoolean("seed", false) && (!current.has(path)
                     || !old.getString("kind").equals(current.getJSONObject(path).getString("kind"))))
                 retired.add(path);
         }
@@ -155,6 +158,7 @@ final class RuntimeAssets {
         }
         Files.createDirectories(keychains);
         Os.chmod(keychains.toString(), 0700);
+        Files.createDirectories(library.getParent());
         if (!Files.isSymbolicLink(library)) Os.symlink("../private/var/Keychains", library.toString());
         checkInterrupted();
         File temporary = new File(base, "runtime-manifest.json.new");
